@@ -22,6 +22,8 @@ config :bree, BreeWeb.Endpoint,
   pubsub_server: Bree.PubSub,
   live_view: [signing_salt: "k0+rYn7Y"]
 
+config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC
+
 # Configure Elixir's Logger
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",

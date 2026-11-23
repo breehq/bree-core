@@ -21,6 +21,8 @@ config :bree, BreeWeb.Endpoint,
   secret_key_base: "TprS3cu+lQ528JqnMBqJ5LgNNs9A82JpGSk7DIjUBMmiY3picMjRPthw7DYzKD1P",
   server: false
 
+config :bree, Bree.Substrate, impl: Bree.SubstrateMock
+
 # Print only warnings and errors during test
 config :logger, level: :warning
 
