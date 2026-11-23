@@ -18,11 +18,11 @@ Goal: a person talks to a **front agent** through the core's API. The front agen
 The core runs in Eldar's VM (`mix phx.server`); Substrate runs in kind.
 
 - **Core → `ateapi`:** a port-forward to `svc/api`, with a service-account token (`kubectl create token`). In production, a projected token.
-- **Core → runners:** a port-forward to the router, with a client certificate from a PodCertificateRequest. In production, the core's own pod certificate, and its SPIFFE ID on the router's allowlist.
+- **Core → runners:** plain HTTP to `dev/router-bridge` on loopback, which holds a client certificate from a PodCertificateRequest and speaks mTLS to the router through a port-forward. OTP can't present Substrate's Ed25519-signed client certificate to the router itself (see the home repo's `docs/reference/substrate.md`). In production: the core's own pod certificate and its SPIFFE ID on the router's allowlist, through a sidecar until Substrate fixes the gap.
 - **Sandboxes → core:** a Service without a selector (`core.bree-dev.svc`) whose endpoint is the VM's address. Egress policies allow it, with an actor JWT injected.
 - **Core → actor JWT keys:** a port-forward to `svc/idp`.
 
-`bin/dev core-up` in the home repo sets these up.
+`bin/dev core` in the home repo sets these up. Then, here: `mix phx.server`, `mix bree setup`, `mix bree new`, `mix bree say <conversation> "…"`.
 
 ## Not in this slice
 
