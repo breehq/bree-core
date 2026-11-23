@@ -37,4 +37,12 @@ defmodule BreeWeb.Router do
     get "/", MCPController, :method_not_allowed
     delete "/", MCPController, :method_not_allowed
   end
+
+  if Application.compile_env(:bree, :dev_routes) do
+    scope "/poc", BreeWeb do
+      get "/", PocController, :page
+      get "/principals", PocController, :principals
+      post "/token", PocController, :token
+    end
+  end
 end
