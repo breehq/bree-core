@@ -25,7 +25,7 @@ Hard rules here: no LLM calls or agent loops; everything is organization-scoped;
 
 ## Status
 
-First slice in progress: see [docs/first-slice.md](docs/first-slice.md).
+First slice working end to end; see the status and open items in [docs/first-slice.md](docs/first-slice.md).
 
 ## Elixir, Mix and tests
 

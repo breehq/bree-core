@@ -27,3 +27,15 @@ The core runs in Eldar's VM (`mix phx.server`); Substrate runs in kind.
 ## Not in this slice
 
 Surfaces (Slack, GitHub, Linear), the web UI, `bree-egress` (Kubernetes secrets stand in), approvals beyond allow and deny, steering a running turn (messages queue, or cancel and resend), workspace storage beyond the sandbox's own disk, Codex.
+
+## Status (2026-11-23)
+
+Working end to end with real Claude Code agents on gVisor: a conversation's front agent answers through the API, delegates with `start_task` over MCP (authenticated by Substrate's actor JWT), the task agent works in its own sandbox, its result is relayed back and reported, a second person can open the task and steer it directly, and the front agent follows a task's live events when asked. Idle sandboxes suspend. Every action is audited with its principal.
+
+Open:
+
+- **Harness permissions never reach the core.** Claude Code starts in its `auto` mode and approves its own tool use, so `Bree.Policy.permission/2` isn't consulted. Front agents run without built-in tools (`builtin_tools: false`), which is enforced. For task agents, decide whether the core should see these requests (a fixed permission mode) or the sandbox and gateways are enough.
+- **Codex** can't run without built-in tools yet, so it can't be a front agent.
+- **The router's Ed25519 gap** (see Dev topology) needs an upstream fix or a sidecar before production.
+- **No lifecycle for old conversations and tasks:** their actors are never deleted.
+- **No retention** for the runner's event log or the core's copy of it.
