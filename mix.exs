@@ -47,7 +47,13 @@ defmodule Bree.MixProject do
       {:telemetry_poller, "~> 1.0"},
       {:jason, "~> 1.2"},
       {:dns_cluster, "~> 0.2.0"},
-      {:bandit, "~> 1.5"}
+      {:bandit, "~> 1.5"},
+      {:req, "~> 0.5"},
+      {:jose, "~> 1.11"},
+      {:uuidv7, "~> 1.0"},
+      {:grpc, "~> 1.1"},
+      {:protobuf, "~> 0.17.1"},
+      {:mox, "~> 1.2", only: :test}
     ]
   end
 
