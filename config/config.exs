@@ -28,7 +28,15 @@ config :bree, Bree.ActorAuth,
   issuer: "https://idp.ate-system.svc",
   audience: "bree-core"
 
-config :bree, Bree.Tools, tools: [Bree.Tools.Whoami]
+config :bree, Bree.Tools,
+  tools: [
+    Bree.Tools.Whoami,
+    Bree.Tools.Tasks.StartTask,
+    Bree.Tools.Tasks.MessageTask,
+    Bree.Tools.Tasks.TaskStatus,
+    Bree.Tools.Tasks.TaskEvents,
+    Bree.Tools.Tasks.CancelTask
+  ]
 
 # Configure Elixir's Logger
 config :logger, :default_formatter,

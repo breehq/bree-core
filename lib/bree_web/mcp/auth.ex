@@ -18,7 +18,11 @@ defmodule BreeWeb.MCP.Auth do
     with {:ok, token} <- bearer(conn),
          {:ok, identity} <- Bree.ActorAuth.verify(token),
          {:ok, {agent, org}} <- lookup(identity) do
-      assign(conn, :tool_context, %Context{agent: agent, org: org})
+      assign(conn, :tool_context, %Context{
+        agent: agent,
+        org: org,
+        principal: turn_principal(agent)
+      })
     else
       {:error, reason} ->
         Logger.warning("MCP request unauthorized: #{inspect(reason)}")
@@ -28,6 +32,14 @@ defmodule BreeWeb.MCP.Auth do
         |> put_resp_content_type("application/json")
         |> send_resp(401, Jason.encode!(BreeWeb.MCP.error(nil, -32001, "unauthorized")))
         |> halt()
+    end
+  end
+
+  # Tools act as the principal of the agent's running turn; outside a turn there is none.
+  defp turn_principal(agent) do
+    case Bree.Agents.running_turn(agent.id) do
+      nil -> nil
+      turn -> Bree.Repo.get(Bree.Accounts.Principal, turn.principal_id)
     end
   end
 

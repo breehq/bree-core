@@ -5,6 +5,7 @@ defmodule Bree.CoordinatorTest do
   alias Bree.{Accounts, Agents, Conversations, Repo, Scope, Tasks}
   alias Bree.Agents.{Agent, Turn}
   alias Bree.Conversations.Message
+  alias Bree.Tools.Tasks.{StartTask, TaskEvents, TaskStatus}
 
   setup :set_mox_global
 
@@ -49,8 +50,15 @@ defmodule Bree.CoordinatorTest do
     assert %{system_prompt: "You are Bree" <> _, mcp_servers: [%{name: "bree"}]} =
              Bree.FakeRunner.sessions()[front.actor_name]
 
-    {:ok, task} =
-      Tasks.start(Repo.reload(front), ctx.ada, %{title: "Bump deps", intent: "Update mix deps"})
+    tool_ctx = %Bree.Tools.Context{agent: Repo.reload(front), org: ctx.org, principal: ctx.ada}
+
+    assert {:error, "no turn is running" <> _} =
+             StartTask.call(%{tool_ctx | principal: nil}, %{"title" => "x", "instructions" => "y"})
+
+    {:ok, %{task_id: task_id}} =
+      StartTask.call(tool_ctx, %{"title" => "Bump deps", "instructions" => "Update mix deps"})
+
+    {:ok, task} = Tasks.get(ctx.org.id, task_id)
 
     task_agent = Tasks.agent!(task)
     assert_receive {:egress, n, []}, 1_000
@@ -77,6 +85,18 @@ defmodule Bree.CoordinatorTest do
     assert_receive {:suspended, ^n}, 2_000
     assert Tasks.status(Repo.reload(task)).turns == 2
     assert Enum.any?(Tasks.progress(task).lines, &String.starts_with?(&1, "says: echo: From Bob"))
+
+    {:ok, other} = Conversations.create(ctx.scope)
+    other_ctx = %{tool_ctx | agent: other.front_agent}
+    assert {:error, "no task " <> _} = TaskStatus.call(other_ctx, %{"task_id" => task.id})
+    assert {:ok, %{tasks: [%{title: "Bump deps"}]}} = TaskStatus.call(tool_ctx, %{})
+
+    assert {:ok, %{events: [_ | _], cursor: cursor}} =
+             TaskEvents.call(tool_ctx, %{"task_id" => task.id})
+
+    assert {:ok, %{events: []}} =
+             TaskEvents.call(tool_ctx, %{"task_id" => task.id, "cursor" => cursor})
+
     stop_servers()
   end
 
