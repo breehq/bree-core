@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Regenerates lib/substrate_api from priv/protos. Run inside `nix develop`.
+#   bin/gen-substrate-api                    regenerate from the vendored proto
+#   bin/gen-substrate-api <substrate-src>    vendor ateapi.proto from a Substrate checkout first
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+proto=substrate/ateapi/v1/ateapi.proto
+
+if [[ $# -gt 0 ]]; then
+  cp "$1/api/ateapi/v1/ateapi.proto" "priv/protos/$proto"
+  cp "$1/LICENSE" priv/protos/substrate/LICENSE
+fi
+
+rm -rf lib/substrate_api
+mkdir -p lib/substrate_api
+protoc -I priv/protos --elixir_out=plugins=grpc:lib/substrate_api "priv/protos/$proto"
+mix format "lib/substrate_api/**/*.ex"

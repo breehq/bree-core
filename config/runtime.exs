@@ -22,6 +22,24 @@ end
 
 config :bree, BreeWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4100"))]
 
+# The core's client for Substrate's control API. In dev and test the defaults are the
+# identity `bin/dev core` writes to the home repo's .dev/, with the core cloned at <home>/core.
+substrate_env = fn var, dev_default ->
+  System.get_env(var) ||
+    if config_env() == :prod,
+      do: raise("environment variable #{var} is missing"),
+      else: dev_default
+end
+
+substrate_identity = Path.expand("../.dev/core-identity", File.cwd!())
+
+config :bree, Bree.Substrate.GRPC,
+  endpoint: substrate_env.("BREE_SUBSTRATE_ENDPOINT", "localhost:18443"),
+  server_name: System.get_env("BREE_SUBSTRATE_SERVER_NAME", "api.ate-system.svc"),
+  ca_file: substrate_env.("BREE_SUBSTRATE_CA_FILE", Path.join(substrate_identity, "ca.pem")),
+  token_file:
+    substrate_env.("BREE_SUBSTRATE_TOKEN_FILE", Path.join(substrate_identity, "ateapi.token"))
+
 if config_env() == :prod do
   database_url =
     System.get_env("DATABASE_URL") ||
