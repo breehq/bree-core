@@ -29,3 +29,6 @@ bree-*.tar
 # Nix dev shell state
 /.nix-mix/
 /.nix-hex/
+
+# Agent worktrees
+/.claude/worktrees/

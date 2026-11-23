@@ -61,3 +61,14 @@ config :phoenix, :stacktrace_depth, 20
 
 # Initialize plugs at runtime for faster development compilation
 config :phoenix, :plug_init_mode, :runtime
+
+# The dev cluster, as connected by `bin/dev core` in the home repo.
+dev_state = Path.expand("../../.dev", __DIR__)
+
+config :bree, Bree.Runner,
+  impl: Bree.Runner.HTTP,
+  router_url: "https://localhost:18444",
+  router_server_name: "atenet-router.ate-system.svc",
+  ca_file: Path.join(dev_state, "core-identity/ca.pem"),
+  client_cert_file: Path.join(dev_state, "core-identity/router.pem"),
+  signing_key_file: Path.join(dev_state, "core-keys/core.key.pem")
