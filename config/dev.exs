@@ -73,3 +73,8 @@ config :bree, Bree.Runner,
   ca_file: Path.join(dev_state, "core-identity/ca.pem"),
   client_cert_file: Path.join(dev_state, "core-identity/router.pem"),
   signing_key_file: Path.join(dev_state, "core-keys/core.key.pem")
+
+config :bree, Bree.ActorAuth,
+  jwks_connect_url: "https://localhost:18445",
+  ca_file: Path.join(dev_state, "core-identity/ca.pem"),
+  server_name: "idp.ate-system.svc"
