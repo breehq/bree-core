@@ -5,6 +5,10 @@ defmodule BreeWeb.Router do
     plug :accepts, ["json"]
   end
 
+  pipeline :mcp do
+    plug BreeWeb.MCP.Auth
+  end
+
   pipeline :api_auth do
     plug BreeWeb.Plugs.ApiAuth
   end
@@ -22,5 +26,15 @@ defmodule BreeWeb.Router do
     post "/tasks/:id/messages", TaskController, :message
     post "/tasks/:id/cancel", TaskController, :cancel
     get "/tasks/:id/events", TaskController, :events
+  end
+
+  scope "/mcp", BreeWeb do
+    pipe_through :mcp
+    post "/", MCPController, :post
+  end
+
+  scope "/mcp", BreeWeb do
+    get "/", MCPController, :method_not_allowed
+    delete "/", MCPController, :method_not_allowed
   end
 end

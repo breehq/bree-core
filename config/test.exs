@@ -23,6 +23,24 @@ config :bree, BreeWeb.Endpoint,
 
 config :bree, Bree.Substrate, impl: Bree.SubstrateMock
 
+config :bree, Bree.Tools, tools: [Bree.Tools.Whoami, Bree.TestTools.FrontOnly]
+
+# The private half is in test/support/actor_jwt.ex.
+config :bree, Bree.ActorAuth,
+  static_jwks: %{
+    "keys" => [
+      %{
+        "kty" => "EC",
+        "kid" => "test-key",
+        "use" => "sig",
+        "alg" => "ES256",
+        "crv" => "P-256",
+        "x" => "ok-zKLnLRRtgFXzpEwP1aBi8GspdCToHaBJLGoPoyeY",
+        "y" => "CdURBhnYN43tpE6OtMeij9y8ZZyiJqkdQ5ajMNjmFzU"
+      }
+    ]
+  }
+
 # Print only warnings and errors during test
 config :logger, level: :warning
 

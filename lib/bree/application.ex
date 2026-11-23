@@ -13,6 +13,7 @@ defmodule Bree.Application do
       {DNSCluster, query: Application.get_env(:bree, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Bree.PubSub},
       Bree.Substrate,
+      Bree.ActorAuth,
       Bree.Agents.Supervisor,
       BreeWeb.Endpoint
     ]

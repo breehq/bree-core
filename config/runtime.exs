@@ -74,6 +74,13 @@ if config_env() == :prod do
 
   config :bree, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 
+  config :bree, Bree.ActorAuth,
+    issuer: System.get_env("BREE_ACTOR_JWT_ISSUER", "https://idp.ate-system.svc"),
+    audience: System.get_env("BREE_ACTOR_JWT_AUDIENCE", "bree-core"),
+    jwks_connect_url: System.get_env("BREE_ACTOR_JWT_CONNECT_URL"),
+    ca_file: System.get_env("BREE_ACTOR_JWT_CA_FILE"),
+    server_name: System.get_env("BREE_ACTOR_JWT_SERVER_NAME")
+
   config :bree, BreeWeb.Endpoint,
     url: [host: host, port: 443, scheme: "https"],
     http: [

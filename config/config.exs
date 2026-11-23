@@ -24,6 +24,12 @@ config :bree, BreeWeb.Endpoint,
 
 config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC
 
+config :bree, Bree.ActorAuth,
+  issuer: "https://idp.ate-system.svc",
+  audience: "bree-core"
+
+config :bree, Bree.Tools, tools: [Bree.Tools.Whoami]
+
 # Configure Elixir's Logger
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
