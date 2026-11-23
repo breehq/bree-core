@@ -1,0 +1,50 @@
+defmodule BreeWeb.Api.JSON do
+  @moduledoc "How API resources are rendered."
+
+  alias Bree.Agents.{Agent, Event, Turn}
+  alias Bree.Conversations.{Conversation, Message}
+  alias Bree.Tasks.Task
+
+  def render(%Conversation{} = c) do
+    %{
+      id: c.id,
+      title: c.title,
+      created_at: c.inserted_at,
+      front_agent: if(match?(%Agent{}, c.front_agent), do: render(c.front_agent))
+    }
+  end
+
+  def render(%Agent{} = a),
+    do: %{
+      id: a.id,
+      kind: a.kind,
+      harness: a.harness,
+      status: a.status,
+      error: a.last_error,
+      last_seq: a.event_cursor
+    }
+
+  def render(%Task{} = t),
+    do: %{
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      conversation_id: t.conversation_id,
+      created_at: t.inserted_at
+    }
+
+  def render(%Turn{} = t),
+    do: Map.take(t, [:id, :agent_id, :status, :stop_reason, :error, :started_at, :completed_at])
+
+  def render(%Message{} = m),
+    do: Map.take(m, [:id, :agent_id, :principal_id, :source, :body, :inserted_at])
+
+  def render(%Event{} = e),
+    do: %{seq: e.seq, type: e.type, turn_id: e.turn_id, at: e.inserted_at, event: e.payload}
+
+  def errors(%Ecto.Changeset{} = cs) do
+    Ecto.Changeset.traverse_errors(cs, fn {msg, opts} ->
+      Enum.reduce(opts, msg, fn {k, v}, acc -> String.replace(acc, "%{#{k}}", to_string(v)) end)
+    end)
+  end
+end

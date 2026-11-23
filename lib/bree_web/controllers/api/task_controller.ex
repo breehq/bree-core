@@ -1,0 +1,44 @@
+defmodule BreeWeb.Api.TaskController do
+  @moduledoc "Drilling into a task: its status, its live events, and steering it directly."
+  use BreeWeb, :controller
+
+  alias Bree.Tasks
+  alias BreeWeb.Api.{EventStream, JSON}
+
+  def show(conn, %{"id" => id}) do
+    with {:ok, task} <- fetch(conn, id), do: json(conn, Tasks.status(task))
+  end
+
+  def message(conn, %{"id" => id} = params) do
+    with {:ok, task} <- fetch(conn, id) do
+      case Tasks.message(task, conn.assigns.scope.principal, params["body"] || "", "human") do
+        {:ok, %{message: m, turn: t}} ->
+          conn |> put_status(202) |> json(%{message: JSON.render(m), turn: JSON.render(t)})
+
+        {:error, :cancelled} ->
+          conn |> put_status(409) |> json(%{error: "cancelled"})
+
+        {:error, cs} ->
+          conn |> put_status(422) |> json(%{errors: JSON.errors(cs)})
+      end
+    end
+  end
+
+  def cancel(conn, %{"id" => id}) do
+    with {:ok, task} <- fetch(conn, id),
+         {:ok, task} <- Tasks.cancel(task, conn.assigns.scope.principal) do
+      json(conn, JSON.render(task))
+    end
+  end
+
+  def events(conn, %{"id" => id}) do
+    with {:ok, task} <- fetch(conn, id), do: EventStream.stream(conn, task.agent_id)
+  end
+
+  defp fetch(conn, id) do
+    case Tasks.get(conn.assigns.scope.org.id, id) do
+      {:ok, task} -> {:ok, task}
+      {:error, :not_found} -> conn |> put_status(404) |> json(%{error: "not_found"})
+    end
+  end
+end

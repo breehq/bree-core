@@ -1,0 +1,46 @@
+defmodule BreeWeb.Api.ConversationController do
+  use BreeWeb, :controller
+
+  alias Bree.{Conversations, Tasks}
+  alias BreeWeb.Api.{EventStream, JSON}
+
+  def create(conn, params) do
+    {:ok, c} = Conversations.create(conn.assigns.scope, %{title: params["title"]})
+    conn |> put_status(201) |> json(JSON.render(c))
+  end
+
+  def index(conn, _params) do
+    json(conn, %{conversations: Enum.map(Conversations.list(conn.assigns.scope), &JSON.render/1)})
+  end
+
+  def show(conn, %{"id" => id}) do
+    with {:ok, c} <- fetch(conn, id) do
+      json(conn, JSON.render(c) |> Map.put(:tasks, Enum.map(Tasks.list(c.id), &JSON.render/1)))
+    end
+  end
+
+  def message(conn, %{"id" => id} = params) do
+    with {:ok, c} <- fetch(conn, id),
+         {:ok, %{message: m, turn: t}} <-
+           Conversations.say(conn.assigns.scope, c, params["body"] || "") do
+      conn |> put_status(202) |> json(%{message: JSON.render(m), turn: JSON.render(t)})
+    else
+      {:error, %Ecto.Changeset{} = cs} ->
+        conn |> put_status(422) |> json(%{errors: JSON.errors(cs)})
+
+      other ->
+        other
+    end
+  end
+
+  def events(conn, %{"id" => id}) do
+    with {:ok, c} <- fetch(conn, id), do: EventStream.stream(conn, c.front_agent.id)
+  end
+
+  defp fetch(conn, id) do
+    case Conversations.get(conn.assigns.scope, id) do
+      {:ok, c} -> {:ok, c}
+      {:error, :not_found} -> conn |> put_status(404) |> json(%{error: "not_found"})
+    end
+  end
+end
