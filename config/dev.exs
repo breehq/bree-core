@@ -95,7 +95,7 @@ config :bree, Bree.Agents.Provisioner,
       }
     }
   ],
-  tool_gateway_url: "http://core.bree-dev.svc:80/mcp",
+  tool_gateway_url: "http://core.bree-dev.svc.cluster.local:80/mcp",
   tool_gateway_audience: "bree-core"
 
 config :bree, Bree.ActorAuth,

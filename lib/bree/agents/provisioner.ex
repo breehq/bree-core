@@ -51,6 +51,7 @@ defmodule Bree.Agents.Provisioner do
       model: agent.model,
       cwd: "/workspace",
       system_prompt: Instructions.system_prompt(agent),
+      builtin_tools: agent.kind != "front",
       mcp_servers: mcp_servers(agent)
     }
   end
