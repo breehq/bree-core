@@ -32,3 +32,14 @@ config :phoenix, :plug_init_mode, :runtime
 # Sort query params output of verified routes for robust url comparisons
 config :phoenix,
   sort_verified_routes_query_params: true
+
+config :bree, Bree.Runner, impl: Bree.RunnerMock
+
+config :bree, Bree.Agents.Provisioner,
+  template: "bree-test/sandbox",
+  model_egress: [],
+  tool_gateway_url: "http://core.test.svc:80/mcp",
+  tool_gateway_audience: "bree-core"
+
+config :bree, Bree.Agents.Server, idle_ms: 50
+config :bree, Bree.Agents.Sweeper, enabled: false

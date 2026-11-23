@@ -1,0 +1,128 @@
+defmodule Bree.CoordinatorTest do
+  use Bree.DataCase, async: false
+
+  import Mox
+  alias Bree.{Accounts, Agents, Conversations, Repo, Scope, Tasks}
+  alias Bree.Agents.{Agent, Turn}
+  alias Bree.Conversations.Message
+
+  setup :set_mox_global
+
+  setup do
+    Ecto.Adapters.SQL.Sandbox.mode(Repo, {:shared, self()})
+    start_supervised!(Bree.FakeRunner)
+    previous = Application.get_env(:bree, Bree.Runner)
+    Application.put_env(:bree, Bree.Runner, impl: Bree.FakeRunner)
+    on_exit(fn -> Application.put_env(:bree, Bree.Runner, previous) end)
+
+    test = self()
+    stub(Bree.SubstrateMock, :create_actor, fn _, name, _ -> {:ok, %{name: name}} end)
+
+    stub(Bree.SubstrateMock, :put_egress_policy, fn _, name, rules ->
+      send(test, {:egress, name, rules})
+      {:ok, %{}}
+    end)
+
+    stub(Bree.SubstrateMock, :suspend_actor, fn _, name, :async ->
+      send(test, {:suspended, name})
+      {:ok, %{}}
+    end)
+
+    {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+    {:ok, ada} = Accounts.create_principal(org, %{kind: "human", handle: "ada", name: "Ada"})
+    {:ok, bob} = Accounts.create_principal(org, %{kind: "human", handle: "bob", name: "Bob"})
+
+    %{org: org, ada: ada, bob: bob, scope: Scope.new(org, ada)}
+  end
+
+  test "a conversation's front agent answers, delegates, and hears back from its task", ctx do
+    {:ok, conv} = Conversations.create(ctx.scope, %{title: "Release"})
+    front = conv.front_agent
+    assert_receive {:egress, name, rules}, 1_000
+    assert name == front.actor_name
+    assert [%{http: %{hostnames: ["core.test.svc"], ports: [80]}}] = rules
+
+    {:ok, %{turn: t1}} = Conversations.say(ctx.scope, conv, "hello")
+    assert_turn(t1, "completed")
+    assert Agents.turn_text(t1.id) == "echo: From Ada:\n\nhello"
+
+    assert %{system_prompt: "You are Bree" <> _, mcp_servers: [%{name: "bree"}]} =
+             Bree.FakeRunner.sessions()[front.actor_name]
+
+    {:ok, task} =
+      Tasks.start(Repo.reload(front), ctx.ada, %{title: "Bump deps", intent: "Update mix deps"})
+
+    task_agent = Tasks.agent!(task)
+    assert_receive {:egress, n, []}, 1_000
+    assert n == task_agent.actor_name
+
+    relay = wait_for_message(front, "core", 1)
+    assert relay.body =~ ~s(Task "Bump deps")
+    assert relay.body =~ "echo: From the front agent, on behalf of Ada:\n\nUpdate mix deps"
+    assert relay.principal_id == ctx.ada.id
+    assert Repo.reload(task).status == "idle"
+
+    {:ok, _} = Tasks.message(Repo.reload(task), ctx.bob, "use the latest Phoenix", "human")
+    relay2 = wait_for_message(front, "core", 2)
+    assert relay2.body =~ "Bob messaged the task directly"
+    assert relay2.principal_id == ctx.bob.id
+
+    wait_until(fn ->
+      Repo.aggregate(
+        from(t in Turn, where: t.agent_id == ^front.id and t.status == "completed"),
+        :count
+      ) == 3
+    end)
+
+    assert_receive {:suspended, ^n}, 2_000
+    assert Tasks.status(Repo.reload(task)).turns == 2
+    assert Enum.any?(Tasks.progress(task).lines, &String.starts_with?(&1, "says: echo: From Bob"))
+    stop_servers()
+  end
+
+  @tag :capture_log
+  test "a sandbox that can't be set up fails its turns loudly", ctx do
+    stub(Bree.SubstrateMock, :create_actor, fn _, _, _ ->
+      {:error, %Bree.Substrate.Error{status: 14, code: :unavailable, message: "no route"}}
+    end)
+
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, %{turn: turn}} = Conversations.say(ctx.scope, conv, "hello")
+    turn = assert_turn(turn, "failed")
+    assert turn.error =~ "could not be set up: no route"
+    assert %Agent{status: "failed"} = Repo.reload(conv.front_agent)
+    stop_servers()
+  end
+
+  # Servers outlive the test process, and with it Mox's stubs.
+  defp stop_servers do
+    for {_, pid, _, _} <- DynamicSupervisor.which_children(Bree.Agents.ServerSupervisor),
+        do: DynamicSupervisor.terminate_child(Bree.Agents.ServerSupervisor, pid)
+  end
+
+  defp assert_turn(turn, status) do
+    wait_until(fn -> Repo.reload(turn).status == status end)
+    Repo.reload(turn)
+  end
+
+  defp wait_for_message(agent, source, n) do
+    wait_until(fn -> length(messages(agent, source)) >= n end)
+    messages(agent, source) |> Enum.at(n - 1)
+  end
+
+  defp messages(agent, source),
+    do:
+      Repo.all(
+        from m in Message,
+          where: m.agent_id == ^agent.id and m.source == ^source,
+          order_by: m.inserted_at
+      )
+
+  defp wait_until(fun, tries \\ 200) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition not met")
+      true -> Process.sleep(10) && wait_until(fun, tries - 1)
+    end
+  end
+end

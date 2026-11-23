@@ -13,9 +13,7 @@ defmodule Bree.Application do
       {DNSCluster, query: Application.get_env(:bree, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Bree.PubSub},
       Bree.Substrate,
-      # Start a worker by calling: Bree.Worker.start_link(arg)
-      # {Bree.Worker, arg},
-      # Start to serve requests, typically the last entry
+      Bree.Agents.Supervisor,
       BreeWeb.Endpoint
     ]
 

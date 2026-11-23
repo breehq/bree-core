@@ -49,6 +49,7 @@ defmodule Bree.Repo.Migrations.CreateCoreTables do
     create table(:agents, primary_key: false) do
       add :id, :uuid, primary_key: true
       add :org_id, references(:organizations, type: :uuid, on_delete: :delete_all), null: false
+
       add :conversation_id, references(:conversations, type: :uuid, on_delete: :delete_all),
         null: false
 
@@ -63,12 +64,18 @@ defmodule Bree.Repo.Migrations.CreateCoreTables do
     end
 
     create unique_index(:agents, [:org_id, :actor_name])
-    create unique_index(:agents, [:conversation_id], where: "kind = 'front'", name: :agents_one_front_per_conversation)
+
+    create unique_index(:agents, [:conversation_id],
+             where: "kind = 'front'",
+             name: :agents_one_front_per_conversation
+           )
+
     create index(:agents, [:status])
 
     create table(:tasks, primary_key: false) do
       add :id, :uuid, primary_key: true
       add :org_id, references(:organizations, type: :uuid, on_delete: :delete_all), null: false
+
       add :conversation_id, references(:conversations, type: :uuid, on_delete: :delete_all),
         null: false
 
@@ -87,6 +94,7 @@ defmodule Bree.Repo.Migrations.CreateCoreTables do
     create table(:messages, primary_key: false) do
       add :id, :uuid, primary_key: true
       add :org_id, references(:organizations, type: :uuid, on_delete: :delete_all), null: false
+
       add :conversation_id, references(:conversations, type: :uuid, on_delete: :delete_all),
         null: false
 

@@ -73,3 +73,27 @@ config :bree, Bree.Runner,
   ca_file: Path.join(dev_state, "core-identity/ca.pem"),
   client_cert_file: Path.join(dev_state, "core-identity/router.pem"),
   signing_key_file: Path.join(dev_state, "core-keys/core.key.pem")
+
+dev_secrets = "ate-secret://k8s.io/default/bree-dev-secrets"
+
+config :bree, Bree.Agents.Provisioner,
+  template: {:file, Path.expand("../../substrate/.dev-template", __DIR__)},
+  model_egress: [
+    %{
+      https: %{
+        hostnames: ["api.anthropic.com"],
+        effects: %{
+          replace_headers: [
+            %{header: "x-api-key", credential_uri: "#{dev_secrets}/anthropic/api-key"},
+            %{
+              header: "Authorization",
+              prefix: "Bearer ",
+              credential_uri: "#{dev_secrets}/anthropic-oauth/token"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  tool_gateway_url: "http://core.bree-dev.svc:80/mcp",
+  tool_gateway_audience: "bree-core"

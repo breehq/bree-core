@@ -12,7 +12,8 @@ defmodule Bree.Runner.HTTP do
   def info(t), do: request(t, :get, "/v0/info")
 
   @impl true
-  def put_session(t, body), do: request(t, :put, "/v0/session", json: body, receive_timeout: 120_000)
+  def put_session(t, body),
+    do: request(t, :put, "/v0/session", json: body, receive_timeout: 120_000)
 
   @impl true
   def start_turn(t, body), do: request(t, :post, "/v0/turns", json: body)
@@ -22,7 +23,10 @@ defmodule Bree.Runner.HTTP do
 
   @impl true
   def answer_permission(t, request_id, option_id),
-    do: request(t, :post, "/v0/permissions/#{URI.encode(request_id)}", json: %{option_id: option_id})
+    do:
+      request(t, :post, "/v0/permissions/#{URI.encode(request_id)}",
+        json: %{option_id: option_id}
+      )
 
   @impl true
   def stream_events(t, after_seq, wait, fun) do
