@@ -1,0 +1,29 @@
+# First slice: the plumbing, without a surface
+
+Goal: a person talks to a **front agent** through the core's API. The front agent starts a **task**, the **task agent** works in its **workspace**, progress flows back, and the person can open the task and steer it ([ADR 0008](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0008-front-agents-and-task-agents.md)). No Slack, no web UI: a CLI on the API is the test harness.
+
+## Pieces
+
+1. **App.** Phoenix, API only (`Bree` / `BreeWeb`). Postgres. UUIDv7 keys, `org_id` on every tenant table.
+2. **Domain.** Organizations, principals, conversations, messages, agents (`front` or `task`, one actor each), tasks, turns, agent events, audit events.
+3. **Substrate client.** `ateapi` over gRPC, stubs generated from the pinned proto. Creates, suspends and deletes actors, and writes each actor's egress policy.
+4. **Runner client.** HTTP to each runner through Substrate's router, with mTLS and the `ate-target-actor` header. Mints the short-lived EdDSA tokens the runner checks. A follower per agent long-polls `/v0/events`, stores the events and broadcasts them.
+5. **Turn coordinator.** One process per agent: one turn at a time, queues what arrives meanwhile, cancels on request, suspends the actor after a grace period. Every turn carries its principal.
+6. **Tool gateway (MCP).** Served by the core at `/mcp`. Callers authenticate with the actor JWT that Substrate's egress gateway injects; the core verifies it against Substrate's key set and maps the actor to its agent. Front-agent tools: `start_task`, `message_task`, `task_status`, `task_events`, `cancel_task`. Each call is checked and audited.
+7. **Relay.** When a task's turn ends, the core gives the front agent a turn with the result, attributed to the task's requester.
+8. **API and CLI.** Conversations, messages, tasks and their event streams under `/api/v0`, with a dev token per principal. `mix bree` talks to it.
+
+## Dev topology
+
+The core runs in Eldar's VM (`mix phx.server`); Substrate runs in kind.
+
+- **Core → `ateapi`:** a port-forward to `svc/api`, with a service-account token (`kubectl create token`). In production, a projected token.
+- **Core → runners:** a port-forward to the router, with a client certificate from a PodCertificateRequest. In production, the core's own pod certificate, and its SPIFFE ID on the router's allowlist.
+- **Sandboxes → core:** a Service without a selector (`core.bree-dev.svc`) whose endpoint is the VM's address. Egress policies allow it, with an actor JWT injected.
+- **Core → actor JWT keys:** a port-forward to `svc/idp`.
+
+`bin/dev core-up` in the home repo sets these up.
+
+## Not in this slice
+
+Surfaces (Slack, GitHub, Linear), the web UI, `bree-egress` (Kubernetes secrets stand in), approvals beyond allow and deny, steering a running turn (messages queue, or cancel and resend), workspace storage beyond the sandbox's own disk, Codex.
