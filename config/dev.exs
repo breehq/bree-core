@@ -67,7 +67,8 @@ dev_state = Path.expand("../../.dev", __DIR__)
 
 config :bree, Bree.Runner,
   impl: Bree.Runner.HTTP,
-  router_url: "https://localhost:18444",
+  # dev/router-bridge in the home repo: OTP can't present Substrate's Ed25519-signed client certificate.
+  router_url: "http://127.0.0.1:18446",
   router_server_name: "atenet-router.ate-system.svc",
   ca_file: Path.join(dev_state, "core-identity/ca.pem"),
   client_cert_file: Path.join(dev_state, "core-identity/router.pem"),

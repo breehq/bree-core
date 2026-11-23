@@ -58,7 +58,7 @@ defmodule Bree.Runner.HTTP do
           {"ate-target-actor", "#{atespace}/#{actor}"},
           {"authorization", "Bearer " <> token("#{atespace}/#{actor}", config)}
         ],
-        connect_options: [transport_opts: tls_opts(config)]
+        connect_options: connect_options(config)
       )
 
     case Req.request(req, opts) do
@@ -78,6 +78,12 @@ defmodule Bree.Runner.HTTP do
       {:error, exception} ->
         {:error, %{status: nil, error: "unreachable", message: Exception.message(exception)}}
     end
+  end
+
+  defp connect_options(config) do
+    if String.starts_with?(config[:router_url], "https:"),
+      do: [transport_opts: tls_opts(config)],
+      else: []
   end
 
   defp tls_opts(config) do
