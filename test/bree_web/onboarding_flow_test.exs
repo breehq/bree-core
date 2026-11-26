@@ -192,6 +192,39 @@ defmodule BreeWeb.OnboardingFlowTest do
     assert html =~ "You need an invitation"
   end
 
+  test "signing out on the approval page keeps the code for whoever signs in next" do
+    SetupCodes.issue()
+    |> then(
+      &sign_in(%{client_label: "bree test on host", setup_code: &1}, 1, "ada", "ada@acme.test")
+    )
+
+    device =
+      build_conn()
+      |> post("/api/v0/auth/device", %{client_label: "bree test on host"})
+      |> json_response(200)
+
+    conn =
+      get(build_conn(), "/device", %{code: device["user_code"]})
+      |> get("/device")
+      |> get("/auth/github")
+
+    state =
+      redirected_to(conn)
+      |> URI.parse()
+      |> Map.get(:query)
+      |> URI.decode_query()
+      |> Map.fetch!("state")
+
+    stub_github(1, "ada", "ada@acme.test")
+    conn = conn |> get("/auth/github/callback", %{code: "c", state: state}) |> get("/device")
+    html = html_response(conn, 200)
+    assert html =~ "Ada"
+
+    conn = post(conn, "/signout", %{"_csrf_token" => csrf(html)})
+    assert redirected_to(conn) == "/signin"
+    assert conn |> get("/device") |> redirected_to() == "/signin"
+  end
+
   test "a callback with the wrong state is refused" do
     conn = get(build_conn(), "/auth/github")
 

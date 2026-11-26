@@ -6,7 +6,7 @@ config :bree, Bree.Repo.Postgres,
   password: "bree",
   hostname: "localhost",
   port: String.to_integer(System.get_env("BREE_PG_PORT", "54329")),
-  database: "bree_dev",
+  database: System.get_env("BREE_DB", "bree_dev"),
   stacktrace: true,
   show_sensitive_data_on_connection_error: true,
   pool_size: 10

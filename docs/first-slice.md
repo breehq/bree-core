@@ -34,6 +34,8 @@ Surfaces (Slack, GitHub, Linear), the web UI, `bree-egress` (Kubernetes secrets 
 
 Working end to end with real Claude Code agents on gVisor: a conversation's front agent answers through the API, delegates with `start_task` over MCP (authenticated by Substrate's actor JWT), the task agent works in its own sandbox, its result is relayed back and reported, a second person can open the task and steer it directly, and the front agent follows a task's live events when asked. Idle sandboxes suspend. Every action is audited with its principal.
 
+**Onboarding (ADR 0011)** works through the CLI: a fresh install logs a setup code; `bree auth signup --setup-code` makes the first person its admin; `bree orgs create` and `bree invites create` follow, and invitees sign up and `bree invites accept`. Sign-in is the device flow, approved in the browser. In dev, "Dev sign-in" accepts any email; GitHub needs `BREE_GITHUB_CLIENT_ID` and `BREE_GITHUB_CLIENT_SECRET_FILE`. `BREE_DB` picks another dev database, for trying a fresh install beside the main one. `mix bree.setup_code` issues a new code.
+
 Open:
 
 - **Harness permissions never reach the core.** Claude Code starts in its `auto` mode and approves its own tool use, so `Bree.Policy.permission/2` isn't consulted. Front agents run without built-in tools (`builtin_tools: false`), which is enforced. For task agents, decide whether the core should see these requests (a fixed permission mode) or the sandbox and gateways are enough.
@@ -41,3 +43,4 @@ Open:
 - **The router's Ed25519 gap** (see Dev topology) needs an upstream fix or a sidecar before production.
 - **No lifecycle for old conversations and tasks:** their actors are never deleted.
 - **No retention** for the runner's event log or the core's copy of it.
+- **The dev org's principals predate users.** The `mix bree` dev tokens still work; people who sign up through the CLI get their own memberships.

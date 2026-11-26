@@ -97,8 +97,15 @@ defmodule BreeWeb.SignInController do
     end
   end
 
+  # Signing out keeps a device code being approved, so someone else can sign in and approve it.
   def delete(conn, _params) do
-    conn |> configure_session(drop: true) |> redirect(to: "/signin")
+    code = get_session(conn, :user_code)
+
+    conn
+    |> clear_session()
+    |> configure_session(renew: true)
+    |> then(&if(code, do: put_session(&1, :user_code, code), else: &1))
+    |> redirect(to: "/signin")
   end
 
   defp invite_hint,

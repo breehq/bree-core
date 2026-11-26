@@ -16,7 +16,8 @@ defmodule Bree.Auth.Providers.Dev do
   def enabled?, do: @compiled and Application.get_env(:bree, __MODULE__, [])[:enabled] == true
 
   @impl true
-  def authorize_url(state, _redirect_uri), do: "/auth/dev?" <> URI.encode_query(%{state: state})
+  def authorize_url(state, _redirect_uri),
+    do: "/auth/dev/form?" <> URI.encode_query(%{state: state})
 
   @impl true
   def identity(%{"email" => email} = params, _) when is_binary(email) do
