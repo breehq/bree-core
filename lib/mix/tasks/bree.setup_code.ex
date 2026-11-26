@@ -7,9 +7,14 @@ defmodule Mix.Tasks.Bree.SetupCode do
   """
   use Mix.Task
 
+  # Starts only the database: running beside a live server must not start a
+  # second set of agent coordinators.
   @impl true
   def run(_args) do
-    Mix.Task.run("app.start")
+    Mix.Task.run("app.config")
+    {:ok, _} = Application.ensure_all_started(:ecto_sql)
+    {:ok, _} = Application.ensure_all_started(:postgrex)
+    {:ok, _} = Bree.Repo.Postgres.start_link()
     code = Bree.Auth.SetupCodes.issue()
     Mix.shell().info("Setup code (works once, for 24 hours): #{code}")
     Mix.shell().info("Use it with: bree auth signup --server <URL> --setup-code #{code}")
