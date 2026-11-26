@@ -3,12 +3,15 @@ defmodule Bree.LogFormatter do
   Formats log events as one JSON object per line (ADR 0015): `time`, `level`,
   `msg`, `service`, and the correlation keys in the event's metadata. Only
   listed keys are written, so metadata can never carry a secret into the logs.
+  A message logged with `secret: true` is withheld: only the console sees it.
   """
 
   @keys ~w(request_id org_id principal_id agent_id actor turn_id task_id environment build_id
            tree template warm_tag image trace_id)a
 
   def format(%{level: level, msg: msg, meta: meta}, _config) do
+    msg = if meta[:secret], do: {:string, "(withheld: this message carries a secret)"}, else: msg
+
     fields =
       for key <- @keys, value = meta[key], value != nil, into: %{} do
         {key, scalar(value)}

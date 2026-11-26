@@ -33,4 +33,15 @@ defmodule Bree.LogFormatterTest do
     refute Map.has_key?(decoded, "token")
     refute Map.has_key?(decoded, "pid")
   end
+
+  test "a message marked secret is withheld" do
+    line =
+      Bree.LogFormatter.format(
+        %{level: :warning, msg: {:string, "code ABCD-EFGH"}, meta: %{secret: true}},
+        %{}
+      )
+      |> IO.iodata_to_binary()
+
+    refute line =~ "ABCD"
+  end
 end

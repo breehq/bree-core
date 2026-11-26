@@ -43,13 +43,16 @@ defmodule Bree.Auth.SetupCodes do
   end
 
   defp announce(code) do
-    Logger.warning("""
-    This install has no organizations. Set it up with:
+    Logger.warning(
+      """
+      This install has no organizations. Set it up with:
 
-        bree auth signup --server <this server's URL> --setup-code #{code}
+          bree auth signup --server <this server's URL> --setup-code #{code}
 
-    The code works once and expires in #{@ttl_hours} hours.
-    """)
+      The code works once and expires in #{@ttl_hours} hours.
+      """,
+      secret: true
+    )
   end
 
   def needed? do
