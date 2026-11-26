@@ -28,11 +28,15 @@ config :bree, BreeWeb.Endpoint,
     (fn ->
        path = Path.expand("../.dev-secret-key-base", __DIR__)
 
-       with {:error, _} <- File.read(path) do
-         key = :crypto.strong_rand_bytes(48) |> Base.encode64()
-         File.write!(path, key)
-         File.chmod!(path, 0o600)
-         key
+       case File.read(path) do
+         {:ok, key} ->
+           String.trim(key)
+
+         {:error, _} ->
+           key = :crypto.strong_rand_bytes(48) |> Base.encode64()
+           File.write!(path, key)
+           File.chmod!(path, 0o600)
+           key
        end
      end).(),
   watchers: []
