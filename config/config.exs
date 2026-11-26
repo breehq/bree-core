@@ -37,7 +37,8 @@ config :bree, Bree.Tools,
     Bree.Tools.Tasks.MessageTask,
     Bree.Tools.Tasks.TaskStatus,
     Bree.Tools.Tasks.TaskEvents,
-    Bree.Tools.Tasks.CancelTask
+    Bree.Tools.Tasks.CancelTask,
+    Bree.Tools.Tasks.ListEnvironments
   ]
 
 # Configure Elixir's Logger

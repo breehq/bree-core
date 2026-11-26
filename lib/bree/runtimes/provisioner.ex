@@ -1,31 +1,51 @@
 defmodule Bree.Runtimes.Provisioner do
   @moduledoc """
-  Brings one organization's runtime up to the current spec: creates its
-  atespace, creates the template, and waits for the template's golden snapshot.
-  One per organization at a time; it stops when done.
+  Builds the template for one target: an organization's front runtime or one
+  of its environments (ADRs 0012, 0014). It makes sure the organization's
+  atespace exists, creates the template for the current spec (shared by every
+  target with the same spec), waits for its golden snapshot, and reports to the
+  target's owner (`mark_ready/4`, `mark_failed/3`). One per target at a time.
   """
-  use GenServer, restart: :temporary
+  use GenServer
   require Logger
   alias Bree.{Audit, Repo, Runtimes, Substrate}
 
   @registry Bree.Runtimes.Registry
   @deadline_ms 15 * 60_000
 
-  def start(org) do
-    case DynamicSupervisor.start_child(Bree.Runtimes.Supervisor, {__MODULE__, org}) do
+  @type target :: %{
+          org: Bree.Accounts.Organization.t(),
+          owner: module,
+          id: Ecto.UUID.t(),
+          label: String.t()
+        }
+
+  @spec start(target) :: {:ok, pid} | {:error, term}
+  def start(target) do
+    case DynamicSupervisor.start_child(Bree.Runtimes.Supervisor, {__MODULE__, target}) do
       {:ok, pid} -> {:ok, pid}
       {:error, {:already_started, pid}} -> {:ok, pid}
       other -> other
     end
   end
 
-  def start_link(org),
-    do: GenServer.start_link(__MODULE__, org, name: {:via, Registry, {@registry, org.id}})
+  def child_spec(target),
+    do: %{
+      id: {__MODULE__, target.id},
+      start: {__MODULE__, :start_link, [target]},
+      restart: :temporary
+    }
+
+  def start_link(target),
+    do:
+      GenServer.start_link(__MODULE__, target,
+        name: {:via, Registry, {@registry, {target.owner, target.id}}}
+      )
 
   @impl true
-  def init(org) do
-    Repo.put_org(org.id)
-    {:ok, %{org: org, spec: nil, deadline: nil}, {:continue, :start}}
+  def init(target) do
+    Repo.put_org(target.org.id)
+    {:ok, %{target: target, org: target.org, spec: nil, deadline: nil}, {:continue, :start}}
   end
 
   @impl true
@@ -46,8 +66,9 @@ defmodule Bree.Runtimes.Provisioner do
   def handle_info(:poll, %{org: org, spec: spec} = state) do
     case Substrate.get_actor_template(org.atespace, spec.name) do
       {:ok, %{golden_tag: tag}} when is_binary(tag) ->
-        Runtimes.mark_ready(org.id, spec.name, spec.digest)
-        Audit.record!(org.id, "runtime.ready", data: %{template: spec.name})
+        %{owner: owner, id: id, label: label} = state.target
+        owner.mark_ready(org.id, id, spec.name, spec.digest)
+        Audit.record!(org.id, "template.ready", data: %{template: spec.name, for: label})
         {:stop, :normal, state}
 
       {:ok, %{error: error}} when is_binary(error) ->
@@ -69,10 +90,10 @@ defmodule Bree.Runtimes.Provisioner do
     end
   end
 
-  defp fail(%{org: org} = state, error) do
-    Logger.error("runtime for #{org.slug}: #{error}")
-    Runtimes.mark_failed(org.id, error)
-    Audit.record!(org.id, "runtime.failed", outcome: "error", data: %{error: error})
+  defp fail(%{org: org, target: %{owner: owner, id: id, label: label}} = state, error) do
+    Logger.error("#{label} of #{org.slug}: #{error}")
+    owner.mark_failed(org.id, id, error)
+    Audit.record!(org.id, "template.failed", outcome: "error", data: %{error: error, for: label})
     {:stop, :normal, state}
   end
 

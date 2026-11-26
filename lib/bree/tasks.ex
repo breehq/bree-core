@@ -15,43 +15,50 @@ defmodule Bree.Tasks do
 
   @relay_text_limit 4_000
 
-  @doc "Starts a task for `principal`, asked for by the front agent of the conversation."
+  @doc """
+  Starts a task for `principal`, asked for by the front agent of the conversation,
+  in the environment `attrs[:environment]` names (or the organization's only one).
+  """
   def start(%Agent{kind: "front"} = front, %Principal{} = principal, attrs) do
     changeset = Task.changeset(%Task{}, attrs)
 
-    if changeset.valid? do
-      org = Repo.get!(Bree.Accounts.Organization, front.org_id)
-
-      {:ok, task} =
-        Repo.transact(fn ->
-          agent = Agents.create_agent!(org, front.conversation_id, "task")
-
-          task =
-            changeset
-            |> Ecto.Changeset.change(
-              org_id: org.id,
-              conversation_id: front.conversation_id,
-              agent_id: agent.id,
-              requested_by_id: principal.id,
-              status: "working"
-            )
-            |> Repo.insert!()
-
-          {:ok, task}
-        end)
-
-      Audit.record!(org.id, "task.started",
-        principal_id: principal.id,
-        agent_id: front.id,
-        subject: task,
-        data: %{title: task.title}
-      )
-
-      {:ok, _} = Agents.send_message(agent!(task), principal, task.intent, "front_agent")
-      {:ok, task}
-    else
-      {:error, changeset}
+    with true <- changeset.valid? || {:error, changeset},
+         {:ok, env} <- Bree.Environments.for_task(front.org_id, attrs[:environment]) do
+      start(front, principal, changeset, env)
     end
+  end
+
+  defp start(front, principal, changeset, env) do
+    org = Repo.get!(Bree.Accounts.Organization, front.org_id)
+
+    {:ok, task} =
+      Repo.transact(fn ->
+        agent = Agents.create_agent!(org, front.conversation_id, "task")
+
+        task =
+          changeset
+          |> Ecto.Changeset.change(
+            org_id: org.id,
+            conversation_id: front.conversation_id,
+            agent_id: agent.id,
+            environment_id: env.id,
+            requested_by_id: principal.id,
+            status: "working"
+          )
+          |> Repo.insert!()
+
+        {:ok, task}
+      end)
+
+    Audit.record!(org.id, "task.started",
+      principal_id: principal.id,
+      agent_id: front.id,
+      subject: task,
+      data: %{title: task.title, environment: env.name}
+    )
+
+    {:ok, _} = Agents.send_message(agent!(task), principal, task.intent, "front_agent")
+    {:ok, task}
   end
 
   def get(org_id, id) do
@@ -107,6 +114,7 @@ defmodule Bree.Tasks do
       id: task.id,
       title: task.title,
       status: task.status,
+      environment: Bree.Environments.get!(task.org_id, task.environment_id).name,
       sandbox: agent.status,
       turns: length(turns),
       current_turn: last && Map.take(last, [:id, :status, :stop_reason, :error]),

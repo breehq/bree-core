@@ -41,6 +41,14 @@ defmodule Bree.CoordinatorTest do
       spec_digest: "test"
     })
 
+    Repo.insert!(%Bree.Environments.Environment{
+      org_id: org.id,
+      name: "default",
+      status: "ready",
+      template: "sandbox-test",
+      spec_digest: "test"
+    })
+
     scope = Scope.new(org, ada)
     {:ok, _} = Bree.Secrets.put(scope, "anthropic", "anthropic_oauth_token", "sk-ant-oat-test")
     %{org: org, ada: ada, bob: bob, scope: scope}
@@ -207,6 +215,53 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
+  test "a task's workspace starts from its environment's template; front agents from the runtime's",
+       ctx do
+    Repo.insert!(%Bree.Environments.Environment{
+      org_id: ctx.org.id,
+      name: "api",
+      status: "ready",
+      template: "sandbox-api",
+      spec_digest: "test"
+    })
+
+    test = self()
+
+    stub(Bree.SubstrateMock, :create_actor, fn _, name, template ->
+      send(test, {:created, name, template})
+      {:ok, %{name: name}}
+    end)
+
+    {:ok, conv} = Conversations.create(ctx.scope)
+    front = Repo.reload(conv.front_agent)
+    {:ok, %{turn: t}} = Conversations.say(ctx.scope, conv, "hi")
+    assert_turn(t, "completed")
+    front_actor = front.actor_name
+    assert_received {:created, ^front_actor, "sandbox-test"}
+
+    tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
+
+    assert {:error, "the organization has several environments (api, default); name one"} =
+             StartTask.call(tool_ctx, %{"title" => "x", "instructions" => "y"})
+
+    {:ok, %{task_id: id}} =
+      StartTask.call(tool_ctx, %{
+        "title" => "API work",
+        "instructions" => "y",
+        "environment" => "api"
+      })
+
+    {:ok, task} = Tasks.get(ctx.org.id, id)
+    task_actor = Tasks.agent!(task).actor_name
+    assert_receive {:created, ^task_actor, "sandbox-api"}, 2_000
+    assert Tasks.status(task).environment == "api"
+
+    assert {:ok, %{environments: [%{name: "api"}, %{name: "default"}]}} =
+             Bree.Tools.Tasks.ListEnvironments.call(tool_ctx, %{})
+
+    stop_servers()
+  end
+
   test "an agent waits for its organization's runtime, then runs its queued turn", ctx do
     Repo.update_all(Bree.Runtimes.Runtime, set: [status: "provisioning", template: nil])
     {:ok, conv} = Conversations.create(ctx.scope)
@@ -215,7 +270,7 @@ defmodule Bree.CoordinatorTest do
     assert Repo.reload(turn).status == "queued"
     assert Repo.reload(conv.front_agent).status == "pending"
 
-    Bree.Runtimes.mark_ready(ctx.org.id, "sandbox-new", "new")
+    Bree.Runtimes.mark_ready(ctx.org.id, ctx.org.id, "sandbox-new", "new")
     assert_turn(turn, "completed")
     stop_servers()
   end

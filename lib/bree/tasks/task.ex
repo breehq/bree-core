@@ -9,6 +9,7 @@ defmodule Bree.Tasks.Task do
     field :conversation_id, :binary_id
     field :agent_id, :binary_id
     field :requested_by_id, :binary_id
+    field :environment_id, :binary_id
     field :title, :string
     field :intent, :string
     field :status, :string

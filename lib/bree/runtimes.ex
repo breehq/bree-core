@@ -1,7 +1,8 @@
 defmodule Bree.Runtimes do
   @moduledoc """
-  Organizations' runtimes on Substrate (ADR 0012). Creating an organization
-  starts provisioning; agents start once their organization's runtime is ready.
+  Organizations' front runtimes on Substrate (ADRs 0012, 0014): the atespace and
+  the template front agents start from. Task agents start from their task's
+  environment (`Bree.Environments`) instead.
   """
   import Ecto.Query
   alias Bree.Repo
@@ -24,17 +25,21 @@ defmodule Bree.Runtimes do
 
     case Spec.current() do
       {:ok, spec} ->
-        if runtime.spec_digest != spec.digest and autostart?(), do: Provisioner.start(org)
+        if runtime.spec_digest != spec.digest and autostart?(),
+          do:
+            Provisioner.start(%{org: org, owner: __MODULE__, id: org.id, label: "front runtime"})
+
         {:ok, runtime}
 
       {:error, error} ->
-        mark_failed(org.id, error)
+        mark_failed(org.id, org.id, error)
         {:error, error}
     end
   end
 
+  @doc false
   # Off in tests, which drive the provisioner themselves.
-  defp autostart?, do: Application.get_env(:bree, __MODULE__)[:autostart] != false
+  def autostart?, do: Application.get_env(:bree, __MODULE__)[:autostart] != false
 
   @doc "Retries a failed runtime."
   def retry(%Organization{} = org) do
@@ -68,12 +73,12 @@ defmodule Bree.Runtimes do
   end
 
   @doc false
-  def mark_ready(org_id, template, digest) do
+  def mark_ready(org_id, _id, template, digest) do
     set_fields(org_id, status: "ready", template: template, spec_digest: digest, error: nil)
   end
 
   @doc false
-  def mark_failed(org_id, error) do
+  def mark_failed(org_id, _id, error) do
     Repo.with_org(org_id, fn ->
       case Repo.get(Runtime, org_id) do
         # A runtime that already serves a template keeps serving it.

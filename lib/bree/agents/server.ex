@@ -148,7 +148,7 @@ defmodule Bree.Agents.Server do
   ## Provisioning
 
   defp provision(%{agent: agent, org: org} = state) do
-    case Bree.Runtimes.for_agent(org) do
+    case template_for(agent, org) do
       {:ok, template} ->
         provision(state, template)
 
@@ -160,6 +160,14 @@ defmodule Bree.Agents.Server do
       {:error, why} ->
         provision_failed(state, why)
     end
+  end
+
+  # Front agents start from the organization's front runtime; task agents from their task's environment.
+  defp template_for(%{kind: "front"}, org), do: Bree.Runtimes.for_agent(org)
+
+  defp template_for(%{kind: "task"} = agent, org) do
+    task = Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
+    org.id |> Bree.Environments.get!(task.environment_id) |> Bree.Environments.template()
   end
 
   defp provision(%{agent: agent, org: org} = state, template) do

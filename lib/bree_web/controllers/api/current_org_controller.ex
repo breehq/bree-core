@@ -15,12 +15,16 @@ defmodule BreeWeb.Api.CurrentOrgController do
     %{org: org, principal: me} = conn.assigns.scope
     runtime = Runtimes.get(org.id)
     models = Models.list(conn.assigns.scope)
+    envs = Bree.Environments.list(org.id)
 
     json(conn, %{
       organization: JSON.membership({org, me}),
       runtime: runtime_json(runtime),
       models: Enum.map(models, &JSON.render/1),
-      ready: runtime != nil and runtime.template != nil and models != []
+      environments: Enum.map(envs, &JSON.render/1),
+      ready:
+        runtime != nil and runtime.template != nil and models != [] and
+          Enum.any?(envs, &(&1.template != nil))
     })
   end
 

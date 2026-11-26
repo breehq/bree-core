@@ -18,7 +18,9 @@ defmodule Bree.RuntimesTest do
   end
 
   defp provision(org) do
-    {:ok, pid} = Provisioner.start(org)
+    {:ok, pid} =
+      Provisioner.start(%{org: org, owner: Runtimes, id: org.id, label: "front runtime"})
+
     ref = Process.monitor(pid)
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
     Runtimes.get(org.id)

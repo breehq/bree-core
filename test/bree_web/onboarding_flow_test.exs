@@ -115,7 +115,19 @@ defmodule BreeWeb.OnboardingFlowTest do
 
     assert json_response(bad, 422)["error"] == "invalid"
 
+    envs = build_conn() |> api(token, "acme") |> get("/api/v0/environments") |> json_response(200)
+    assert [%{"name" => "default", "status" => "provisioning"}] = envs["environments"]
+
+    made = build_conn() |> api(token, "acme") |> post("/api/v0/environments", %{name: "api"})
+    assert json_response(made, 201)["environment"]["name"] == "api"
+
+    assert build_conn()
+           |> api(token, "acme")
+           |> get("/api/v0/environments/api")
+           |> json_response(200)
+
     org = build_conn() |> api(token, "acme") |> get("/api/v0/org") |> json_response(200)
+    assert [%{"name" => "api"}, %{"name" => "default"}] = org["environments"]
     assert org["runtime"]["status"] == "provisioning"
     assert [%{"provider" => "anthropic"}] = org["models"]
     refute org["ready"]
@@ -160,6 +172,11 @@ defmodule BreeWeb.OnboardingFlowTest do
       |> post("/api/v0/invitations", %{email: "c@acme.test"})
 
     assert json_response(denied, 403)["error"] == "insufficient_scope"
+
+    member_env =
+      build_conn() |> api(bob_token, "acme") |> post("/api/v0/environments", %{name: "x"})
+
+    assert json_response(member_env, 403)["error"] == "insufficient_scope"
 
     member_set =
       build_conn()

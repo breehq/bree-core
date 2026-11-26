@@ -50,6 +50,10 @@ defmodule BreeWeb.Router do
     pipe_through [:api, :api_auth, :org]
 
     get "/org", CurrentOrgController, :show
+    get "/environments", EnvironmentController, :index
+    post "/environments", EnvironmentController, :create
+    get "/environments/:name", EnvironmentController, :show
+    post "/environments/:name/retry", EnvironmentController, :retry
     post "/org/runtime/retry", CurrentOrgController, :retry
     get "/members", MemberController, :index
     get "/models", ModelController, :index

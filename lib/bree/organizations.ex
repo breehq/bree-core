@@ -68,6 +68,7 @@ defmodule Bree.Organizations do
       {:ok, org} ->
         # A runtime that can't start records why; the organization exists either way.
         Bree.Runtimes.ensure(org)
+        Bree.Environments.create_default(org)
         {:ok, org, :created}
 
       {:error, %Ecto.Changeset{} = cs} ->
