@@ -17,19 +17,39 @@ defmodule Bree.Auth.SetupCodes do
   def child_spec(_), do: %{id: __MODULE__, start: {__MODULE__, :start_link, []}}
 
   def start_link do
-    if announce?() and needed?() do
-      code = issue()
+    cond do
+      not announce?() or not needed?() ->
+        :ok
 
-      Logger.warning("""
-      This install has no organizations. Set it up with:
+      # Restarting mustn't retire a code someone is signing up with.
+      outstanding?() ->
+        Logger.warning(
+          "This install has no organizations and an unused setup code. Lost it? Issue a new one: mix bree.setup_code"
+        )
 
-          bree auth signup --server <this server's URL> --setup-code #{code}
-
-      The code works once and expires in #{@ttl_hours} hours.
-      """)
+      true ->
+        announce(issue())
     end
 
     :ignore
+  end
+
+  defp outstanding? do
+    now = DateTime.utc_now()
+
+    Repo.system(fn ->
+      Repo.exists?(from c in SetupCode, where: is_nil(c.used_at) and c.expires_at > ^now)
+    end)
+  end
+
+  defp announce(code) do
+    Logger.warning("""
+    This install has no organizations. Set it up with:
+
+        bree auth signup --server <this server's URL> --setup-code #{code}
+
+    The code works once and expires in #{@ttl_hours} hours.
+    """)
   end
 
   def needed? do
