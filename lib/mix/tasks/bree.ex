@@ -41,6 +41,8 @@ defmodule Mix.Tasks.Bree do
       Accounts.get_organization_by_slug("dev") ||
         elem(Accounts.create_organization(%{name: "Dev", slug: "dev", atespace: "bree-dev"}), 1)
 
+    Bree.Repo.put_org(org.id)
+
     principal =
       Accounts.get_principal_by_handle(org, handle) ||
         elem(

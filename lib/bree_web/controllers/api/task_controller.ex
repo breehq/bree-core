@@ -5,6 +5,9 @@ defmodule BreeWeb.Api.TaskController do
   alias Bree.Tasks
   alias BreeWeb.Api.{EventStream, JSON}
 
+  def action(conn, opts),
+    do: Bree.Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
+
   def show(conn, %{"id" => id}) do
     with {:ok, task} <- fetch(conn, id), do: json(conn, Tasks.status(task))
   end

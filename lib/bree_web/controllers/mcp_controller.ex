@@ -3,6 +3,11 @@ defmodule BreeWeb.MCPController do
 
   alias BreeWeb.MCP
 
+  def action(%{assigns: %{tool_context: ctx}} = conn, opts),
+    do: Bree.Repo.with_org(ctx.org.id, fn -> super(conn, opts) end)
+
+  def action(conn, opts), do: super(conn, opts)
+
   def post(conn, _params) do
     version = conn |> get_req_header("mcp-protocol-version") |> List.first()
 

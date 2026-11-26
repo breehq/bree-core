@@ -28,7 +28,7 @@ defmodule Bree.Conversations do
       subject: conversation
     )
 
-    Agents.Server.kick(conversation.front_agent.id)
+    Agents.Server.kick(conversation.front_agent)
     {:ok, conversation}
   end
 

@@ -7,21 +7,30 @@ defmodule BreeWeb.ApiTest do
   setup :set_mox_global
 
   setup %{conn: conn} do
-    Ecto.Adapters.SQL.Sandbox.mode(Repo, {:shared, self()})
+    Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, {:shared, self()})
     stub(Bree.SubstrateMock, :create_actor, fn _, name, _ -> {:ok, %{name: name}} end)
     stub(Bree.SubstrateMock, :put_egress_policy, fn _, _, _ -> {:ok, %{}} end)
     stub(Bree.SubstrateMock, :suspend_actor, fn _, _, _ -> {:ok, %{}} end)
     stub(Bree.RunnerMock, :put_session, fn _, _ -> {:ok, %{}} end)
 
     {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
-    {:ok, ada} = Accounts.create_principal(org, %{kind: "human", handle: "ada", name: "Ada"})
-    {:ok, token} = Accounts.issue_api_token(ada, "test")
+
+    {:ok, token} =
+      Repo.with_org(org.id, fn ->
+        {:ok, ada} = Accounts.create_principal(org, %{kind: "human", handle: "ada", name: "Ada"})
+        Accounts.issue_api_token(ada, "test")
+      end)
 
     {:ok, other} =
       Accounts.create_organization(%{name: "Other", slug: "other", atespace: "other"})
 
-    {:ok, eve} = Accounts.create_principal(other, %{kind: "human", handle: "eve", name: "Eve"})
-    {:ok, eve_token} = Accounts.issue_api_token(eve, "test")
+    {:ok, eve_token} =
+      Repo.with_org(other.id, fn ->
+        {:ok, eve} =
+          Accounts.create_principal(other, %{kind: "human", handle: "eve", name: "Eve"})
+
+        Accounts.issue_api_token(eve, "test")
+      end)
 
     on_exit(fn ->
       for {_, pid, _, _} <- DynamicSupervisor.which_children(Bree.Agents.ServerSupervisor),

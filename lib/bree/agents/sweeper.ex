@@ -18,7 +18,10 @@ defmodule Bree.Agents.Sweeper do
 
   @impl true
   def handle_info(:sweep, state) do
-    for id <- Agents.agent_ids_with_work(), Server.whereis(id) == nil, do: Server.kick(id)
+    for agent <- Agents.agents_with_work(),
+        Server.whereis(agent.id) == nil,
+        do: Server.kick(agent)
+
     Process.send_after(self(), :sweep, interval())
     {:noreply, state}
   end

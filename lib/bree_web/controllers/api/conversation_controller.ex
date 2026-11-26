@@ -4,6 +4,9 @@ defmodule BreeWeb.Api.ConversationController do
   alias Bree.{Conversations, Tasks}
   alias BreeWeb.Api.{EventStream, JSON}
 
+  def action(conn, opts),
+    do: Bree.Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
+
   def create(conn, params) do
     {:ok, c} = Conversations.create(conn.assigns.scope, %{title: params["title"]})
     conn |> put_status(201) |> json(JSON.render(c))

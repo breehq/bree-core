@@ -12,7 +12,13 @@ defmodule BreeWeb.MCPControllerTest do
 
   setup do
     n = System.unique_integer([:positive])
-    org = Repo.insert!(%Organization{name: "Acme", slug: "acme-#{n}", atespace: "acme-#{n}"})
+
+    org =
+      Repo.system(fn ->
+        Repo.insert!(%Organization{name: "Acme", slug: "acme-#{n}", atespace: "acme-#{n}"})
+      end)
+
+    Repo.put_org(org.id)
 
     principal =
       Repo.insert!(%Principal{org_id: org.id, kind: "human", handle: "ann", name: "Ann"})

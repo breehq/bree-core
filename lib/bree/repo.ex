@@ -1,5 +1,162 @@
 defmodule Bree.Repo do
-  use Ecto.Repo,
-    otp_app: :bree,
-    adapter: Ecto.Adapters.Postgres
+  @moduledoc """
+  The core's way into Postgres (ADR 0009). A process declares whom it works for:
+  one organization (`with_org/2`, `put_org/1`) or the system (`system/1`), which is
+  only for finding out which organization something belongs to. Each call runs in
+  a transaction that passes the scope to Postgres, whose row-level security
+  enforces it. A call without a scope raises.
+  """
+
+  alias Bree.Repo.Postgres, as: Pg
+  alias Bree.Repo.ScopeError
+
+  @scope :bree_repo_scope
+  @tx_scope :bree_repo_tx_scope
+  @result :bree_repo_result
+
+  @type scope :: {:org, Ecto.UUID.t()} | :system
+
+  @doc "Runs `fun` working for the organization `org_id`."
+  def with_org(org_id, fun), do: with_scope({:org, uuid!(org_id)}, fun)
+
+  @doc "Runs `fun` across organizations. Only for resolving which organization something belongs to."
+  def system(fun), do: with_scope(:system, fun)
+
+  @doc "Declares that the calling process works for `org_id` from now on."
+  def put_org(org_id) do
+    scope = {:org, uuid!(org_id)}
+
+    case Process.get(@scope) do
+      nil -> Process.put(@scope, scope)
+      ^scope -> nil
+      other -> raise ScopeError, "this process already works for #{inspect(other)}"
+    end
+
+    :ok
+  end
+
+  @spec scope() :: scope | nil
+  def scope, do: Process.get(@scope)
+
+  defp with_scope(scope, fun) do
+    case Process.get(@tx_scope) do
+      nil ->
+        :ok
+
+      ^scope ->
+        :ok
+
+      other ->
+        raise ScopeError,
+              "can't switch to #{inspect(scope)} inside a transaction for #{inspect(other)}"
+    end
+
+    previous = Process.put(@scope, scope)
+
+    try do
+      fun.()
+    after
+      if previous, do: Process.put(@scope, previous), else: Process.delete(@scope)
+    end
+  end
+
+  defp uuid!(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> id
+      :error -> raise ArgumentError, "not an organization id: #{inspect(id)}"
+    end
+  end
+
+  ## Calls
+
+  for {name, arity} <- [
+        all: 1,
+        one: 1,
+        one!: 1,
+        get: 2,
+        get!: 2,
+        get_by: 2,
+        get_by!: 2,
+        exists?: 1,
+        insert: 1,
+        insert!: 1,
+        insert_all: 2,
+        update: 1,
+        update!: 1,
+        update_all: 2,
+        delete: 1,
+        delete!: 1,
+        delete_all: 1,
+        preload: 2,
+        reload: 1,
+        reload!: 1
+      ] do
+    args = Macro.generate_arguments(arity, __MODULE__)
+
+    def unquote(name)(unquote_splicing(args), opts \\ []),
+      do: run(fn -> Pg.unquote(name)(unquote_splicing(args), opts) end)
+  end
+
+  def aggregate(queryable, aggregate, field_or_opts \\ []),
+    do: run(fn -> Pg.aggregate(queryable, aggregate, field_or_opts) end)
+
+  def aggregate(queryable, aggregate, field, opts),
+    do: run(fn -> Pg.aggregate(queryable, aggregate, field, opts) end)
+
+  def transact(fun, opts \\ []), do: run(fn -> Pg.transact(fun, opts) end)
+
+  defdelegate rollback(value), to: Pg
+  defdelegate in_transaction?, to: Pg
+
+  defp run(fun) do
+    scope =
+      Process.get(@scope) || raise ScopeError, "no organization scope for this database call"
+
+    case Process.get(@tx_scope) do
+      ^scope -> fun.()
+      nil -> in_scoped_transaction(scope, fun)
+    end
+  end
+
+  # A nested rollback inside `fun` (a failed `transact`) rolls this transaction back
+  # too; the caller still gets `fun`'s own result.
+  defp in_scoped_transaction(scope, fun) do
+    outcome =
+      Pg.transaction(fn ->
+        Process.put(@tx_scope, scope)
+
+        try do
+          declare(scope)
+          result = fun.()
+          Process.put(@result, result)
+          result
+        after
+          Process.delete(@tx_scope)
+        end
+      end)
+
+    stashed = Process.delete(@result)
+
+    case outcome do
+      {:ok, result} -> result
+      {:error, _} when stashed != nil -> stashed
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp declare({:org, org_id}),
+    do:
+      Pg.query!(
+        "SELECT set_config('bree.org_id', $1, true), set_config('bree.system', '', true)",
+        [org_id],
+        log: false
+      )
+
+  defp declare(:system),
+    do:
+      Pg.query!(
+        "SELECT set_config('bree.org_id', '', true), set_config('bree.system', 'on', true)",
+        [],
+        log: false
+      )
 end

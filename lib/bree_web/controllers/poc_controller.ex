@@ -15,17 +15,30 @@ defmodule BreeWeb.PocController do
     import Ecto.Query
 
     people =
-      Bree.Repo.all(from p in Accounts.Principal, where: p.org_id == ^org.id and p.kind == "human", order_by: p.name)
+      Bree.Repo.with_org(org.id, fn ->
+        Bree.Repo.all(
+          from p in Accounts.Principal,
+            where: p.org_id == ^org.id and p.kind == "human",
+            order_by: p.name
+        )
+      end)
 
     json(conn, %{principals: Enum.map(people, &%{handle: &1.handle, name: &1.name})})
   end
 
   def token(conn, %{"handle" => handle} = params) do
     org = dev_org()
+    Bree.Repo.with_org(org.id, fn -> issue(conn, org, handle, params) end)
+  end
 
+  defp issue(conn, org, handle, params) do
     principal =
       Accounts.get_principal_by_handle(org, handle) ||
-        case Accounts.create_principal(org, %{kind: "human", handle: handle, name: params["name"] || String.capitalize(handle)}) do
+        case Accounts.create_principal(org, %{
+               kind: "human",
+               handle: handle,
+               name: params["name"] || String.capitalize(handle)
+             }) do
           {:ok, p} -> p
           {:error, _} -> nil
         end

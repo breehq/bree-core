@@ -21,7 +21,7 @@ defmodule BreeWeb.MCP.Auth do
       assign(conn, :tool_context, %Context{
         agent: agent,
         org: org,
-        principal: turn_principal(agent)
+        principal: Bree.Repo.with_org(org.id, fn -> turn_principal(agent) end)
       })
     else
       {:error, reason} ->

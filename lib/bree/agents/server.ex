@@ -18,24 +18,25 @@ defmodule Bree.Agents.Server do
   @supervisor Bree.Agents.ServerSupervisor
   @poll_wait 25
 
-  def start_link(agent_id), do: GenServer.start_link(__MODULE__, agent_id, name: via(agent_id))
+  def start_link({_org_id, agent_id} = key),
+    do: GenServer.start_link(__MODULE__, key, name: via(agent_id))
 
-  def child_spec(agent_id),
+  def child_spec({_org_id, agent_id} = key),
     do: %{
       id: {__MODULE__, agent_id},
-      start: {__MODULE__, :start_link, [agent_id]},
+      start: {__MODULE__, :start_link, [key]},
       restart: :transient
     }
 
   defp via(agent_id), do: {:via, Registry, {@registry, agent_id}}
 
   @doc "Makes sure the agent's server runs and looks for queued work."
-  def kick(agent_id) do
-    with {:ok, pid} <- ensure_started(agent_id), do: GenServer.cast(pid, :kick)
+  def kick(%{id: _, org_id: _} = agent) do
+    with {:ok, pid} <- ensure_started(agent), do: GenServer.cast(pid, :kick)
   end
 
-  def cancel(agent_id, turn_id) do
-    with {:ok, pid} <- ensure_started(agent_id), do: GenServer.call(pid, {:cancel, turn_id})
+  def cancel(%{id: _, org_id: _} = agent, turn_id) do
+    with {:ok, pid} <- ensure_started(agent), do: GenServer.call(pid, {:cancel, turn_id})
   end
 
   def whereis(agent_id) do
@@ -45,8 +46,8 @@ defmodule Bree.Agents.Server do
     end
   end
 
-  defp ensure_started(agent_id) do
-    case DynamicSupervisor.start_child(@supervisor, {__MODULE__, agent_id}) do
+  defp ensure_started(%{id: agent_id, org_id: org_id}) do
+    case DynamicSupervisor.start_child(@supervisor, {__MODULE__, {org_id, agent_id}}) do
       {:ok, pid} -> {:ok, pid}
       {:error, {:already_started, pid}} -> {:ok, pid}
       {:error, reason} -> {:error, reason}
@@ -56,8 +57,9 @@ defmodule Bree.Agents.Server do
   ## Server
 
   @impl true
-  def init(agent_id) do
+  def init({org_id, agent_id}) do
     Process.flag(:trap_exit, true)
+    Repo.put_org(org_id)
 
     {:ok, %{agent_id: agent_id, agent: nil, org: nil, running: nil, follower: nil, idle: nil},
      {:continue, :boot}}

@@ -4,7 +4,7 @@ Goal: a person talks to a **front agent** through the core's API. The front agen
 
 ## Pieces
 
-1. **App.** Phoenix, API only (`Bree` / `BreeWeb`). Postgres. UUIDv7 keys, `org_id` on every tenant table.
+1. **App.** Phoenix, API only (`Bree` / `BreeWeb`). Postgres. UUIDv7 keys, `org_id` on every tenant table, enforced by Postgres ([ADR 0009](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0009-organizations-are-tenants.md)): composite foreign keys, and forced row-level security keyed to the scope each `Bree.Repo` call declares.
 2. **Domain.** Organizations, principals, conversations, messages, agents (`front` or `task`, one actor each), tasks, turns, agent events, audit events.
 3. **Substrate client.** `ateapi` over gRPC, stubs generated from the pinned proto. Creates, suspends and deletes actors, and writes each actor's egress policy.
 4. **Runner client.** HTTP to each runner through Substrate's router, with mTLS and the `ate-target-actor` header. Mints the short-lived EdDSA tokens the runner checks. A follower per agent long-polls `/v0/events`, stores the events and broadcasts them.
@@ -22,7 +22,9 @@ The core runs in Eldar's VM (`mix phx.server`); Substrate runs in kind.
 - **Sandboxes → core:** a Service without a selector (`core.bree-dev.svc`) whose endpoint is the VM's address. Egress policies allow it, with an actor JWT injected.
 - **Core → actor JWT keys:** a port-forward to `svc/idp`.
 
-`bin/dev core` in the home repo sets these up. Then, here: `mix phx.server`, `mix bree setup`, `mix bree new`, `mix bree say <conversation> "…"`.
+`bin/dev core` in the home repo sets these up. Its `ateapi` token lasts 24 hours: run it again when provisioning fails with `invalid bearer token`.
+
+Postgres runs in Docker (`docker compose up -d`). The core connects as `bree`, a role without superuser or `BYPASSRLS`, created by `dev/postgres-init.sql` on a fresh volume. The core refuses to start as any other kind of role. Then, here: `mix phx.server`, `mix bree setup`, `mix bree new`, `mix bree say <conversation> "…"`.
 
 ## Not in this slice
 

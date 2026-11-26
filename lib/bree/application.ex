@@ -9,7 +9,8 @@ defmodule Bree.Application do
   def start(_type, _args) do
     children = [
       BreeWeb.Telemetry,
-      Bree.Repo,
+      Bree.Repo.Postgres,
+      Bree.Repo.Guard,
       {DNSCluster, query: Application.get_env(:bree, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Bree.PubSub},
       Bree.Substrate,

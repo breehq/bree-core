@@ -1,9 +1,9 @@
 import Config
 
 # Configure your database
-config :bree, Bree.Repo,
-  username: "postgres",
-  password: "postgres",
+config :bree, Bree.Repo.Postgres,
+  username: "bree",
+  password: "bree",
   hostname: "localhost",
   port: String.to_integer(System.get_env("BREE_PG_PORT", "54329")),
   database: "bree_dev",

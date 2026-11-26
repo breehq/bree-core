@@ -8,8 +8,10 @@
 import Config
 
 config :bree,
-  ecto_repos: [Bree.Repo],
+  ecto_repos: [Bree.Repo.Postgres],
   generators: [timestamp_type: :utc_datetime, binary_id: true]
+
+config :bree, Bree.Repo.Postgres, priv: "priv/repo"
 
 # Configure the endpoint
 config :bree, BreeWeb.Endpoint,

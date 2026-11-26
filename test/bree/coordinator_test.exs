@@ -10,7 +10,7 @@ defmodule Bree.CoordinatorTest do
   setup :set_mox_global
 
   setup do
-    Ecto.Adapters.SQL.Sandbox.mode(Repo, {:shared, self()})
+    Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, {:shared, self()})
     start_supervised!(Bree.FakeRunner)
     previous = Application.get_env(:bree, Bree.Runner)
     Application.put_env(:bree, Bree.Runner, impl: Bree.FakeRunner)
@@ -30,6 +30,7 @@ defmodule Bree.CoordinatorTest do
     end)
 
     {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+    Repo.put_org(org.id)
     {:ok, ada} = Accounts.create_principal(org, %{kind: "human", handle: "ada", name: "Ada"})
     {:ok, bob} = Accounts.create_principal(org, %{kind: "human", handle: "bob", name: "Bob"})
 

@@ -9,10 +9,11 @@ defmodule Bree.Accounts do
   @token_prefix "bree_"
 
   def create_organization(attrs) do
-    %Organization{} |> Organization.changeset(attrs) |> Repo.insert()
+    Repo.system(fn -> %Organization{} |> Organization.changeset(attrs) |> Repo.insert() end)
   end
 
-  def get_organization_by_slug(slug), do: Repo.get_by(Organization, slug: slug)
+  def get_organization_by_slug(slug),
+    do: Repo.system(fn -> Repo.get_by(Organization, slug: slug) end)
 
   def create_principal(%Organization{id: org_id}, attrs) do
     %Principal{org_id: org_id} |> Principal.changeset(attrs) |> Repo.insert()
@@ -51,7 +52,12 @@ defmodule Bree.Accounts do
   end
 
   @doc "Resolves a bearer token to a scope, or `:error`."
-  def scope_for_token(@token_prefix <> _ = token) do
+  def scope_for_token(@token_prefix <> _ = token),
+    do: Repo.system(fn -> resolve_token(token) end)
+
+  def scope_for_token(_), do: :error
+
+  defp resolve_token(token) do
     query =
       from t in ApiToken,
         join: p in Principal,
@@ -73,8 +79,6 @@ defmodule Bree.Accounts do
         :error
     end
   end
-
-  def scope_for_token(_), do: :error
 
   defp hash(token), do: :crypto.hash(:sha256, token)
 end

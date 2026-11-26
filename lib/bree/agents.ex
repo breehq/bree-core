@@ -79,7 +79,7 @@ defmodule Bree.Agents do
         )
 
         broadcast(agent.id, {:turn, turn})
-        Server.kick(agent.id)
+        Server.kick(agent)
         {:ok, %{message: message, turn: turn}}
 
       {:error, _step, changeset, _} ->
@@ -90,7 +90,7 @@ defmodule Bree.Agents do
   @doc "Cancels a queued or running turn."
   def cancel_turn(%Agent{} = agent, %Principal{} = principal, turn_id) do
     Audit.record!(agent.org_id, "turn.cancel", principal_id: principal.id, agent_id: agent.id)
-    Server.cancel(agent.id, turn_id)
+    Server.cancel(agent, turn_id)
   end
 
   def get_turn!(%Agent{id: agent_id}, id), do: Repo.get_by!(Turn, id: id, agent_id: agent_id)
@@ -198,10 +198,15 @@ defmodule Bree.Agents do
     end)
   end
 
-  @doc "Agents with work in flight, for restarting their servers after the core restarts."
-  def agent_ids_with_work do
-    Repo.all(
-      from t in Turn, where: t.status in ["queued", "running"], distinct: true, select: t.agent_id
-    )
+  @doc "Agents with work in flight in every organization, for restarting their servers."
+  def agents_with_work do
+    Repo.system(fn ->
+      Repo.all(
+        from t in Turn,
+          where: t.status in ["queued", "running"],
+          distinct: true,
+          select: %{id: t.agent_id, org_id: t.org_id}
+      )
+    end)
   end
 end
