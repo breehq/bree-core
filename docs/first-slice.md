@@ -27,7 +27,7 @@ The core runs in Eldar's VM (`mix phx.server`); Substrate runs in kind.
 
 Postgres runs in Docker (`docker compose up -d`). The core connects as `bree`, a role without superuser or `BYPASSRLS`, created by `dev/postgres-init.sql` on a fresh volume. The core refuses to start as any other kind of role. Then, here: `mix phx.server`. A fresh database logs a setup code; from there the `bree` CLI does everything (see bree-cli's README).
 
-The sandbox spec comes from `bin/dev-deploy` in the substrate repo (`substrate/.dev-sandbox.json`); each organization gets its own atespace and template from it. bree-egress (`bin/dev egress` in the home repo) resolves model credentials from the core.
+The sandbox spec comes from `bin/dev-deploy` in the substrate repo (`substrate/.dev-sandbox.json`). Each organization gets its own atespace and a front runtime for its front agents, and each of its environments (ADR 0014; a new organization has `default`) gets a template. Templates are named after the spec's digest, so targets with the same spec share one. bree-egress (`bin/dev egress` in the home repo) resolves model credentials from the core.
 
 ## Not in this slice
 
