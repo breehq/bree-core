@@ -15,14 +15,27 @@ defmodule Bree.FakeRunner do
   @impl true
   def info(_t), do: {:ok, %{"last_seq" => 0}}
 
+  @doc "The next `n` session requests fail with 503, like a sandbox the router can't reach yet."
+  def unreachable(n), do: Agent.update(__MODULE__, &Map.put(&1, :unreachable, n))
+
   @impl true
   def put_session({_, actor}, body) do
-    Agent.update(
-      __MODULE__,
-      &Map.update(&1, :sessions, %{actor => body}, fn s -> Map.put(s, actor, body) end)
-    )
+    Agent.get_and_update(__MODULE__, fn state ->
+      case Map.get(state, :unreachable, 0) do
+        n when n > 0 ->
+          {:unreachable, Map.put(state, :unreachable, n - 1)}
 
-    {:ok, %{"harness_state" => "ready"}}
+        _ ->
+          {:ok, Map.update(state, :sessions, %{actor => body}, &Map.put(&1, actor, body))}
+      end
+    end)
+    |> case do
+      :unreachable ->
+        {:error, %{status: 503, error: "unavailable", message: "put /v0/session returned 503"}}
+
+      :ok ->
+        {:ok, %{"harness_state" => "ready"}}
+    end
   end
 
   @impl true

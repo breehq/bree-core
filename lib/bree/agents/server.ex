@@ -161,7 +161,7 @@ defmodule Bree.Agents.Server do
       with {:ok, rules, session} <- Provisioner.plan(agent),
            :ok <- create_actor(org.atespace, agent.actor_name, template),
            {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
-           {:ok, _} <- Runner.put_session(target, session) do
+           {:ok, _} <- put_session(target, session, now_ms() + provision_wait_ms()) do
         :ok
       end
 
@@ -188,6 +188,24 @@ defmodule Bree.Agents.Server do
     %{state | agent: Agents.update_agent!(agent, status: "failed", last_error: message)}
   end
 
+  # A new sandbox isn't reachable through the router at once.
+  defp put_session(target, session, deadline) do
+    case Runner.put_session(target, session) do
+      {:error, %{status: status}} = error when status in [nil, 502, 503, 504] ->
+        if now_ms() < deadline do
+          Process.sleep(1_000)
+          put_session(target, session, deadline)
+        else
+          error
+        end
+
+      result ->
+        result
+    end
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
   defp create_actor(atespace, name, template) do
     case Substrate.create_actor(atespace, name, template) do
       {:ok, _} -> :ok
@@ -204,12 +222,14 @@ defmodule Bree.Agents.Server do
         schedule_idle(state)
 
       turn ->
-        Agents.update_turn!(turn,
-          status: "failed",
-          error: "the agent's sandbox could not be set up: #{agent.last_error}",
-          completed_at: now()
-        )
+        turn =
+          Agents.update_turn!(turn,
+            status: "failed",
+            error: "the agent's sandbox could not be set up: #{agent.last_error}",
+            completed_at: now()
+          )
 
+        Bree.Tasks.turn_ended(agent, turn)
         start_next(state)
     end
   end
@@ -351,6 +371,9 @@ defmodule Bree.Agents.Server do
   defp suspend(_state), do: :ok
 
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 30_000
+
+  defp provision_wait_ms,
+    do: Application.get_env(:bree, __MODULE__, [])[:provision_wait_ms] || 120_000
 
   defp provision_retry_ms,
     do: Application.get_env(:bree, __MODULE__, [])[:provision_retry_ms] || 5_000

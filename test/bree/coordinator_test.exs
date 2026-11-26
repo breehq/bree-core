@@ -142,6 +142,49 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
+  test "a sandbox the router can't reach yet is waited for", ctx do
+    previous = Application.get_env(:bree, Bree.Agents.Server)
+
+    Application.put_env(
+      :bree,
+      Bree.Agents.Server,
+      Keyword.put(previous, :provision_wait_ms, 10_000)
+    )
+
+    on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
+
+    Bree.FakeRunner.unreachable(2)
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, %{turn: turn}} = Conversations.say(ctx.scope, conv, "hello")
+    assert_turn(turn, "completed")
+    stop_servers()
+  end
+
+  @tag :capture_log
+  test "a task whose sandbox can't be set up fails, and the front agent hears", ctx do
+    stub(Bree.SubstrateMock, :create_actor, fn
+      _, "t-" <> _, _ -> {:error, Bree.Substrate.Error.new(:unavailable, "no workers")}
+      _, name, _ -> {:ok, %{name: name}}
+    end)
+
+    {:ok, conv} = Conversations.create(ctx.scope)
+    front = Repo.reload(conv.front_agent)
+    {:ok, %{turn: t}} = Conversations.say(ctx.scope, conv, "hi")
+    assert_turn(t, "completed")
+
+    tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
+
+    {:ok, %{task_id: id}} =
+      StartTask.call(tool_ctx, %{"title" => "Doomed", "instructions" => "x"})
+
+    relay = wait_for_message(front, "core", 1)
+    assert relay.body =~ ~s(Task "Doomed")
+    assert relay.body =~ "could not be set up: no workers"
+    {:ok, task} = Tasks.get(ctx.org.id, id)
+    assert task.status == "failed"
+    stop_servers()
+  end
+
   test "an agent waits for its organization's runtime, then runs its queued turn", ctx do
     Repo.update_all(Bree.Runtimes.Runtime, set: [status: "provisioning", template: nil])
     {:ok, conv} = Conversations.create(ctx.scope)
