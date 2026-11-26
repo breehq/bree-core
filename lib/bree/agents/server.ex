@@ -61,8 +61,16 @@ defmodule Bree.Agents.Server do
     Process.flag(:trap_exit, true)
     Repo.put_org(org_id)
 
-    {:ok, %{agent_id: agent_id, agent: nil, org: nil, running: nil, follower: nil, idle: nil},
-     {:continue, :boot}}
+    {:ok,
+     %{
+       agent_id: agent_id,
+       agent: nil,
+       org: nil,
+       running: nil,
+       follower: nil,
+       idle: nil,
+       unreachable_since: nil
+     }, {:continue, :boot}}
   end
 
   @impl true
@@ -256,20 +264,37 @@ defmodule Bree.Agents.Server do
     case Runner.start_turn(target(state), body) do
       {:ok, %{"state" => "running"}} ->
         turn = Agents.update_turn!(turn, status: "running", started_at: now())
-        follow(%{state | running: turn})
+        follow(%{state | running: turn, unreachable_since: nil})
 
       {:ok, %{"state" => _ended}} ->
-        follow(%{state | running: turn})
+        follow(%{state | running: turn, unreachable_since: nil})
 
       {:error, %{error: "busy", message: message}} ->
         Logger.warning("#{state.agent.actor_name} is busy: #{message}; retrying")
         Process.send_after(self(), :kick, 2_000)
         state
 
+      # Waking needs a worker with room; one frees up when another agent goes idle.
+      {:error, %{status: status} = e} when status in [nil, 502, 503, 504] ->
+        since = state.unreachable_since || now_ms()
+
+        if now_ms() - since < provision_wait_ms() do
+          Logger.warning("#{state.agent.actor_name} is unreachable (#{e.message}); retrying")
+          Process.send_after(self(), :kick, 2_000)
+          %{state | unreachable_since: since}
+        else
+          fail_turn(turn, "the agent's sandbox stayed unreachable: #{e.message}", state)
+        end
+
       {:error, e} ->
-        Agents.update_turn!(turn, status: "failed", error: e.message, completed_at: now())
-        start_next(state)
+        fail_turn(turn, e.message, state)
     end
+  end
+
+  defp fail_turn(turn, error, state) do
+    turn = Agents.update_turn!(turn, status: "failed", error: error, completed_at: now())
+    Bree.Tasks.turn_ended(state.agent, turn)
+    start_next(%{state | unreachable_since: nil})
   end
 
   defp handle_event(%{"type" => "permission_request"} = event, state) do

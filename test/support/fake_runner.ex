@@ -15,7 +15,7 @@ defmodule Bree.FakeRunner do
   @impl true
   def info(_t), do: {:ok, %{"last_seq" => 0}}
 
-  @doc "The next `n` session requests fail with 503, like a sandbox the router can't reach yet."
+  @doc "The next `n` session or turn requests fail with 503, like a sandbox the router can't reach."
   def unreachable(n), do: Agent.update(__MODULE__, &Map.put(&1, :unreachable, n))
 
   @impl true
@@ -39,7 +39,22 @@ defmodule Bree.FakeRunner do
   end
 
   @impl true
-  def start_turn({_, actor}, %{turn_id: id, prompt: [%{text: text}]} = body) do
+  def start_turn(target, body) do
+    if take_unreachable(),
+      do: {:error, %{status: 503, error: "unavailable", message: "post /v0/turns returned 503"}},
+      else: run_turn(target, body)
+  end
+
+  defp take_unreachable do
+    Agent.get_and_update(__MODULE__, fn state ->
+      case Map.get(state, :unreachable, 0) do
+        n when n > 0 -> {true, Map.put(state, :unreachable, n - 1)}
+        _ -> {false, state}
+      end
+    end)
+  end
+
+  defp run_turn({_, actor}, %{turn_id: id, prompt: [%{text: text}]} = body) do
     reply = "echo: " <> text
 
     append(actor, [

@@ -161,6 +161,28 @@ defmodule Bree.CoordinatorTest do
   end
 
   @tag :capture_log
+  test "a turn waits while its agent can't wake", ctx do
+    previous = Application.get_env(:bree, Bree.Agents.Server)
+
+    Application.put_env(
+      :bree,
+      Bree.Agents.Server,
+      Keyword.put(previous, :provision_wait_ms, 10_000)
+    )
+
+    on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
+
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, %{turn: t1}} = Conversations.say(ctx.scope, conv, "hello")
+    assert_turn(t1, "completed")
+
+    Bree.FakeRunner.unreachable(2)
+    {:ok, %{turn: t2}} = Conversations.say(ctx.scope, conv, "again")
+    wait_until(fn -> Repo.reload(t2).status == "completed" end, 600)
+    stop_servers()
+  end
+
+  @tag :capture_log
   test "a task whose sandbox can't be set up fails, and the front agent hears", ctx do
     stub(Bree.SubstrateMock, :create_actor, fn
       _, "t-" <> _, _ -> {:error, Bree.Substrate.Error.new(:unavailable, "no workers")}
