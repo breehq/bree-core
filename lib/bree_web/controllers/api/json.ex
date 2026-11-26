@@ -66,6 +66,9 @@ defmodule BreeWeb.Api.JSON do
 
   def render(%Organization{} = o), do: Map.take(o, [:id, :slug, :name])
 
+  def render(%Bree.Secrets.Secret{} = s),
+    do: %{provider: s.name, kind: s.kind, set_by: s.set_by_id, updated_at: s.updated_at}
+
   @doc "An organization as seen by one of its members."
   def membership({%Organization{} = org, %Principal{} = p}),
     do: Map.merge(render(org), %{role: p.role, handle: p.handle})

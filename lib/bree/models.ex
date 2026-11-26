@@ -1,0 +1,89 @@
+defmodule Bree.Models do
+  @moduledoc """
+  How an organization pays for models (ADR 0012): a secret per provider whose
+  kind says what it is. From that kind come the agent's egress rule (which
+  header the gateway fills) and the runner's `model_credential` (which variable
+  the harness expects, as a placeholder).
+  """
+  alias Bree.{Scope, Secrets}
+
+  @providers %{
+    "anthropic" => %{host: "api.anthropic.com", harness: "claude-code"},
+    "openai" => %{host: "api.openai.com", harness: "codex"}
+  }
+
+  @kinds %{
+    "anthropic_api_key" => %{header: "x-api-key", prefix: nil},
+    "anthropic_oauth_token" => %{header: "Authorization", prefix: "Bearer "},
+    "openai_api_key" => %{header: "Authorization", prefix: "Bearer "}
+  }
+
+  def providers, do: Map.keys(@providers)
+
+  @doc "Sets the organization's credential for `provider`. Owners only. The kind is read from the credential's shape."
+  def set(%Scope{principal: %{role: "owner"}} = scope, provider, credential) do
+    credential = String.trim(credential || "")
+
+    with {:ok, _} <- provider(provider),
+         {:ok, kind} <- kind(provider, credential) do
+      Secrets.put(scope, provider, kind, credential)
+    end
+  end
+
+  def set(_scope, _provider, _credential), do: {:error, :not_an_owner}
+
+  def remove(%Scope{principal: %{role: "owner"}} = scope, provider) do
+    with {:ok, _} <- provider(provider), do: Secrets.delete(scope, provider)
+  end
+
+  def remove(_scope, _provider), do: {:error, :not_an_owner}
+
+  @doc "The organization's model credentials: provider, kind, and when and by whom they were set."
+  def list(%Scope{} = scope),
+    do: scope |> Secrets.list() |> Enum.filter(&Map.has_key?(@providers, &1.name))
+
+  defp provider(p),
+    do: if(Map.has_key?(@providers, p), do: {:ok, p}, else: {:error, :unknown_provider})
+
+  defp kind("anthropic", "sk-ant-oat" <> _), do: {:ok, "anthropic_oauth_token"}
+  defp kind("anthropic", "sk-ant-" <> _), do: {:ok, "anthropic_api_key"}
+  defp kind("openai", "sk-" <> _), do: {:ok, "openai_api_key"}
+  defp kind(_, _), do: {:error, :unrecognized_credential}
+
+  @doc """
+  What a harness needs from the organization: `{:ok, kind, egress_rule}`, or an
+  error that says how to fix it.
+  """
+  def access(org_id, harness) do
+    {provider, %{host: host}} = Enum.find(@providers, fn {_, p} -> p.harness == harness end)
+
+    case Secrets.get(org_id, provider) do
+      nil ->
+        {:error,
+         "the organization has no #{provider} credential; an owner can add one with: bree models set #{provider}"}
+
+      %{kind: kind} ->
+        %{header: header, prefix: prefix} = Map.fetch!(@kinds, kind)
+
+        rule = %{
+          https: %{
+            hostnames: [host],
+            effects: %{
+              replace_headers: [
+                %{
+                  header: header,
+                  prefix: prefix,
+                  credential_uri: credential_uri(org_id, provider)
+                }
+              ]
+            }
+          }
+        }
+
+        {:ok, kind, rule}
+    end
+  end
+
+  @doc "The URI bree-egress resolves for the organization's secret `name`."
+  def credential_uri(org_id, name), do: "ate-secret://bree.bot/#{org_id}/#{name}"
+end

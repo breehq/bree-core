@@ -138,14 +138,10 @@ defmodule Bree.Agents.Server do
     target = {org.atespace, agent.actor_name}
 
     result =
-      with :ok <- create_actor(org.atespace, agent.actor_name),
-           {:ok, _} <-
-             Substrate.put_egress_policy(
-               org.atespace,
-               agent.actor_name,
-               Provisioner.egress_rules(agent)
-             ),
-           {:ok, _} <- Runner.put_session(target, Provisioner.session(agent)) do
+      with {:ok, rules, session} <- Provisioner.plan(agent),
+           :ok <- create_actor(org.atespace, agent.actor_name),
+           {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
+           {:ok, _} <- Runner.put_session(target, session) do
         :ok
       end
 
@@ -335,6 +331,7 @@ defmodule Bree.Agents.Server do
 
   defp target(%{org: org, agent: agent}), do: {org.atespace, agent.actor_name}
 
+  defp error_message(m) when is_binary(m), do: m
   defp error_message(%{message: m}), do: m
   defp error_message(other), do: inspect(other)
 

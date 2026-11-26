@@ -54,6 +54,9 @@ defmodule BreeWeb.Router do
     pipe_through [:api, :api_auth, :org]
 
     get "/members", MemberController, :index
+    get "/models", ModelController, :index
+    put "/models/:provider", ModelController, :put
+    delete "/models/:provider", ModelController, :delete
     get "/invitations", InvitationController, :index
     post "/invitations", InvitationController, :create
     delete "/invitations/:id", InvitationController, :delete
@@ -68,6 +71,11 @@ defmodule BreeWeb.Router do
     post "/tasks/:id/messages", TaskController, :message
     post "/tasks/:id/cancel", TaskController, :cancel
     get "/tasks/:id/events", TaskController, :events
+  end
+
+  scope "/internal/v0", BreeWeb.Internal do
+    pipe_through :api
+    post "/credentials", CredentialController, :fetch
   end
 
   scope "/mcp", BreeWeb do

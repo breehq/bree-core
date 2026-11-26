@@ -34,7 +34,9 @@ defmodule Bree.CoordinatorTest do
     {:ok, ada} = Accounts.create_principal(org, %{kind: "human", handle: "ada", name: "Ada"})
     {:ok, bob} = Accounts.create_principal(org, %{kind: "human", handle: "bob", name: "Bob"})
 
-    %{org: org, ada: ada, bob: bob, scope: Scope.new(org, ada)}
+    scope = Scope.new(org, ada)
+    {:ok, _} = Bree.Secrets.put(scope, "anthropic", "anthropic_oauth_token", "sk-ant-oat-test")
+    %{org: org, ada: ada, bob: bob, scope: scope}
   end
 
   test "a conversation's front agent answers, delegates, and hears back from its task", ctx do
@@ -42,13 +44,31 @@ defmodule Bree.CoordinatorTest do
     front = conv.front_agent
     assert_receive {:egress, name, rules}, 1_000
     assert name == front.actor_name
-    assert [%{http: %{hostnames: ["core.test.svc"], ports: [80]}}] = rules
+    uri = "ate-secret://bree.bot/#{ctx.org.id}/anthropic"
+
+    assert [
+             %{
+               https: %{
+                 hostnames: ["api.anthropic.com"],
+                 effects: %{
+                   replace_headers: [
+                     %{header: "Authorization", prefix: "Bearer ", credential_uri: ^uri}
+                   ]
+                 }
+               }
+             },
+             %{http: %{hostnames: ["core.test.svc"], ports: [80]}}
+           ] = rules
 
     {:ok, %{turn: t1}} = Conversations.say(ctx.scope, conv, "hello")
     assert_turn(t1, "completed")
     assert Agents.turn_text(t1.id) == "echo: From Ada:\n\nhello"
 
-    assert %{system_prompt: "You are Bree" <> _, mcp_servers: [%{name: "bree"}]} =
+    assert %{
+             system_prompt: "You are Bree" <> _,
+             mcp_servers: [%{name: "bree"}],
+             model_credential: "anthropic_oauth_token"
+           } =
              Bree.FakeRunner.sessions()[front.actor_name]
 
     tool_ctx = %Bree.Tools.Context{agent: Repo.reload(front), org: ctx.org, principal: ctx.ada}
@@ -62,7 +82,7 @@ defmodule Bree.CoordinatorTest do
     {:ok, task} = Tasks.get(ctx.org.id, task_id)
 
     task_agent = Tasks.agent!(task)
-    assert_receive {:egress, n, []}, 1_000
+    assert_receive {:egress, n, [%{https: %{hostnames: ["api.anthropic.com"]}}]}, 1_000
     assert n == task_agent.actor_name
 
     relay = wait_for_message(front, "core", 1)
@@ -112,6 +132,15 @@ defmodule Bree.CoordinatorTest do
     turn = assert_turn(turn, "failed")
     assert turn.error =~ "could not be set up: no route"
     assert %Agent{status: "failed"} = Repo.reload(conv.front_agent)
+    stop_servers()
+  end
+
+  @tag :capture_log
+  test "an organization without model access fails its turns, saying how to fix it", ctx do
+    {:ok, _} = Bree.Secrets.delete(ctx.scope, "anthropic")
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, %{turn: turn}} = Conversations.say(ctx.scope, conv, "hello")
+    assert assert_turn(turn, "failed").error =~ "bree models set anthropic"
     stop_servers()
   end
 

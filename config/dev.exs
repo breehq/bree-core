@@ -65,6 +65,21 @@ config :bree, dev_routes: true
 
 config :bree, Bree.Auth.Providers.Dev, enabled: true
 
+# Wraps organizations' data keys (ADR 0012); generated per machine, never committed.
+config :bree, Bree.Secrets.Keyring,
+  impl: Bree.Secrets.Keyring.Local,
+  key_file:
+    (fn ->
+       path = Path.expand("../.dev-install-key", __DIR__)
+
+       unless File.exists?(path) do
+         File.write!(path, Base.encode64(:crypto.strong_rand_bytes(32)))
+         File.chmod!(path, 0o600)
+       end
+
+       path
+     end).()
+
 # Do not include metadata nor timestamps in development logs
 config :logger, :default_formatter, format: "[$level] $message\n"
 
@@ -87,29 +102,22 @@ config :bree, Bree.Runner,
   client_cert_file: Path.join(dev_state, "core-identity/router.pem"),
   signing_key_file: Path.join(dev_state, "core-keys/core.key.pem")
 
-dev_secrets = "ate-secret://k8s.io/default/bree-dev-secrets"
-
 config :bree, Bree.Agents.Provisioner,
   template: {:file, Path.expand("../../substrate/.dev-template", __DIR__)},
-  model_egress: [
-    %{
-      https: %{
-        hostnames: ["api.anthropic.com"],
-        effects: %{
-          replace_headers: [
-            %{header: "x-api-key", credential_uri: "#{dev_secrets}/anthropic/api-key"},
-            %{
-              header: "Authorization",
-              prefix: "Bearer ",
-              credential_uri: "#{dev_secrets}/anthropic-oauth/token"
-            }
-          ]
-        }
-      }
-    }
-  ],
   tool_gateway_url: "http://core.bree-dev.svc.cluster.local:80/mcp",
   tool_gateway_audience: "bree-core"
+
+# bree-egress proves itself with a projected service-account token, checked by
+# TokenReview against the dev cluster (written by bin/dev core).
+config :bree, Bree.Kube,
+  api_url:
+    (fn ->
+       path = Path.join(dev_state, "core-identity/kube-api-url")
+       if File.exists?(path), do: path |> File.read!() |> String.trim()
+     end).(),
+  ca_file: Path.join(dev_state, "core-identity/kube-ca.pem"),
+  token_file: Path.join(dev_state, "core-identity/kube.token"),
+  egress_service_account: "system:serviceaccount:bree-system:bree-egress"
 
 config :bree, Bree.ActorAuth,
   jwks_connect_url: "https://localhost:18445",

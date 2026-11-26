@@ -1,10 +1,10 @@
 defmodule Bree.Agents.Provisioner do
   @moduledoc """
   What an agent's sandbox is: its template, its egress policy and its harness
-  session. Config (`:bree, Bree.Agents.Provisioner`):
+  session. Model access comes from the organization (ADR 0012). Config
+  (`:bree, Bree.Agents.Provisioner`):
 
     * `template` — the actor template, or `{:file, path}` to read its name from a file
-    * `model_egress` — egress rules for the model API, with credentials injected
     * `tool_gateway_url` — the core's MCP endpoint as sandboxes reach it
     * `tool_gateway_audience` — the audience of the actor JWT the gateway injects
   """
@@ -18,10 +18,16 @@ defmodule Bree.Agents.Provisioner do
     end
   end
 
-  @doc "Egress rules: the model API for every agent, plus the tool gateway for front agents."
-  def egress_rules(%Agent{kind: kind}) do
-    model = config()[:model_egress] || []
-    if kind == "front", do: model ++ [tool_gateway_rule()], else: model
+  @doc """
+  The agent's egress rules and runner session, or why it can't run: the model
+  API with the organization's credential for every agent, plus the tool gateway
+  for front agents.
+  """
+  def plan(%Agent{} = agent) do
+    with {:ok, kind, model_rule} <- Bree.Models.access(agent.org_id, agent.harness) do
+      rules = if agent.kind == "front", do: [model_rule, tool_gateway_rule()], else: [model_rule]
+      {:ok, rules, session(agent, kind)}
+    end
   end
 
   defp tool_gateway_rule do
@@ -44,9 +50,9 @@ defmodule Bree.Agents.Provisioner do
     }
   end
 
-  @doc "The body of the runner's `PUT /v0/session`."
-  def session(%Agent{} = agent) do
+  defp session(%Agent{} = agent, model_credential) do
     %{
+      model_credential: model_credential,
       harness: agent.harness,
       model: agent.model,
       cwd: "/workspace",

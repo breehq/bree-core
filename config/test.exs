@@ -25,6 +25,13 @@ config :bree, Bree.Substrate, impl: Bree.SubstrateMock
 
 config :bree, Bree.Auth.SetupCodes, announce: false
 
+config :bree, Bree.Kube.TokenReview, impl: Bree.TokenReviewMock
+config :bree, Bree.Kube, egress_service_account: "system:serviceaccount:bree-system:bree-egress"
+
+config :bree, Bree.Secrets.Keyring,
+  impl: Bree.Secrets.Keyring.Local,
+  key_file: Path.expand("../test/support/install-key", __DIR__)
+
 config :bree, Bree.Auth.Providers.GitHub,
   client_id: "test-client",
   client_secret_file: Path.expand("../test/support/github-client-secret", __DIR__),
@@ -62,7 +69,6 @@ config :bree, Bree.Runner, impl: Bree.RunnerMock
 
 config :bree, Bree.Agents.Provisioner,
   template: "bree-test/sandbox",
-  model_egress: [],
   tool_gateway_url: "http://core.test.svc:80/mcp",
   tool_gateway_audience: "bree-core"
 

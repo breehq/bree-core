@@ -25,6 +25,14 @@ config :bree, BreeWeb.Endpoint, http: [port: String.to_integer(System.get_env("P
 # Where people's browsers reach this server; otherwise each request's own URL is used.
 if url = System.get_env("BREE_PUBLIC_URL"), do: config(:bree, :public_url, url)
 
+if config_env() == :prod do
+  config :bree, Bree.Secrets.Keyring,
+    impl: Bree.Secrets.Keyring.Local,
+    key_file:
+      System.get_env("BREE_INSTALL_KEY_FILE") ||
+        raise("BREE_INSTALL_KEY_FILE is required: the key that wraps organizations' data keys")
+end
+
 # Sign in with GitHub (ADR 0011): the install's GitHub App or OAuth app.
 if client_id = System.get_env("BREE_GITHUB_CLIENT_ID") do
   config :bree, Bree.Auth.Providers.GitHub,
