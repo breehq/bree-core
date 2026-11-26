@@ -32,3 +32,4 @@ bree-*.tar
 
 # Agent worktrees
 /.claude/worktrees/
+/.dev-secret-key-base

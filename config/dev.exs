@@ -23,7 +23,18 @@ config :bree, BreeWeb.Endpoint,
   check_origin: false,
   code_reloader: true,
   debug_errors: true,
-  secret_key_base: "67564vDjTlGEN1p0nxmLSNJ/6ozcTEFJb4JAalRt7ia44BBIPHTrR7X9atQvflgf",
+  # Signs browser sessions, so each machine generates its own; it's never committed.
+  secret_key_base:
+    (fn ->
+       path = Path.expand("../.dev-secret-key-base", __DIR__)
+
+       with {:error, _} <- File.read(path) do
+         key = :crypto.strong_rand_bytes(48) |> Base.encode64()
+         File.write!(path, key)
+         File.chmod!(path, 0o600)
+         key
+       end
+     end).(),
   watchers: []
 
 # ## SSL Support

@@ -1,0 +1,4 @@
+# Phoenix's generated keys from the initial commit. Dev's has since moved to a
+# per-machine file; test's is test-only and signs nothing real.
+8647f932c2f5682bd2c80a0ad8561f1153d2e3d0:config/dev.exs:generic-api-key:26
+8647f932c2f5682bd2c80a0ad8561f1153d2e3d0:config/test.exs:generic-api-key:21
