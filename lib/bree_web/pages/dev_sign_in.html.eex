@@ -1,0 +1,11 @@
+<h1>Dev sign-in</h1>
+<p>Development only: you can claim any email here.</p>
+<form method="post" action="/auth/dev/callback">
+  <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+  <input type="hidden" name="state" value="<%= @state %>">
+  <label for="email">Email</label>
+  <input type="email" id="email" name="email" required autofocus>
+  <label for="name">Name</label>
+  <input type="text" id="name" name="name" placeholder="Optional">
+  <button class="primary" type="submit">Sign in</button>
+</form>

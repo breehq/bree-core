@@ -5,8 +5,9 @@ defmodule Bree.Audit do
   alias Bree.Audit.Event
 
   @doc """
-  Records an event. `opts`: `:principal_id`, `:agent_id`, `:subject` (a struct with
-  `id`), `:outcome` (default `"ok"`), `:data`.
+  Records an event. `org_id` is nil for install-level events, which need system
+  scope. `opts`: `:principal_id`, `:user_id`, `:agent_id`, `:subject` (a struct
+  with `id`), `:outcome` (default `"ok"`), `:data`.
   """
   def record!(org_id, action, opts \\ []) do
     subject = opts[:subject]
@@ -15,6 +16,7 @@ defmodule Bree.Audit do
       org_id: org_id,
       action: action,
       principal_id: opts[:principal_id],
+      user_id: opts[:user_id],
       agent_id: opts[:agent_id],
       subject_type: subject && subject.__struct__ |> Module.split() |> List.last(),
       subject_id: subject && subject.id,

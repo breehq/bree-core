@@ -1,0 +1,9 @@
+<h1>Sign in a device</h1>
+<p>Enter the code your terminal shows.</p>
+<%= if @error do %><div class="note error"><%= @error %></div><% end %>
+<form method="post" action="/device">
+  <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+  <label for="code">Code</label>
+  <input type="text" id="code" name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" value="<%= @code %>" autofocus>
+  <button class="primary" type="submit">Continue</button>
+</form>

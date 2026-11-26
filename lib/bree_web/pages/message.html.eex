@@ -1,0 +1,4 @@
+<h1<%= if @tone == :ok do %> class="ok"<% end %>><%= @heading %></h1>
+<p class="lead"><%= @body %></p>
+<%= if @hint do %><div class="note<%= if @tone == :error do %> error<% end %>"><%= @hint %></div><% end %>
+<%= if @link do %><a class="button" href="<%= elem(@link, 1) %>"><%= elem(@link, 0) %></a><% end %>

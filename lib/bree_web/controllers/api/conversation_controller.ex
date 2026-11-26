@@ -4,6 +4,9 @@ defmodule BreeWeb.Api.ConversationController do
   alias Bree.{Conversations, Tasks}
   alias BreeWeb.Api.{EventStream, JSON}
 
+  import BreeWeb.Api.Auth
+  plug :require_scope, "write" when action in [:create, :message]
+
   def action(conn, opts),
     do: Bree.Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
 

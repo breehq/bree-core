@@ -1,0 +1,15 @@
+<h1>Sign in to Bree</h1>
+<%= if @device do %>
+  <p>Sign in to approve <strong><%= @device %></strong>.</p>
+<% else %>
+  <p>Choose how to sign in.</p>
+<% end %>
+<%= if @error do %><div class="note error"><%= @error %></div><% end %>
+<div class="stack">
+  <%= for p <- @providers do %>
+    <a class="button<%= if p.id() == "github" do %> primary<% end %>" href="/auth/<%= p.id() %>">Continue with <%= p.label() %></a>
+  <% end %>
+</div>
+<%= if @providers == [] do %>
+  <div class="note error">No sign-in methods are configured on this server.</div>
+<% end %>

@@ -8,7 +8,9 @@ defmodule BreeWeb.Endpoint do
     store: :cookie,
     key: "_bree_key",
     signing_salt: "KIoBAhOq",
-    same_site: "Lax"
+    same_site: "Lax",
+    http_only: true,
+    max_age: 86_400
   ]
 
   # socket "/live", Phoenix.LiveView.Socket,

@@ -5,6 +5,7 @@ defmodule Bree.Audit.Event do
   schema "audit_events" do
     field :org_id, :binary_id
     field :principal_id, :binary_id
+    field :user_id, :binary_id
     field :agent_id, :binary_id
     field :action, :string
     field :subject_type, :string

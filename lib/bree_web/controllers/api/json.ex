@@ -1,7 +1,11 @@
 defmodule BreeWeb.Api.JSON do
   @moduledoc "How API resources are rendered."
 
+  alias Bree.Accounts.{Organization, Principal}
   alias Bree.Agents.{Agent, Event, Turn}
+  alias Bree.Auth.UserSession
+  alias Bree.Invitations.Invitation
+  alias Bree.People.User
   alias Bree.Conversations.{Conversation, Message}
   alias Bree.Tasks.Task
 
@@ -41,6 +45,30 @@ defmodule BreeWeb.Api.JSON do
 
   def render(%Event{} = e),
     do: %{seq: e.seq, type: e.type, turn_id: e.turn_id, at: e.inserted_at, event: e.payload}
+
+  def render(%User{} = u), do: %{id: u.id, name: u.name}
+
+  def render(%Principal{} = p), do: Map.take(p, [:id, :handle, :name, :role, :kind])
+
+  def render(%Invitation{} = i),
+    do: Map.take(i, [:id, :email, :role, :status, :expires_at, :inserted_at])
+
+  def render(%UserSession{} = s),
+    do: %{
+      id: s.id,
+      client: s.client_label,
+      scopes: s.scopes,
+      created_at: s.inserted_at,
+      last_used_at: s.last_used_at,
+      expires_at: s.refresh_expires_at,
+      revoked: s.revoked_at != nil
+    }
+
+  def render(%Organization{} = o), do: Map.take(o, [:id, :slug, :name])
+
+  @doc "An organization as seen by one of its members."
+  def membership({%Organization{} = org, %Principal{} = p}),
+    do: Map.merge(render(org), %{role: p.role, handle: p.handle})
 
   def errors(%Ecto.Changeset{} = cs) do
     Ecto.Changeset.traverse_errors(cs, fn {msg, opts} ->

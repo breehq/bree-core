@@ -11,6 +11,7 @@ defmodule Bree.Application do
       BreeWeb.Telemetry,
       Bree.Repo.Postgres,
       Bree.Repo.Guard,
+      Bree.Auth.SetupCodes,
       {DNSCluster, query: Application.get_env(:bree, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Bree.PubSub},
       Bree.Substrate,

@@ -52,6 +52,8 @@ config :bree, BreeWeb.Endpoint,
 # Enable dev routes for dashboard and mailbox
 config :bree, dev_routes: true
 
+config :bree, Bree.Auth.Providers.Dev, enabled: true
+
 # Do not include metadata nor timestamps in development logs
 config :logger, :default_formatter, format: "[$level] $message\n"
 

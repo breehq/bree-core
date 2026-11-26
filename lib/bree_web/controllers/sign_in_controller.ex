@@ -1,0 +1,155 @@
+defmodule BreeWeb.SignInController do
+  @moduledoc """
+  Browser sign-in through a provider (ADR 0011). The browser session holds only
+  the user's id, and lasts long enough to approve devices.
+  """
+  use BreeWeb, :controller
+
+  alias Bree.Auth.{DeviceFlow, Provider}
+  alias Bree.People
+  alias BreeWeb.{Pages, URLs}
+
+  def current_user(conn) do
+    case get_session(conn, :user_id) do
+      nil -> nil
+      id -> People.get_user(id)
+    end
+  end
+
+  def new(conn, _params) do
+    Pages.render(conn, :sign_in, "Sign in", %{
+      providers: Provider.enabled(),
+      device: pending_device(conn) && pending_device(conn).client_label,
+      error: nil
+    })
+  end
+
+  def start(conn, %{"provider" => id}) do
+    case Provider.find(id) do
+      nil ->
+        not_found(conn)
+
+      provider ->
+        state = Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
+
+        conn
+        |> put_session(:oauth_state, state)
+        |> redirect(
+          external: absolute(conn, provider.authorize_url(state, callback_url(conn, id)))
+        )
+    end
+  end
+
+  def dev_form(conn, %{"state" => state}) do
+    case Provider.find("dev") do
+      nil -> not_found(conn)
+      _ -> Pages.render(conn, :dev_sign_in, "Dev sign-in", %{state: state})
+    end
+  end
+
+  def callback(conn, %{"provider" => id} = params) do
+    expected = get_session(conn, :oauth_state)
+    conn = delete_session(conn, :oauth_state)
+
+    with provider when provider != nil <- Provider.find(id),
+         true <-
+           valid_state?(expected, params["state"]) ||
+             {:error, "The sign-in link is stale. Try again."},
+         {:ok, info} <- provider.identity(params, callback_url(conn, id)),
+         {:ok, user, _} <- People.sign_in(info, setup_code_id: setup_code_id(conn)) do
+      conn
+      |> configure_session(renew: true)
+      |> put_session(:user_id, user.id)
+      |> redirect(to: if(get_session(conn, :user_code), do: "/device", else: "/signin/done"))
+    else
+      nil ->
+        not_found(conn)
+
+      {:error, :not_invited} ->
+        refuse(conn, "You need an invitation", invite_hint())
+
+      {:error, :email_taken} ->
+        refuse(conn, "That email belongs to another account", "Sign in the way you did before.")
+
+      {:error, :no_verified_email} ->
+        refuse(
+          conn,
+          "No verified email",
+          "Verify an email address with your provider, then try again."
+        )
+
+      {:error, message} when is_binary(message) ->
+        refuse(conn, "Sign-in failed", message)
+    end
+  end
+
+  def done(conn, _params) do
+    case current_user(conn) do
+      nil ->
+        redirect(conn, to: "/signin")
+
+      user ->
+        Pages.render(conn, :message, "Signed in", %{
+          heading: "Signed in as #{user.name}",
+          tone: :ok,
+          body: "To sign in your terminal, run bree auth login there."
+        })
+    end
+  end
+
+  def delete(conn, _params) do
+    conn |> configure_session(drop: true) |> redirect(to: "/signin")
+  end
+
+  defp invite_hint,
+    do:
+      "This Bree is invite-only. Ask an owner to run: bree invites create --email <your email>. " <>
+        "Then sign in again with an account that has verified that email."
+
+  defp refuse(conn, heading, hint) do
+    Pages.render(
+      conn,
+      :message,
+      "Sign-in",
+      %{
+        heading: heading,
+        tone: :error,
+        body: "You weren't signed in.",
+        hint: hint,
+        link: {"Try again", "/signin"}
+      },
+      403
+    )
+  end
+
+  defp valid_state?(expected, given) when is_binary(expected) and is_binary(given),
+    do: Plug.Crypto.secure_compare(expected, given)
+
+  defp valid_state?(_, _), do: false
+
+  defp pending_device(conn) do
+    with code when is_binary(code) <- get_session(conn, :user_code),
+         {:ok, auth} <- DeviceFlow.pending(code) do
+      auth
+    else
+      _ -> nil
+    end
+  end
+
+  defp setup_code_id(conn), do: (auth = pending_device(conn)) && auth.setup_code_id
+
+  defp callback_url(conn, id), do: URLs.base(conn) <> "/auth/#{id}/callback"
+
+  defp absolute(conn, "/" <> _ = path), do: URLs.base(conn) <> path
+  defp absolute(_conn, url), do: url
+
+  defp not_found(conn),
+    do:
+      Pages.render(
+        conn,
+        :message,
+        "Not found",
+        %{heading: "Not found", tone: :error, body: "There's nothing here."},
+        404
+      )
+end

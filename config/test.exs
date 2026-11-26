@@ -23,6 +23,13 @@ config :bree, BreeWeb.Endpoint,
 
 config :bree, Bree.Substrate, impl: Bree.SubstrateMock
 
+config :bree, Bree.Auth.SetupCodes, announce: false
+
+config :bree, Bree.Auth.Providers.GitHub,
+  client_id: "test-client",
+  client_secret_file: Path.expand("../test/support/github-client-secret", __DIR__),
+  req_options: [plug: {Req.Test, Bree.Auth.Providers.GitHub}]
+
 config :bree, Bree.Tools, tools: [Bree.Tools.Whoami, Bree.TestTools.FrontOnly]
 
 # The private half is in test/support/actor_jwt.ex.

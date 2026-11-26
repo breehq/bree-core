@@ -1,0 +1,25 @@
+<h1>Approve this sign-in?</h1>
+<p class="lead">Check that this code matches the one in your terminal.</p>
+<div class="code"><%= @auth.user_code %></div>
+<dl>
+  <dt>Device</dt><dd><%= @auth.client_label %></dd>
+  <dt>Access</dt><dd><%= @access %></dd>
+  <dt>Signed in as</dt><dd><%= @user.name %><%= if @email do %> · <%= @email %><% end %></dd>
+</dl>
+<%= if @auth.setup_code_id do %>
+  <div class="note">This sign-in carries the install's setup code. Approving makes you an admin of this Bree install, who can create organizations.</div>
+<% end %>
+<div class="row">
+  <form method="post" action="/device/deny">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+    <button class="danger" type="submit">Deny</button>
+  </form>
+  <form method="post" action="/device/approve">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+    <button class="primary" type="submit">Approve</button>
+  </form>
+</div>
+<form method="post" action="/signout" style="margin-top:18px">
+  <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+  <button class="linkish" type="submit">Not you? Sign out</button>
+</form>

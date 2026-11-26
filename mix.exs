@@ -41,6 +41,7 @@ defmodule Bree.MixProject do
     [
       {:phoenix, "~> 1.8.17"},
       {:phoenix_ecto, "~> 4.5"},
+      {:phoenix_html, "~> 4.2"},
       {:ecto_sql, "~> 3.13"},
       {:postgrex, ">= 0.0.0"},
       {:telemetry_metrics, "~> 1.0"},
