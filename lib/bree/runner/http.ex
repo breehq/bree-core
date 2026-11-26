@@ -22,6 +22,18 @@ defmodule Bree.Runner.HTTP do
   def cancel_turn(t, turn_id), do: request(t, :post, "/v0/turns/#{URI.encode(turn_id)}/cancel")
 
   @impl true
+  def start_services(t, services),
+    do: request(t, :post, "/v0/services", json: %{services: services}, receive_timeout: 180_000)
+
+  @impl true
+  def exec(t, body),
+    do:
+      request(t, :post, "/v0/exec",
+        json: body,
+        receive_timeout: (Map.get(body, :timeout_s, 600) + 30) * 1000
+      )
+
+  @impl true
   def answer_permission(t, request_id, option_id),
     do:
       request(t, :post, "/v0/permissions/#{URI.encode(request_id)}",

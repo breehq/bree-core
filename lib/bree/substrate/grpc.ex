@@ -71,6 +71,44 @@ defmodule Bree.Substrate.GRPC do
   end
 
   @impl Bree.Substrate
+  def fork_actor(atespace, name, template, tag) do
+    request = %Api.CreateActorRequest{
+      actor: %Api.Actor{
+        metadata: %Api.ResourceMetadata{atespace: atespace, name: name},
+        actor_template: Actor.template_ref(atespace, template),
+        source_tag: ref(atespace, tag)
+      }
+    }
+
+    with {:ok, actor} <- call(:create_actor, request), do: {:ok, Actor.from_proto(actor)}
+  end
+
+  @impl Bree.Substrate
+  def create_tag(atespace, name, actor) do
+    request = %Api.CreateTagRequest{
+      tag: %Api.Tag{
+        metadata: %Api.ResourceMetadata{atespace: atespace, name: name},
+        scope: :TAG_SCOPE_ATESPACE,
+        source_actor: ref(atespace, actor)
+      }
+    }
+
+    case call(:create_tag, request, timeout: @sync_suspend_timeout) do
+      {:ok, _} -> {:ok, :ok}
+      {:error, %Error{code: :already_exists}} -> {:ok, :ok}
+      {:error, e} -> {:error, e}
+    end
+  end
+
+  @impl Bree.Substrate
+  def get_tag(atespace, name) do
+    with {:ok, tag} <- call(:get_tag, %Api.GetTagRequest{tag: ref(atespace, name)}) do
+      durable = tag.status && tag.status.snapshot && tag.status.snapshot.durable_snapshot
+      {:ok, %{ready: durable != nil and durable.state == :SNAPSHOT_STORAGE_STATE_COMPLETED}}
+    end
+  end
+
+  @impl Bree.Substrate
   def create_atespace(atespace) do
     request = %Api.CreateAtespaceRequest{
       atespace: %Api.Atespace{metadata: %Api.ResourceMetadata{name: atespace}}

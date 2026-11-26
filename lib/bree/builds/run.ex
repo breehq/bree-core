@@ -1,0 +1,290 @@
+defmodule Bree.Builds.Run do
+  @moduledoc """
+  Runs one build (ADR 0016):
+
+    1. bree-builder builds the image from the tree and reports its runtime;
+    2. the image becomes a template, named by the build's key, and Substrate
+       boots its golden snapshot;
+    3. the warm stage: a sandbox from that template starts the warm services
+       and runs the warm command, then is suspended and tagged;
+    4. the build is ready, and the environment's workspaces fork from the tag.
+
+  A build whose key matches a ready one reuses its template and tag.
+  """
+  require Logger
+  alias Bree.{Builder, Builds, Runner, Substrate}
+  alias Bree.Builds.{Build, Template}
+  alias Bree.Runtimes.Spec
+
+  @golden_deadline_ms 15 * 60_000
+  @wake_deadline_ms 120_000
+  @warm_timeout_s 1800
+
+  def start(org, env, build) do
+    Task.Supervisor.start_child(Bree.Builds.Supervisor, fn -> run(org, env, build) end,
+      restart: :temporary
+    )
+  end
+
+  @doc false
+  def run(org, env, %Build{} = build) do
+    Bree.Repo.put_org(org.id)
+
+    Logger.metadata(
+      org_id: org.id,
+      environment: env.name,
+      build_id: build.id,
+      tree: build.tree
+    )
+
+    Logger.info("build started")
+
+    result =
+      try do
+        steps(org, env, build)
+      rescue
+        e ->
+          Logger.error(Exception.format(:error, e, __STACKTRACE__))
+          {:error, build, "the build crashed: #{Exception.message(e)}"}
+      end
+
+    case result do
+      {:ok, build} ->
+        Logger.info("build ready", template: build.template, warm_tag: build.warm_tag)
+        emit(build, %{event: "ready", template: build.template, warm_tag: build.warm_tag})
+
+      {:error, build, message} ->
+        Logger.warning("build failed: #{message}")
+        build = Builds.mark_failed(build, message)
+        emit(build, %{event: "failed", message: message})
+    end
+  end
+
+  defp steps(org, env, build) do
+    with {:ok, build} <- image(org, env, build),
+         {:ok, spec} <- base_spec(build) do
+      key = key(build, spec)
+      build = Builds.update!(build, key: key)
+
+      case Builds.ready_with_key(org.id, key) do
+        %Build{template: template, warm_tag: tag} ->
+          emit(build, %{event: "reused", template: template, warm_tag: tag})
+          {:ok, Builds.mark_ready(build, template: template, warm_tag: tag)}
+
+        nil ->
+          build = Builds.update!(build, status: "warming")
+          emit(build, %{event: "warming"})
+          warm(org, build, spec, key)
+      end
+    end
+  end
+
+  defp image(org, env, build) do
+    request = %{environment: env.name, tree: build.tree, build: build.id}
+
+    case Builder.build(org.id, request, &builder_event(build, &1)) do
+      {:ok, %{"event" => "built", "image" => image, "runtime" => runtime}} ->
+        {:ok, Builds.update!(build, image: image, runtime: runtime, steps: steps_of(build.id))}
+
+      {:ok, %{"event" => "failed", "message" => message}} ->
+        {:error, Builds.update!(build, steps: steps_of(build.id)), message}
+
+      {:error, %{body: %{"problems" => problems}} = e} ->
+        {:error, build, e.message <> ": " <> Enum.map_join(problems, "; ", &problem/1)}
+
+      {:error, e} ->
+        {:error, build, e.message}
+    end
+  end
+
+  defp problem(%{"path" => p, "message" => m}) when p not in [nil, ""], do: "#{p}: #{m}"
+  defp problem(%{"message" => m}), do: m
+
+  # Step results are kept in the process until the image is built.
+  defp builder_event(build, %{"event" => "step", "step" => step} = e) do
+    steps = Process.get({:steps, build.id}, %{})
+    Process.put({:steps, build.id}, Map.put(steps, step, Map.take(e, ["status", "seconds"])))
+    emit(build, e)
+  end
+
+  defp builder_event(build, %{"event" => "log"} = e), do: emit(build, e)
+  defp builder_event(_build, _e), do: :ok
+
+  defp steps_of(build_id), do: Process.get({:steps, build_id}, %{})
+
+  defp base_spec(build) do
+    case Spec.current() do
+      {:ok, spec} -> {:ok, spec}
+      {:error, error} -> {:error, build, error}
+    end
+  end
+
+  # What the template and warm tag depend on: the image, its runtime and the install's sandbox spec.
+  defp key(build, spec) do
+    :crypto.hash(
+      :sha256,
+      [build.image, 0, spec.digest, 0, :erlang.term_to_binary(build.runtime, [:deterministic])]
+    )
+    |> Base.encode16(case: :lower)
+  end
+
+  defp warm(org, build, spec, key) do
+    template = "env-" <> binary_part(key, 0, 12)
+    atespace = org.atespace
+
+    with {:ok, :ok} <- substrate(build, Substrate.create_atespace(atespace)),
+         {:ok, :ok} <-
+           substrate(
+             build,
+             Substrate.create_actor_template(
+               atespace,
+               template,
+               Template.build(spec.template, build.image, build.runtime)
+             )
+           ),
+         :ok <- golden(build, atespace, template) do
+      case build.runtime["warm"] do
+        nil ->
+          {:ok, Builds.mark_ready(build, template: template, warm_tag: nil)}
+
+        warm ->
+          actor = "warm-" <> binary_part(key, 0, 12)
+
+          try do
+            warm_stage(build, atespace, template, actor, key, warm)
+          after
+            Substrate.delete_actor(atespace, actor)
+          end
+      end
+    end
+  end
+
+  defp golden(build, atespace, template) do
+    deadline = now_ms() + @golden_deadline_ms
+    emit(build, %{event: "template", template: template})
+    poll_golden(build, atespace, template, deadline)
+  end
+
+  defp poll_golden(build, atespace, template, deadline) do
+    case Substrate.get_actor_template(atespace, template) do
+      {:ok, %{golden_tag: tag}} when is_binary(tag) ->
+        :ok
+
+      {:ok, %{error: error}} when is_binary(error) ->
+        {:error, build, "the workspace template failed to boot: #{error}"}
+
+      _ ->
+        if now_ms() > deadline do
+          {:error, build, "the workspace template wasn't ready after 15 minutes"}
+        else
+          Process.sleep(poll_ms())
+          poll_golden(build, atespace, template, deadline)
+        end
+    end
+  end
+
+  defp warm_stage(build, atespace, template, actor, key, warm) do
+    target = {atespace, actor}
+    services = Map.take(build.runtime["services"] || %{}, warm["services"] || [])
+    tag = "warm-" <> binary_part(key, 0, 12)
+
+    with {:ok, _} <- create_actor(build, atespace, actor, template),
+         {:ok, _} <-
+           runner(
+             build,
+             "starting services",
+             wake(fn -> Runner.start_services(target, services) end)
+           ),
+         {:ok, result} <- warm_run(build, target, warm["run"]),
+         :ok <- warm_result(build, result),
+         {:ok, _} <- substrate(build, Substrate.suspend_actor(atespace, actor, :sync)),
+         {:ok, :ok} <- substrate(build, Substrate.create_tag(atespace, tag, actor)),
+         :ok <- tag_ready(build, atespace, tag, now_ms() + @golden_deadline_ms) do
+      {:ok, Builds.mark_ready(build, template: template, warm_tag: tag)}
+    end
+  end
+
+  defp create_actor(build, atespace, actor, template) do
+    case Substrate.create_actor(atespace, actor, template) do
+      {:error, %Substrate.Error{code: :already_exists}} -> {:ok, :exists}
+      result -> substrate(build, result)
+    end
+  end
+
+  defp warm_run(_build, _target, nil), do: {:ok, %{"exit_code" => 0}}
+
+  defp warm_run(build, target, command) do
+    emit(build, %{event: "step", step: "warm", status: "running"})
+
+    runner(
+      build,
+      "running warm",
+      Runner.exec(target, %{command: command, timeout_s: @warm_timeout_s})
+    )
+  end
+
+  defp warm_result(build, %{"exit_code" => 0} = result) do
+    if result["output"] not in [nil, ""],
+      do: emit(build, %{event: "log", step: "warm", output: result["output"]})
+
+    emit(build, %{event: "step", step: "warm", status: "done", seconds: result["seconds"]})
+    :ok
+  end
+
+  defp warm_result(build, result) do
+    output = result["output"] || ""
+    emit(build, %{event: "log", step: "warm", output: output})
+    emit(build, %{event: "step", step: "warm", status: "failed"})
+
+    tail = output |> String.slice(-2000, 2000) |> String.trim()
+
+    {:error, build,
+     "warm exited with #{result["exit_code"]}" <> if(tail == "", do: "", else: ":\n" <> tail)}
+  end
+
+  defp tag_ready(build, atespace, tag, deadline) do
+    case Substrate.get_tag(atespace, tag) do
+      {:ok, %{ready: true}} ->
+        :ok
+
+      _ ->
+        if now_ms() > deadline do
+          {:error, build, "the warm snapshot wasn't stored after 15 minutes"}
+        else
+          Process.sleep(poll_ms())
+          tag_ready(build, atespace, tag, deadline)
+        end
+    end
+  end
+
+  # A new sandbox isn't reachable through the router at once.
+  defp wake(fun, deadline \\ nil) do
+    deadline = deadline || now_ms() + @wake_deadline_ms
+
+    case fun.() do
+      {:error, %{status: status}} = error when status in [nil, 502, 503, 504] ->
+        if now_ms() < deadline do
+          Process.sleep(1_000)
+          wake(fun, deadline)
+        else
+          error
+        end
+
+      result ->
+        result
+    end
+  end
+
+  defp substrate(_build, {:ok, result}), do: {:ok, result}
+  defp substrate(build, {:error, %{message: m}}), do: {:error, build, "Substrate: #{m}"}
+
+  defp runner(_build, _what, {:ok, result}), do: {:ok, result}
+
+  defp runner(build, what, {:error, %{message: m}}),
+    do: {:error, build, "#{what} in the warm sandbox: #{m}"}
+
+  defp emit(%Build{id: id}, event), do: Builds.broadcast(id, event)
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+  defp poll_ms, do: Application.get_env(:bree, Bree.Runtimes)[:poll_ms] || 3_000
+end

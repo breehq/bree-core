@@ -26,6 +26,9 @@ defmodule Bree.Substrate do
               result(:ok)
   @callback get_actor_template(atespace, name) :: result(template_status)
   @callback create_actor(atespace, name, template) :: result(Actor.t())
+  @callback fork_actor(atespace, name, template, tag :: name) :: result(Actor.t())
+  @callback create_tag(atespace, name, actor :: name) :: result(:ok)
+  @callback get_tag(atespace, name) :: result(%{ready: boolean})
   @callback get_actor(atespace, name) :: result(Actor.t())
   @callback suspend_actor(atespace, name, suspend_mode) :: result(Actor.t())
   @callback delete_actor(atespace, name) :: result(Actor.t())
@@ -45,6 +48,16 @@ defmodule Bree.Substrate do
   @doc "Creates an actor from an actor template."
   @spec create_actor(atespace, name, template) :: result(Actor.t())
   def create_actor(atespace, name, template), do: impl().create_actor(atespace, name, template)
+
+  @doc "Creates an actor from a tag's snapshot. The tag must come from an actor of the same template."
+  def fork_actor(atespace, name, template, tag),
+    do: impl().fork_actor(atespace, name, template, tag)
+
+  @doc "Tags a suspended actor's snapshot. The tag outlives the actor."
+  def create_tag(atespace, name, actor), do: impl().create_tag(atespace, name, actor)
+
+  @doc "Whether a tag's snapshot is in durable storage, so actors can fork from it."
+  def get_tag(atespace, name), do: impl().get_tag(atespace, name)
 
   @doc "Fetches an actor."
   @spec get_actor(atespace, name) :: result(Actor.t())

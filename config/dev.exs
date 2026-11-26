@@ -125,6 +125,9 @@ config :bree, Bree.Kube,
   token_file: Path.join(dev_state, "core-identity/kube.token"),
   egress_service_account: "system:serviceaccount:bree-system:bree-egress"
 
+# bree-builder, port-forwarded by bin/dev core.
+config :bree, Bree.Builder, url: "http://127.0.0.1:18447"
+
 config :bree, Bree.ActorAuth,
   jwks_connect_url: "https://localhost:18445",
   ca_file: Path.join(dev_state, "core-identity/ca.pem"),

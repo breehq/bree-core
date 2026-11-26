@@ -22,6 +22,7 @@ config :bree, BreeWeb.Endpoint,
   server: false
 
 config :bree, Bree.Substrate, impl: Bree.SubstrateMock
+config :bree, Bree.Builder, impl: Bree.BuilderMock
 
 config :bree, Bree.Auth.SetupCodes, announce: false
 

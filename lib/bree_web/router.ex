@@ -54,6 +54,13 @@ defmodule BreeWeb.Router do
     post "/environments", EnvironmentController, :create
     get "/environments/:name", EnvironmentController, :show
     post "/environments/:name/retry", EnvironmentController, :retry
+    get "/environments/:name/builds", BuildController, :index
+    post "/environments/:name/builds", BuildController, :create
+    get "/builds/:id", BuildController, :show
+    post "/environments/validate", SourceController, :validate
+    post "/sources/missing", SourceController, :missing
+    put "/sources/blobs/:hash", SourceController, :put_blob
+    post "/sources/trees", SourceController, :put_tree
     post "/org/runtime/retry", CurrentOrgController, :retry
     get "/members", MemberController, :index
     get "/models", ModelController, :index

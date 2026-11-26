@@ -33,6 +33,8 @@ if config_env() == :prod do
           "BREE_SANDBOX_SPEC_FILE is required: the actor template organizations' agents start from"
         )
 
+  if url = System.get_env("BREE_BUILDER_URL"), do: config(:bree, Bree.Builder, url: url)
+
   config :bree, Bree.Secrets.Keyring,
     impl: Bree.Secrets.Keyring.Local,
     key_file:

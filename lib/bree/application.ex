@@ -18,6 +18,8 @@ defmodule Bree.Application do
       Bree.ActorAuth,
       Bree.Runtimes.Supervisor,
       Bree.Agents.Supervisor,
+      {Task.Supervisor, name: Bree.Builds.Supervisor},
+      {Task, &Bree.Builds.fail_interrupted/0},
       BreeWeb.Endpoint
     ]
 

@@ -95,6 +95,13 @@ defmodule Bree.Environments do
   end
 
   @doc "The template a workspace of `env` starts from, or why it can't start yet."
+  def template(%Environment{build_id: id} = env) when is_binary(id) do
+    case Bree.Builds.get(env.org_id, id) do
+      %{template: t, warm_tag: nil} -> {:ok, t}
+      %{template: t, warm_tag: tag} -> {:ok, {t, tag}}
+    end
+  end
+
   def template(%Environment{template: t}) when is_binary(t), do: {:ok, t}
 
   def template(%Environment{status: "failed", name: name, error: error}),
@@ -103,7 +110,9 @@ defmodule Bree.Environments do
   def template(%Environment{name: name}),
     do: {:wait, "the #{name} environment is still being set up"}
 
-  @doc "Makes sure the environment's template is built from the current spec."
+  @doc "Makes sure the environment's template is built from the current spec. Built environments start from their build instead."
+  def ensure(%Environment{build_id: id}, _org) when is_binary(id), do: :ok
+
   def ensure(%Environment{} = env, %Organization{} = org) do
     case Spec.current() do
       {:ok, spec} ->
@@ -174,7 +183,9 @@ defmodule Bree.Environments do
         from e in Environment,
           join: o in Organization,
           on: o.id == e.org_id,
-          where: e.status != "failed" and (is_nil(e.spec_digest) or e.spec_digest != ^digest),
+          where:
+            e.status != "failed" and is_nil(e.build_id) and
+              (is_nil(e.spec_digest) or e.spec_digest != ^digest),
           select: {e, o}
       )
     end)

@@ -170,12 +170,12 @@ defmodule Bree.Agents.Server do
     org.id |> Bree.Environments.get!(task.environment_id) |> Bree.Environments.template()
   end
 
-  defp provision(%{agent: agent, org: org} = state, template) do
+  defp provision(%{agent: agent, org: org} = state, source) do
     target = {org.atespace, agent.actor_name}
 
     result =
       with {:ok, rules, session} <- Provisioner.plan(agent),
-           :ok <- create_actor(org.atespace, agent.actor_name, template),
+           :ok <- create_actor(org.atespace, agent.actor_name, source),
            {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
            {:ok, _} <- put_session(target, session, now_ms() + provision_wait_ms()) do
         :ok
@@ -222,8 +222,15 @@ defmodule Bree.Agents.Server do
 
   defp now_ms, do: System.monotonic_time(:millisecond)
 
-  defp create_actor(atespace, name, template) do
-    case Substrate.create_actor(atespace, name, template) do
+  # A built environment's workspace forks from its warm tag.
+  defp create_actor(atespace, name, {template, tag}),
+    do: created(Substrate.fork_actor(atespace, name, template, tag))
+
+  defp create_actor(atespace, name, template),
+    do: created(Substrate.create_actor(atespace, name, template))
+
+  defp created(result) do
+    case result do
       {:ok, _} -> :ok
       {:error, %Substrate.Error{code: :already_exists}} -> :ok
       {:error, e} -> {:error, e}

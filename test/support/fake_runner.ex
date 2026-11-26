@@ -79,6 +79,12 @@ defmodule Bree.FakeRunner do
   def cancel_turn(_t, id), do: {:ok, %{"turn_id" => id}}
 
   @impl true
+  def start_services(_t, services), do: {:ok, %{"services" => Map.keys(services)}}
+
+  @impl true
+  def exec(_t, _body), do: {:ok, %{"exit_code" => 0, "output" => "", "seconds" => 0}}
+
+  @impl true
   def answer_permission(_t, id, option), do: {:ok, %{"request_id" => id, "outcome" => option}}
 
   @impl true

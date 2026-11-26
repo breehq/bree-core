@@ -15,6 +15,7 @@ defmodule Bree.Environments.Environment do
     field :template, :string
     field :spec_digest, :string
     field :error, :string
+    field :build_id, :binary_id
     timestamps()
   end
 

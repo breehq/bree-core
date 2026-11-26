@@ -67,7 +67,24 @@ defmodule BreeWeb.Api.JSON do
   def render(%Organization{} = o), do: Map.take(o, [:id, :slug, :name])
 
   def render(%Bree.Environments.Environment{} = e),
-    do: Map.take(e, [:id, :name, :status, :error, :updated_at])
+    do: Map.take(e, [:id, :name, :status, :error, :build_id, :updated_at])
+
+  def render(%Bree.Builds.Build{} = b),
+    do:
+      Map.take(b, [
+        :id,
+        :environment_id,
+        :principal_id,
+        :tree,
+        :status,
+        :steps,
+        :image,
+        :template,
+        :warm_tag,
+        :error,
+        :inserted_at,
+        :finished_at
+      ])
 
   def render(%Bree.Secrets.Secret{} = s),
     do: %{provider: s.name, kind: s.kind, set_by: s.set_by_id, updated_at: s.updated_at}
