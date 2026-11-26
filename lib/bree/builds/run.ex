@@ -219,7 +219,7 @@ defmodule Bree.Builds.Run do
     runner(
       build,
       "running warm",
-      Runner.exec(target, %{command: command, timeout_s: @warm_timeout_s})
+      Runner.exec(target, %{command: "set -e\n" <> command, timeout_s: @warm_timeout_s})
     )
   end
 

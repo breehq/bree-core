@@ -30,9 +30,8 @@ defmodule Bree.BuildsTest do
 
     {_, owner} = Fixtures.member!(org, "ada", "owner")
     {_, member} = Fixtures.member!(org, "bob", "member")
-    Repo.put_org(org.id)
     owner = Scope.new(org, owner)
-    {:ok, env, _} = Environments.create(owner, "demo")
+    {:ok, env, _} = Repo.with_org(org.id, fn -> Environments.create(owner, "demo") end)
     %{org: org, owner: owner, member: Scope.new(org, member), env: env}
   end
 
@@ -82,7 +81,7 @@ defmodule Bree.BuildsTest do
       {:ok, %{}}
     end)
 
-    expect(Bree.RunnerMock, :exec, fn _, %{command: "psql -f seed.sql"} ->
+    expect(Bree.RunnerMock, :exec, fn _, %{command: "set -e\npsql -f seed.sql"} ->
       {:ok, %{"exit_code" => 0, "output" => "INSERT 50000", "seconds" => 1.2}}
     end)
 

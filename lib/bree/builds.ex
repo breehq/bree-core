@@ -31,20 +31,23 @@ defmodule Bree.Builds do
       env = Environments.get(org.id, name) ->
         build =
           Repo.with_org(org.id, fn ->
-            Repo.insert!(%Build{
-              org_id: org.id,
-              environment_id: env.id,
-              principal_id: principal.id,
-              tree: tree,
-              status: "building"
-            })
-          end)
+            build =
+              Repo.insert!(%Build{
+                org_id: org.id,
+                environment_id: env.id,
+                principal_id: principal.id,
+                tree: tree,
+                status: "building"
+              })
 
-        Audit.record!(org.id, "build.started",
-          principal_id: principal.id,
-          subject: build,
-          data: %{environment: env.name, tree: tree}
-        )
+            Audit.record!(org.id, "build.started",
+              principal_id: principal.id,
+              subject: build,
+              data: %{environment: env.name, tree: tree}
+            )
+
+            build
+          end)
 
         if opts[:follow], do: subscribe(build.id)
         {:ok, _} = Run.start(org, env, build)
