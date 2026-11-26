@@ -15,5 +15,8 @@ config :bree, BreeWeb.Endpoint,
 # Do not print debug messages in production
 config :logger, level: :info
 
+# JSON lines on stdout, collected in the cluster (ADR 0015).
+config :logger, :default_handler, formatter: {Bree.LogFormatter, %{}}
+
 # Runtime production configuration, including reading
 # of environment variables, is done on config/runtime.exs.

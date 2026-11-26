@@ -7,6 +7,8 @@ defmodule Bree.Application do
 
   @impl true
   def start(_type, _args) do
+    Logger.add_handlers(:bree)
+
     children = [
       BreeWeb.Telemetry,
       Bree.Repo.Postgres,

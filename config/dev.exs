@@ -87,6 +87,16 @@ config :bree, Bree.Secrets.Keyring,
 # Do not include metadata nor timestamps in development logs
 config :logger, :default_formatter, format: "[$level] $message\n"
 
+# JSON lines beside the console, which bin/dev core ships to VictoriaLogs (ADR 0015).
+config :bree, :logger, [
+  {:handler, :json_file, :logger_std_h,
+   %{
+     level: :info,
+     config: %{file: ~c"#{Path.expand("../../.dev/run/core.jsonl", __DIR__)}"},
+     formatter: {Bree.LogFormatter, %{}}
+   }}
+]
+
 # Set a higher stacktrace during development. Avoid configuring such
 # in production as building large stacktraces may be expensive.
 config :phoenix, :stacktrace_depth, 20
