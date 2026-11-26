@@ -21,10 +21,6 @@ defmodule BreeWeb.Router do
     plug BreeWeb.Plugs.ApiAuth
   end
 
-  pipeline :user do
-    plug BreeWeb.Plugs.RequireUser
-  end
-
   pipeline :org do
     plug BreeWeb.Plugs.OrgScope
   end
@@ -38,7 +34,7 @@ defmodule BreeWeb.Router do
   end
 
   scope "/api/v0", BreeWeb.Api do
-    pipe_through [:api, :api_auth, :user]
+    pipe_through [:api, :api_auth]
 
     get "/me", MeController, :show
     get "/me/invitations", MeController, :invitations
@@ -105,13 +101,5 @@ defmodule BreeWeb.Router do
     get "/auth/:provider", SignInController, :start
     get "/auth/:provider/callback", SignInController, :callback
     post "/auth/:provider/callback", SignInController, :callback
-  end
-
-  if Application.compile_env(:bree, :dev_routes) do
-    scope "/poc", BreeWeb do
-      get "/", PocController, :page
-      get "/principals", PocController, :principals
-      post "/token", PocController, :token
-    end
   end
 end

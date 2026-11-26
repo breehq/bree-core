@@ -1,12 +1,10 @@
 defmodule Bree.Accounts do
-  @moduledoc "Organizations, principals and API tokens."
+  @moduledoc "Organizations and principals."
 
   import Ecto.Query
   alias Bree.Repo
   alias Bree.Scope
-  alias Bree.Accounts.{ApiToken, Organization, Principal}
-
-  @token_prefix "bree_"
+  alias Bree.Accounts.{Organization, Principal}
 
   def create_organization(attrs) do
     Repo.system(fn -> %Organization{} |> Organization.changeset(attrs) |> Repo.insert() end)
@@ -35,52 +33,6 @@ defmodule Bree.Accounts do
         p
     end
   end
-
-  @doc "Issues an API token for a principal. Returns the plaintext once; only its hash is stored."
-  def issue_api_token(%Principal{} = principal, name) do
-    token = @token_prefix <> Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
-
-    {:ok, _} =
-      Repo.insert(%ApiToken{
-        org_id: principal.org_id,
-        principal_id: principal.id,
-        name: name,
-        token_hash: hash(token)
-      })
-
-    {:ok, token}
-  end
-
-  @doc "Resolves a bearer token to a scope, or `:error`."
-  def scope_for_token(@token_prefix <> _ = token),
-    do: Repo.system(fn -> resolve_token(token) end)
-
-  def scope_for_token(_), do: :error
-
-  defp resolve_token(token) do
-    query =
-      from t in ApiToken,
-        join: p in Principal,
-        on: p.id == t.principal_id,
-        join: o in Organization,
-        on: o.id == t.org_id and p.org_id == o.id,
-        where: t.token_hash == ^hash(token),
-        select: {t, o, p}
-
-    case Repo.one(query) do
-      {t, org, principal} ->
-        Repo.update_all(from(x in ApiToken, where: x.id == ^t.id),
-          set: [last_used_at: DateTime.utc_now()]
-        )
-
-        {:ok, Scope.new(org, principal)}
-
-      nil ->
-        :error
-    end
-  end
-
-  defp hash(token), do: :crypto.hash(:sha256, token)
 
   @doc "A free handle in the organization based on `base`. `bree` is Bree's own."
   def unique_handle(org_id, base) do

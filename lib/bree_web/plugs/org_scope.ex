@@ -1,17 +1,14 @@
 defmodule BreeWeb.Plugs.OrgScope do
   @moduledoc """
   Resolves the organization a user's request names in the `bree-org` header
-  (its slug) to their membership there, and assigns `:scope`. A principal's
-  API token already carries its scope.
+  (its slug) to their membership there, and assigns `:scope`.
   """
   import Plug.Conn
   import BreeWeb.Api.Errors
 
   def init(opts), do: opts
 
-  def call(%{assigns: %{scope: _}} = conn, _opts), do: conn
-
-  def call(%{assigns: %{auth: %{user: user}}} = conn, _opts) when user != nil do
+  def call(%{assigns: %{auth: %{user: user}}} = conn, _opts) do
     case get_req_header(conn, "bree-org") do
       [slug | _] when slug != "" ->
         case Bree.Organizations.scope_for(user, slug) do

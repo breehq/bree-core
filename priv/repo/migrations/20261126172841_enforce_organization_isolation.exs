@@ -7,7 +7,6 @@ defmodule Bree.Repo.Migrations.EnforceOrganizationIsolation do
   @referenced ~w(principals conversations agents messages turns)a
 
   @references [
-    {:api_tokens, :principal_id, :principals, :cascade},
     {:conversations, :created_by_id, :principals, nil},
     {:agents, :conversation_id, :conversations, :cascade},
     {:tasks, :conversation_id, :conversations, :cascade},
@@ -25,7 +24,7 @@ defmodule Bree.Repo.Migrations.EnforceOrganizationIsolation do
     {:audit_events, :agent_id, :agents, nil}
   ]
 
-  @tenant_tables ~w(principals api_tokens conversations agents tasks messages turns agent_events audit_events)
+  @tenant_tables ~w(principals conversations agents tasks messages turns agent_events audit_events)
 
   def up do
     for table <- @referenced, do: create(unique_index(table, [:org_id, :id]))

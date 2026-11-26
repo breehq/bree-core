@@ -2,7 +2,7 @@ defmodule BreeWeb.ApiTest do
   use BreeWeb.ConnCase, async: false
 
   import Mox
-  alias Bree.{Accounts, Repo}
+  alias Bree.{Accounts, Fixtures}
 
   setup :set_mox_global
 
@@ -14,33 +14,28 @@ defmodule BreeWeb.ApiTest do
     stub(Bree.RunnerMock, :put_session, fn _, _ -> {:ok, %{}} end)
 
     {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
-
-    {:ok, token} =
-      Repo.with_org(org.id, fn ->
-        {:ok, ada} = Accounts.create_principal(org, %{kind: "human", handle: "ada", name: "Ada"})
-        Accounts.issue_api_token(ada, "test")
-      end)
+    {ada, _} = Fixtures.member!(org, "ada", "owner")
 
     {:ok, other} =
       Accounts.create_organization(%{name: "Other", slug: "other", atespace: "other"})
 
-    {:ok, eve_token} =
-      Repo.with_org(other.id, fn ->
-        {:ok, eve} =
-          Accounts.create_principal(other, %{kind: "human", handle: "eve", name: "Eve"})
-
-        Accounts.issue_api_token(eve, "test")
-      end)
+    {eve, _} = Fixtures.member!(other, "eve", "owner")
 
     on_exit(fn ->
       for {_, pid, _, _} <- DynamicSupervisor.which_children(Bree.Agents.ServerSupervisor),
           do: DynamicSupervisor.terminate_child(Bree.Agents.ServerSupervisor, pid)
     end)
 
-    %{conn: conn, auth: "Bearer " <> token, eve_auth: "Bearer " <> eve_token}
+    %{conn: conn, auth: {Fixtures.token!(ada), "acme"}, eve_auth: {Fixtures.token!(eve), "other"}}
   end
 
-  defp api(conn, auth), do: put_req_header(conn, "authorization", auth)
+  defp api(conn, {token, org}),
+    do:
+      conn
+      |> put_req_header("authorization", "Bearer " <> token)
+      |> put_req_header("bree-org", org)
+
+  defp api(conn, token), do: put_req_header(conn, "authorization", token)
 
   test "requires a valid token", %{conn: conn} do
     assert conn |> get("/api/v0/conversations") |> json_response(401)

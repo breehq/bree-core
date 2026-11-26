@@ -11,7 +11,7 @@ Goal: a person talks to a **front agent** through the core's API. The front agen
 5. **Turn coordinator.** One process per agent: one turn at a time, queues what arrives meanwhile, cancels on request, suspends the actor after a grace period. Every turn carries its principal.
 6. **Tool gateway (MCP).** Served by the core at `/mcp`. Callers authenticate with the actor JWT that Substrate's egress gateway injects; the core verifies it against Substrate's key set and maps the actor to its agent. Front-agent tools: `start_task`, `message_task`, `task_status`, `task_events`, `cancel_task`. Each call is checked and audited.
 7. **Relay.** When a task's turn ends, the core gives the front agent a turn with the result, attributed to the task's requester.
-8. **API and CLI.** Conversations, messages, tasks and their event streams under `/api/v0`, with a dev token per principal. `mix bree` talks to it.
+8. **API and CLI.** Conversations, messages, tasks and their event streams under `/api/v0`, used by the `bree` CLI (`bree-cli`) with a signed-in user's token.
 
 ## Dev topology
 
@@ -21,10 +21,13 @@ The core runs in Eldar's VM (`mix phx.server`); Substrate runs in kind.
 - **Core → runners:** plain HTTP to `dev/router-bridge` on loopback, which holds a client certificate from a PodCertificateRequest and speaks mTLS to the router through a port-forward. OTP can't present Substrate's Ed25519-signed client certificate to the router itself (see the home repo's `docs/reference/substrate.md`). In production: the core's own pod certificate and its SPIFFE ID on the router's allowlist, through a sidecar until Substrate fixes the gap.
 - **Sandboxes → core:** a Service without a selector (`core.bree-dev.svc`) whose endpoint is the VM's address. Egress policies allow it, with an actor JWT injected.
 - **Core → actor JWT keys:** a port-forward to `svc/idp`.
+- **bree-egress → core:** the same `core.bree-dev.svc` Service, to `/internal/v0/credentials`, with bree-egress's projected service-account token. The core checks it with a TokenReview as `bree-system/bree-core`.
 
-`bin/dev core` in the home repo sets these up. Its `ateapi` token lasts 24 hours: run it again when provisioning fails with `invalid bearer token`.
+`bin/dev core` in the home repo sets these up. Its `ateapi` and TokenReview tokens last 24 hours: run it again when provisioning fails with `invalid bearer token`, or model requests are denied.
 
-Postgres runs in Docker (`docker compose up -d`). The core connects as `bree`, a role without superuser or `BYPASSRLS`, created by `dev/postgres-init.sql` on a fresh volume. The core refuses to start as any other kind of role. Then, here: `mix phx.server`, `mix bree setup`, `mix bree new`, `mix bree say <conversation> "…"`.
+Postgres runs in Docker (`docker compose up -d`). The core connects as `bree`, a role without superuser or `BYPASSRLS`, created by `dev/postgres-init.sql` on a fresh volume. The core refuses to start as any other kind of role. Then, here: `mix phx.server`. A fresh database logs a setup code; from there the `bree` CLI does everything (see bree-cli's README).
+
+The sandbox spec comes from `bin/dev-deploy` in the substrate repo (`substrate/.dev-sandbox.json`); each organization gets its own atespace and template from it. bree-egress (`bin/dev egress` in the home repo) resolves model credentials from the core.
 
 ## Not in this slice
 
@@ -43,4 +46,3 @@ Open:
 - **The router's Ed25519 gap** (see Dev topology) needs an upstream fix or a sidecar before production.
 - **No lifecycle for old conversations and tasks:** their actors are never deleted.
 - **No retention** for the runner's event log or the core's copy of it.
-- **The dev org's principals predate users.** The `mix bree` dev tokens still work; people who sign up through the CLI get their own memberships.
