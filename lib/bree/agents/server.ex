@@ -109,6 +109,11 @@ defmodule Bree.Agents.Server do
   @impl true
   def handle_info(:kick, state), do: {:noreply, start_next(state)}
 
+  def handle_info(:provision, %{agent: %{status: "pending"}} = state),
+    do: {:noreply, state |> provision() |> start_next()}
+
+  def handle_info(:provision, state), do: {:noreply, state}
+
   def handle_info({:runner_event, event}, state) do
     Agents.store_event!(state.agent, event)
     {:noreply, handle_event(event, state)}
@@ -135,11 +140,26 @@ defmodule Bree.Agents.Server do
   ## Provisioning
 
   defp provision(%{agent: agent, org: org} = state) do
+    case Bree.Runtimes.for_agent(org) do
+      {:ok, template} ->
+        provision(state, template)
+
+      {:wait, why} ->
+        Logger.info("#{agent.actor_name} waits: #{why}")
+        Process.send_after(self(), :provision, provision_retry_ms())
+        state
+
+      {:error, why} ->
+        provision_failed(state, why)
+    end
+  end
+
+  defp provision(%{agent: agent, org: org} = state, template) do
     target = {org.atespace, agent.actor_name}
 
     result =
       with {:ok, rules, session} <- Provisioner.plan(agent),
-           :ok <- create_actor(org.atespace, agent.actor_name),
+           :ok <- create_actor(org.atespace, agent.actor_name, template),
            {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
            {:ok, _} <- Runner.put_session(target, session) do
         :ok
@@ -151,22 +171,25 @@ defmodule Bree.Agents.Server do
         %{state | agent: Agents.update_agent!(agent, status: "ready", last_error: nil)}
 
       {:error, error} ->
-        message = error_message(error)
-        Logger.error("provisioning #{agent.actor_name} failed: #{message}")
-
-        Audit.record!(org.id, "agent.provisioned",
-          agent_id: agent.id,
-          subject: agent,
-          outcome: "error",
-          data: %{error: message}
-        )
-
-        %{state | agent: Agents.update_agent!(agent, status: "failed", last_error: message)}
+        provision_failed(state, error_message(error))
     end
   end
 
-  defp create_actor(atespace, name) do
-    case Substrate.create_actor(atespace, name, Provisioner.template()) do
+  defp provision_failed(%{agent: agent, org: org} = state, message) do
+    Logger.error("provisioning #{agent.actor_name} failed: #{message}")
+
+    Audit.record!(org.id, "agent.provisioned",
+      agent_id: agent.id,
+      subject: agent,
+      outcome: "error",
+      data: %{error: message}
+    )
+
+    %{state | agent: Agents.update_agent!(agent, status: "failed", last_error: message)}
+  end
+
+  defp create_actor(atespace, name, template) do
+    case Substrate.create_actor(atespace, name, template) do
       {:ok, _} -> :ok
       {:error, %Substrate.Error{code: :already_exists}} -> :ok
       {:error, e} -> {:error, e}
@@ -328,6 +351,9 @@ defmodule Bree.Agents.Server do
   defp suspend(_state), do: :ok
 
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 30_000
+
+  defp provision_retry_ms,
+    do: Application.get_env(:bree, __MODULE__, [])[:provision_retry_ms] || 5_000
 
   defp target(%{org: org, agent: agent}), do: {org.atespace, agent.actor_name}
 

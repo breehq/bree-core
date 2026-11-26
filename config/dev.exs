@@ -102,8 +102,10 @@ config :bree, Bree.Runner,
   client_cert_file: Path.join(dev_state, "core-identity/router.pem"),
   signing_key_file: Path.join(dev_state, "core-keys/core.key.pem")
 
+# The sandbox spec bin/dev-deploy in the substrate repo writes (ADR 0012).
+config :bree, Bree.Runtimes, spec_file: Path.expand("../../substrate/.dev-sandbox.json", __DIR__)
+
 config :bree, Bree.Agents.Provisioner,
-  template: {:file, Path.expand("../../substrate/.dev-template", __DIR__)},
   tool_gateway_url: "http://core.bree-dev.svc.cluster.local:80/mcp",
   tool_gateway_audience: "bree-core"
 

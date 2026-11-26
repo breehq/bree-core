@@ -4,19 +4,11 @@ defmodule Bree.Agents.Provisioner do
   session. Model access comes from the organization (ADR 0012). Config
   (`:bree, Bree.Agents.Provisioner`):
 
-    * `template` — the actor template, or `{:file, path}` to read its name from a file
     * `tool_gateway_url` — the core's MCP endpoint as sandboxes reach it
     * `tool_gateway_audience` — the audience of the actor JWT the gateway injects
   """
 
   alias Bree.Agents.{Agent, Instructions}
-
-  def template do
-    case config()[:template] do
-      {:file, path} -> path |> File.read!() |> String.trim()
-      name when is_binary(name) -> name
-    end
-  end
 
   @doc """
   The agent's egress rules and runner session, or why it can't run: the model

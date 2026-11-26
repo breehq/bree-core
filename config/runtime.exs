@@ -26,6 +26,13 @@ config :bree, BreeWeb.Endpoint, http: [port: String.to_integer(System.get_env("P
 if url = System.get_env("BREE_PUBLIC_URL"), do: config(:bree, :public_url, url)
 
 if config_env() == :prod do
+  config :bree, Bree.Runtimes,
+    spec_file:
+      System.get_env("BREE_SANDBOX_SPEC_FILE") ||
+        raise(
+          "BREE_SANDBOX_SPEC_FILE is required: the actor template organizations' agents start from"
+        )
+
   config :bree, Bree.Secrets.Keyring,
     impl: Bree.Secrets.Keyring.Local,
     key_file:

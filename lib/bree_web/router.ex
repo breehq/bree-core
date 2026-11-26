@@ -53,6 +53,8 @@ defmodule BreeWeb.Router do
   scope "/api/v0", BreeWeb.Api do
     pipe_through [:api, :api_auth, :org]
 
+    get "/org", CurrentOrgController, :show
+    post "/org/runtime/retry", CurrentOrgController, :retry
     get "/members", MemberController, :index
     get "/models", ModelController, :index
     put "/models/:provider", ModelController, :put

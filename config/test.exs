@@ -68,9 +68,14 @@ config :phoenix,
 config :bree, Bree.Runner, impl: Bree.RunnerMock
 
 config :bree, Bree.Agents.Provisioner,
-  template: "bree-test/sandbox",
   tool_gateway_url: "http://core.test.svc:80/mcp",
   tool_gateway_audience: "bree-core"
 
-config :bree, Bree.Agents.Server, idle_ms: 50
+config :bree, Bree.Agents.Server, idle_ms: 50, provision_retry_ms: 20
 config :bree, Bree.Agents.Sweeper, enabled: false
+config :bree, Bree.Runtimes.Sweeper, enabled: false
+
+config :bree, Bree.Runtimes,
+  spec_file: Path.expand("../test/support/sandbox-spec.json", __DIR__),
+  autostart: false,
+  poll_ms: 10

@@ -16,6 +16,7 @@ defmodule Bree.Application do
       {Phoenix.PubSub, name: Bree.PubSub},
       Bree.Substrate,
       Bree.ActorAuth,
+      Bree.Runtimes.Supervisor,
       Bree.Agents.Supervisor,
       BreeWeb.Endpoint
     ]

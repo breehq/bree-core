@@ -65,8 +65,13 @@ defmodule Bree.Organizations do
       end)
     end)
     |> case do
-      {:ok, org} -> {:ok, org, :created}
-      {:error, %Ecto.Changeset{} = cs} -> {:error, cs}
+      {:ok, org} ->
+        # A runtime that can't start records why; the organization exists either way.
+        Bree.Runtimes.ensure(org)
+        {:ok, org, :created}
+
+      {:error, %Ecto.Changeset{} = cs} ->
+        {:error, cs}
     end
   end
 

@@ -1,0 +1,4 @@
+{
+  "workerSelector": {"matchLabels": {"workload": "bree-sandbox-test"}},
+  "containers": [{"name": "sandbox", "image": "registry.test/bree-sandbox@sha256:0000"}]
+}

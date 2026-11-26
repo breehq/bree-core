@@ -71,6 +71,51 @@ defmodule Bree.Substrate.GRPC do
   end
 
   @impl Bree.Substrate
+  def create_atespace(atespace) do
+    request = %Api.CreateAtespaceRequest{
+      atespace: %Api.Atespace{metadata: %Api.ResourceMetadata{name: atespace}}
+    }
+
+    case call(:create_atespace, request) do
+      {:ok, _} -> {:ok, :ok}
+      {:error, %Error{code: :already_exists}} -> {:ok, :ok}
+      {:error, e} -> {:error, e}
+    end
+  end
+
+  @impl Bree.Substrate
+  def create_actor_template(atespace, name, %Api.ActorTemplate{} = spec) do
+    template = %{
+      spec
+      | metadata: %Api.ResourceMetadata{atespace: atespace, name: name},
+        status: nil
+    }
+
+    case call(:create_actor_template, %Api.CreateActorTemplateRequest{actor_template: template}) do
+      {:ok, _} -> {:ok, :ok}
+      {:error, %Error{code: :already_exists}} -> {:ok, :ok}
+      {:error, e} -> {:error, e}
+    end
+  end
+
+  @impl Bree.Substrate
+  def get_actor_template(atespace, name) do
+    with {:ok, template} <-
+           call(:get_actor_template, %Api.GetActorTemplateRequest{
+             actor_template: ref(atespace, name)
+           }) do
+      golden = template.status && template.status.golden_snapshot_status
+      tag = golden && golden.golden_tag && golden.golden_tag.name
+      error = golden && golden.error_message
+
+      {:ok, %{golden_tag: blank(tag), error: blank(error)}}
+    end
+  end
+
+  defp blank(""), do: nil
+  defp blank(s), do: s
+
+  @impl Bree.Substrate
   def get_actor(atespace, name) do
     request = %Api.GetActorRequest{actor: ref(atespace, name)}
     with {:ok, actor} <- call(:get_actor, request), do: {:ok, Actor.from_proto(actor)}

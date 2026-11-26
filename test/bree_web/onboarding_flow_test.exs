@@ -101,6 +101,26 @@ defmodule BreeWeb.OnboardingFlowTest do
     again = build_conn() |> api(token) |> post("/api/v0/orgs", %{name: "Acme", slug: "acme"})
     assert json_response(again, 200)["result"] == "unchanged"
 
+    set =
+      build_conn()
+      |> api(token, "acme")
+      |> put("/api/v0/models/anthropic", %{credential: "sk-ant-oat01-secret"})
+
+    body = json_response(set, 200)
+    assert body["model"]["kind"] == "anthropic_oauth_token"
+    refute Jason.encode!(body) =~ "sk-ant-oat01-secret"
+
+    bad =
+      build_conn() |> api(token, "acme") |> put("/api/v0/models/anthropic", %{credential: "nope"})
+
+    assert json_response(bad, 422)["error"] == "invalid"
+
+    org = build_conn() |> api(token, "acme") |> get("/api/v0/org") |> json_response(200)
+    assert org["runtime"]["status"] == "provisioning"
+    assert [%{"provider" => "anthropic"}] = org["models"]
+    refute org["ready"]
+    refute Jason.encode!(org) =~ "sk-ant-oat01-secret"
+
     missing_org = build_conn() |> api(token) |> get("/api/v0/members")
     assert json_response(missing_org, 400)["error"] == "org_required"
 
@@ -140,6 +160,13 @@ defmodule BreeWeb.OnboardingFlowTest do
       |> post("/api/v0/invitations", %{email: "c@acme.test"})
 
     assert json_response(denied, 403)["error"] == "insufficient_scope"
+
+    member_set =
+      build_conn()
+      |> api(bob_token, "acme")
+      |> put("/api/v0/models/anthropic", %{credential: "sk-ant-api03-x"})
+
+    assert json_response(member_set, 403)["error"] == "insufficient_scope"
 
     org_create = build_conn() |> api(bob_token) |> post("/api/v0/orgs", %{name: "B", slug: "b"})
     assert json_response(org_create, 403)["error"] == "insufficient_scope"

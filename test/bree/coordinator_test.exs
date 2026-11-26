@@ -34,6 +34,13 @@ defmodule Bree.CoordinatorTest do
     {:ok, ada} = Accounts.create_principal(org, %{kind: "human", handle: "ada", name: "Ada"})
     {:ok, bob} = Accounts.create_principal(org, %{kind: "human", handle: "bob", name: "Bob"})
 
+    Repo.insert!(%Bree.Runtimes.Runtime{
+      org_id: org.id,
+      status: "ready",
+      template: "sandbox-test",
+      spec_digest: "test"
+    })
+
     scope = Scope.new(org, ada)
     {:ok, _} = Bree.Secrets.put(scope, "anthropic", "anthropic_oauth_token", "sk-ant-oat-test")
     %{org: org, ada: ada, bob: bob, scope: scope}
@@ -132,6 +139,19 @@ defmodule Bree.CoordinatorTest do
     turn = assert_turn(turn, "failed")
     assert turn.error =~ "could not be set up: no route"
     assert %Agent{status: "failed"} = Repo.reload(conv.front_agent)
+    stop_servers()
+  end
+
+  test "an agent waits for its organization's runtime, then runs its queued turn", ctx do
+    Repo.update_all(Bree.Runtimes.Runtime, set: [status: "provisioning", template: nil])
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, %{turn: turn}} = Conversations.say(ctx.scope, conv, "hello")
+    Process.sleep(100)
+    assert Repo.reload(turn).status == "queued"
+    assert Repo.reload(conv.front_agent).status == "pending"
+
+    Bree.Runtimes.mark_ready(ctx.org.id, "sandbox-new", "new")
+    assert_turn(turn, "completed")
     stop_servers()
   end
 
