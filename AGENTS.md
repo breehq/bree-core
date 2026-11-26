@@ -13,7 +13,7 @@ This repo is one project of Bree. The rules that apply to every Bree repo are in
 
 Ingress (Slack, GitHub, Linear), identity and principals, intent, conversation routing, turn coordination, session orchestration, policy and approvals, audit, the MCP tool gateway, and the platform API, MCP and web UI. Elixir/Phoenix.
 
-Hard rules here: no LLM calls or agent loops; everything is organization-scoped; every capability is exposed through the API and MCP before the web UI.
+Hard rules here: no LLM calls or agent loops; everything is organization-scoped; every capability is exposed through the API and MCP, and is usable from the CLI before any web UI (ADR 0010).
 
 ## Working here
 
