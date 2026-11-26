@@ -21,6 +21,7 @@ The core runs in Eldar's VM (`mix phx.server`); Substrate runs in kind.
 - **Core → runners:** plain HTTP to `dev/router-bridge` on loopback, which holds a client certificate from a PodCertificateRequest and speaks mTLS to the router through a port-forward. OTP can't present Substrate's Ed25519-signed client certificate to the router itself (see the home repo's `docs/reference/substrate.md`). In production: the core's own pod certificate and its SPIFFE ID on the router's allowlist, through a sidecar until Substrate fixes the gap.
 - **Sandboxes → core:** a Service without a selector (`core.bree-dev.svc`) whose endpoint is the VM's address. Egress policies allow it, with an actor JWT injected.
 - **Core → actor JWT keys:** a port-forward to `svc/idp`.
+- **Core → bree-builder:** a port-forward to `svc/bree-builder` on `127.0.0.1:18447`, with the core's service-account token, which the builder checks by TokenReview.
 - **bree-egress → core:** the same `core.bree-dev.svc` Service, to `/internal/v0/credentials`, with bree-egress's projected service-account token. The core checks it with a TokenReview as `bree-system/bree-core`.
 
 `bin/dev core` in the home repo sets these up. Its `ateapi` and TokenReview tokens last 24 hours: run it again when provisioning fails with `invalid bearer token`, or model requests are denied.
@@ -31,13 +32,17 @@ The sandbox spec comes from `bin/dev-deploy` in the substrate repo (`substrate/.
 
 ## Not in this slice
 
-Surfaces (Slack, GitHub, Linear), the web UI, `bree-egress` (Kubernetes secrets stand in), approvals beyond allow and deny, steering a running turn (messages queue, or cancel and resend), workspace storage beyond the sandbox's own disk, Codex.
+Surfaces (Slack, GitHub, Linear), the web UI, approvals beyond allow and deny, steering a running turn (messages queue, or cancel and resend), workspace storage beyond the sandbox's own disk, Codex.
 
-## Status (2026-11-23)
+## Status (2026-11-26)
 
 Working end to end with real Claude Code agents on gVisor: a conversation's front agent answers through the API, delegates with `start_task` over MCP (authenticated by Substrate's actor JWT), the task agent works in its own sandbox, its result is relayed back and reported, a second person can open the task and steer it directly, and the front agent follows a task's live events when asked. Idle sandboxes suspend. Every action is audited with its principal.
 
 **Onboarding (ADR 0011)** works through the CLI: a fresh install logs a setup code; `bree auth signup --setup-code` makes the first person its admin; `bree orgs create` and `bree invites create` follow, and invitees sign up and `bree invites accept`. Sign-in is the device flow, approved in the browser. In dev, "Dev sign-in" accepts any email; GitHub needs `BREE_GITHUB_CLIENT_ID` and `BREE_GITHUB_CLIENT_SECRET_FILE`. `BREE_DB` picks another dev database, for trying a fresh install beside the main one. `mix bree.setup_code` issues a new code.
+
+**Environment builds (ADR 0016)** work through the CLI: `bree environments build <name>` uploads the project's files by content, bree-builder builds the image, and the core turns it into a template, runs the warm stage in a sandbox, then suspends and tags it. Task workspaces fork from the tag with their services running: about 2 s from a task's creation to its agent's first model call, seeded database included. `bin/dev smoke` in the home repo runs it all from a fresh organization.
+
+What's deferred, and when to pick it up, is in the home repo's [docs/deferred.md](https://github.com/benjaminwood/bree/blob/main/docs/deferred.md).
 
 Open:
 
