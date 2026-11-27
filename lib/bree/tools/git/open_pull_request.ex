@@ -44,8 +44,12 @@ defmodule Bree.Tools.Git.OpenPullRequest do
     attrs = if is_binary(args["base"]), do: Map.put(attrs, :base, args["base"]), else: attrs
 
     case Bree.Git.open_pull_request(task, ctx.principal, attrs) do
-      {:ok, pr} -> {:ok, %{number: pr.number, url: pr.url}}
-      {:error, message} -> {:error, message}
+      {:ok, pr} ->
+        Bree.Repo.with_org(ctx.org.id, fn -> Bree.Tasks.pull_request_opened(task, pr, head) end)
+        {:ok, %{number: pr.number, url: pr.url}}
+
+      {:error, message} ->
+        {:error, message}
     end
   end
 end

@@ -4,7 +4,7 @@ defmodule BreeWeb.MCPControllerTest do
   @moduletag :capture_log
 
   import Ecto.Query
-  alias Bree.Accounts.{Organization, Principal}
+  alias Bree.Accounts.Organization
   alias Bree.Agents.Agent
   alias Bree.Audit.Event
   alias Bree.Conversations.Conversation
@@ -20,8 +20,8 @@ defmodule BreeWeb.MCPControllerTest do
 
     Repo.put_org(org.id)
 
-    principal =
-      Repo.insert!(%Principal{org_id: org.id, kind: "human", handle: "ann", name: "Ann"})
+    {_user, principal} = Bree.Fixtures.member!(org, "ann", "owner")
+    repo = Bree.Fixtures.github!(org, principal)
 
     conv = Repo.insert!(%Conversation{org_id: org.id, created_by_id: principal.id})
 
@@ -36,11 +36,30 @@ defmodule BreeWeb.MCPControllerTest do
       })
     end
 
+    task_agent = fn actor, status ->
+      agent = agent.("task", actor, status)
+
+      Repo.insert!(%Bree.Tasks.Task{
+        org_id: org.id,
+        conversation_id: conv.id,
+        agent_id: agent.id,
+        requested_by_id: principal.id,
+        repository_id: repo.id,
+        ref: "refs/heads/main",
+        commit: String.duplicate("c", 40),
+        title: "t",
+        intent: "i",
+        status: "working"
+      })
+
+      agent
+    end
+
     %{
       org: org,
       front: agent.("front", "front-1", "ready"),
-      task: agent.("task", "task-1", "ready"),
-      deleted: agent.("task", "task-2", "deleted")
+      task: task_agent.("task-1", "ready"),
+      deleted: task_agent.("task-2", "deleted")
     }
   end
 

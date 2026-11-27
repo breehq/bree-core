@@ -50,22 +50,15 @@ defmodule BreeWeb.Router do
     pipe_through [:api, :api_auth, :org]
 
     get "/org", CurrentOrgController, :show
-    get "/environments", EnvironmentController, :index
-    post "/environments", EnvironmentController, :create
-    get "/environments/:name", EnvironmentController, :show
-    post "/environments/:name/retry", EnvironmentController, :retry
     get "/git/connections", GitController, :connections
     post "/git/connections/:provider", GitController, :connect
     get "/git/repositories", GitController, :repositories
     post "/git/repositories", GitController, :add_repository
     patch "/git/repositories", GitController, :update_repository
-    get "/environments/:name/builds", BuildController, :index
-    post "/environments/:name/builds", BuildController, :create
+    get "/git/repositories/builds", BuildController, :index
+    post "/git/repositories/builds", BuildController, :create
     get "/builds/:id", BuildController, :show
     post "/environments/validate", SourceController, :validate
-    post "/sources/missing", SourceController, :missing
-    put "/sources/blobs/:hash", SourceController, :put_blob
-    post "/sources/trees", SourceController, :put_tree
     post "/org/runtime/retry", CurrentOrgController, :retry
     get "/members", MemberController, :index
     get "/models", ModelController, :index

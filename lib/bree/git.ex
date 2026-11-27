@@ -138,10 +138,12 @@ defmodule Bree.Git do
     end
   end
 
-  def repositories(%Scope{org: org}),
+  def repositories(%Scope{org: org}), do: list_repositories(org.id)
+
+  def list_repositories(org_id),
     do:
-      Repo.with_org(org.id, fn ->
-        Repo.all(from r in Repository, where: r.org_id == ^org.id, order_by: r.path)
+      Repo.with_org(org_id, fn ->
+        Repo.all(from r in Repository, where: r.org_id == ^org_id, order_by: r.path)
       end)
 
   @pattern ~r/^[A-Za-z0-9._\/*-]{1,100}$/
@@ -242,6 +244,51 @@ defmodule Bree.Git do
 
   def acting_as(_principal, provider),
     do: {:error, "this turn's principal can't act at #{provider.id()}"}
+
+  @doc """
+  Whether the principal may read the repository: a person by their linked
+  account, Bree's own principals always. Anyone else is refused.
+  """
+  @spec check_readable(Repository.t(), Bree.Accounts.Principal.t()) :: :ok | {:error, String.t()}
+  def check_readable(%Repository{} = repo, principal) do
+    with {:ok, connection, provider} <- connection_of(repo),
+         {:ok, acting} <- acting_as(principal, provider) do
+      case provider.readable?(connection, repo, acting) do
+        true -> :ok
+        false -> {:error, "#{principal.name} can't read #{repo.path} at #{repo.host}"}
+        {:error, message} -> {:error, "couldn't check access to #{repo.path}: #{message}"}
+      end
+    end
+  end
+
+  @doc "A pull request of the repository, as the principal sees it."
+  def pull_request(%Repository{} = repo, principal, number) when is_integer(number) do
+    with {:ok, connection, provider} <- connection_of(repo),
+         {:ok, acting} <- acting_as(principal, provider) do
+      case provider.pull_request(connection, repo, acting, number) do
+        {:ok, pr} -> {:ok, pr}
+        {:error, :not_found} -> {:error, "#{repo.path} has no pull request ##{number}"}
+        {:error, message} -> {:error, message}
+      end
+    end
+  end
+
+  defp connection_of(repo) do
+    Repo.with_org(repo.org_id, fn ->
+      with %Connection{} = connection <-
+             Repo.get(Connection, repo.connection_id) ||
+               {:error, "the repository's connection is gone"},
+           {:ok, provider} <- provider(repo.provider) do
+        {:ok, connection, provider}
+      else
+        {:error, :unknown_provider} ->
+          {:error, "this install doesn't know the repository's provider"}
+
+        error ->
+          error
+      end
+    end)
+  end
 
   @doc "Opens a pull request in the task's repository, as the turn's principal."
   def open_pull_request(%Bree.Tasks.Task{repository_id: id} = task, principal, attrs)

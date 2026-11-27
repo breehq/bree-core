@@ -30,9 +30,16 @@ defmodule Bree.CoordinatorTest do
     end)
 
     {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+    {ada_user, ada} = Bree.Fixtures.member!(org, "ada", "owner")
+    {_bob_user, bob} = Bree.Fixtures.member!(org, "bob")
+    repo = Bree.Fixtures.github!(org, ada)
+    Bree.Fixtures.link_github!(ada_user, "ada")
+    Bree.Fixtures.stub_github(["ada"], %{7 => "feature/x"})
     Repo.put_org(org.id)
-    {:ok, ada} = Accounts.create_principal(org, %{kind: "human", handle: "ada", name: "Ada"})
-    {:ok, bob} = Accounts.create_principal(org, %{kind: "human", handle: "bob", name: "Bob"})
+
+    stub(Bree.BuilderMock, :fetch_git, fn _org, _url, ref, _cred ->
+      {:ok, fetched(ref)}
+    end)
 
     Repo.insert!(%Bree.Runtimes.Runtime{
       org_id: org.id,
@@ -41,17 +48,18 @@ defmodule Bree.CoordinatorTest do
       spec_digest: "test"
     })
 
-    Repo.insert!(%Bree.Environments.Environment{
-      org_id: org.id,
-      name: "default",
-      status: "ready",
-      template: "sandbox-test",
-      spec_digest: "test"
-    })
-
     scope = Scope.new(org, ada)
     {:ok, _} = Bree.Secrets.put(scope, "anthropic", "anthropic_oauth_token", "sk-ant-oat-test")
-    %{org: org, ada: ada, bob: bob, scope: scope}
+    %{org: org, ada: ada, bob: bob, scope: scope, repo: repo}
+  end
+
+  defp fetched(ref, environments \\ []) do
+    %{
+      tree: String.duplicate("a", 64),
+      commit: String.duplicate("c", 40),
+      ref: "refs/heads/" <> (ref || "main"),
+      environments: environments
+    }
   end
 
   test "a conversation's front agent answers, delegates, and hears back from its task", ctx do
@@ -89,19 +97,43 @@ defmodule Bree.CoordinatorTest do
     tool_ctx = %Bree.Tools.Context{agent: Repo.reload(front), org: ctx.org, principal: ctx.ada}
 
     assert {:error, "no turn is running" <> _} =
-             StartTask.call(%{tool_ctx | principal: nil}, %{"title" => "x", "instructions" => "y"})
+             StartTask.call(%{tool_ctx | principal: nil}, %{
+               "title" => "x",
+               "instructions" => "y",
+               "repository" => "acme/api"
+             })
+
+    assert {:error, "the organization has no repository acme/web; it has: acme/api"} =
+             StartTask.call(tool_ctx, %{
+               "title" => "x",
+               "instructions" => "y",
+               "repository" => "acme/web"
+             })
+
+    assert {:error, "Bob hasn't linked a github account" <> _} =
+             StartTask.call(%{tool_ctx | principal: ctx.bob}, %{
+               "title" => "x",
+               "instructions" => "y",
+               "repository" => "acme/api"
+             })
 
     {:ok, %{task_id: task_id}} =
-      StartTask.call(tool_ctx, %{"title" => "Bump deps", "instructions" => "Update mix deps"})
+      StartTask.call(tool_ctx, %{
+        "title" => "Bump deps",
+        "instructions" => "Update mix deps",
+        "repository" => "acme/api"
+      })
 
     {:ok, task} = Tasks.get(ctx.org.id, task_id)
+    assert %{ref: "refs/heads/main", branch: nil, environment: nil, build_id: nil} = task
 
     task_agent = Tasks.agent!(task)
-    # A task without a repository reaches the model and the tool gateway, not the git gateway.
+    # A task agent reaches the model, the tool gateway and the git gateway.
     assert_receive {:egress, n,
                     [
                       %{https: %{hostnames: ["api.anthropic.com"]}},
-                      %{http: %{hostnames: ["core.test.svc"]}}
+                      %{http: %{hostnames: ["core.test.svc"]}},
+                      %{http: %{hostnames: ["gitgw.test.svc"]}}
                     ]},
                    1_000
 
@@ -130,8 +162,9 @@ defmodule Bree.CoordinatorTest do
     assert Enum.any?(Tasks.progress(task).lines, &String.starts_with?(&1, "says: echo: From Bob"))
 
     {:ok, other} = Conversations.create(ctx.scope)
-    other_ctx = %{tool_ctx | agent: other.front_agent}
+    other_ctx = %{tool_ctx | agent: other.front_agent, principal: ctx.bob}
     assert {:error, "no task " <> _} = TaskStatus.call(other_ctx, %{"task_id" => task.id})
+    assert {:ok, _} = TaskStatus.call(%{other_ctx | principal: ctx.ada}, %{"task_id" => task.id})
     assert {:ok, %{tasks: [%{title: "Bump deps"}]}} = TaskStatus.call(tool_ctx, %{})
 
     assert {:ok, %{events: [_ | _], cursor: cursor}} =
@@ -212,7 +245,11 @@ defmodule Bree.CoordinatorTest do
     tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
 
     {:ok, %{task_id: id}} =
-      StartTask.call(tool_ctx, %{"title" => "Doomed", "instructions" => "x"})
+      StartTask.call(tool_ctx, %{
+        "title" => "Doomed",
+        "instructions" => "x",
+        "repository" => "acme/api"
+      })
 
     relay = wait_for_message(front, "core", 1)
     assert relay.body =~ ~s(Task "Doomed")
@@ -222,22 +259,37 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
-  test "a task's workspace starts from its environment's template; front agents from the runtime's",
+  test "a task's workspace starts from its build; the generic environment from the runtime's",
        ctx do
-    Repo.insert!(%Bree.Environments.Environment{
-      org_id: ctx.org.id,
-      name: "api",
-      status: "ready",
-      template: "sandbox-api",
-      spec_digest: "test"
-    })
-
     test = self()
 
     stub(Bree.SubstrateMock, :create_actor, fn _, name, template ->
       send(test, {:created, name, template})
       {:ok, %{name: name}}
     end)
+
+    stub(Bree.SubstrateMock, :fork_actor, fn _, name, template, tag ->
+      send(test, {:forked, name, template, tag})
+      {:ok, %{name: name}}
+    end)
+
+    stub(Bree.BuilderMock, :fetch_git, fn _org, _url, ref, _cred ->
+      {:ok, fetched(ref, ["api", "web"])}
+    end)
+
+    ready =
+      Repo.insert!(%Bree.Builds.Build{
+        org_id: ctx.org.id,
+        repository_id: ctx.repo.id,
+        environment: "api",
+        principal_id: ctx.ada.id,
+        tree: String.duplicate("a", 64),
+        ref: "refs/heads/main",
+        commit: String.duplicate("c", 40),
+        status: "ready",
+        template: "env-api",
+        warm_tag: "warm-api"
+      })
 
     {:ok, conv} = Conversations.create(ctx.scope)
     front = Repo.reload(conv.front_agent)
@@ -247,25 +299,94 @@ defmodule Bree.CoordinatorTest do
     assert_received {:created, ^front_actor, "sandbox-test"}
 
     tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
+    task = %{"title" => "API work", "instructions" => "y", "repository" => "acme/api"}
 
-    assert {:error, "the organization has several environments (api, default); name one"} =
-             StartTask.call(tool_ctx, %{"title" => "x", "instructions" => "y"})
+    assert {:error, "the repository defines several environments (api, web); name one"} =
+             StartTask.call(tool_ctx, task)
+
+    assert {:error, "the repository defines no environment db; it defines: api, web"} =
+             StartTask.call(tool_ctx, Map.put(task, "environment", "db"))
+
+    {:ok, %{task_id: id}} = StartTask.call(tool_ctx, Map.put(task, "environment", "api"))
+    {:ok, task} = Tasks.get(ctx.org.id, id)
+    assert task.build_id == ready.id
+    task_actor = Tasks.agent!(task).actor_name
+    assert_receive {:forked, ^task_actor, "env-api", "warm-api"}, 2_000
+    assert Tasks.status(task).environment == "api"
+
+    assert {:ok, %{repositories: [%{repository: "acme/api", default_branch: "main"}]}} =
+             Bree.Tools.Git.ListRepositories.call(tool_ctx, %{})
+
+    stop_servers()
+  end
+
+  test "work on a branch continues its task unless asked for a new one, from any conversation",
+       ctx do
+    {:ok, conv} = Conversations.create(ctx.scope)
+    front = Repo.reload(conv.front_agent)
+    tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
 
     {:ok, %{task_id: id}} =
       StartTask.call(tool_ctx, %{
-        "title" => "API work",
-        "instructions" => "y",
-        "environment" => "api"
+        "title" => "Review fixes",
+        "instructions" => "Address the review",
+        "repository" => "acme/api",
+        "pull_request" => 7
       })
 
     {:ok, task} = Tasks.get(ctx.org.id, id)
-    task_actor = Tasks.agent!(task).actor_name
-    assert_receive {:created, ^task_actor, "sandbox-api"}, 2_000
-    assert Tasks.status(task).environment == "api"
 
-    assert {:ok, %{environments: [%{name: "api"}, %{name: "default"}]}} =
-             Bree.Tools.Tasks.ListEnvironments.call(tool_ctx, %{})
+    assert %{
+             branch: "feature/x",
+             ref: "refs/heads/feature/x",
+             pull_request: 7,
+             pull_request_url: "https://github.com/acme/api/pull/7"
+           } = task
 
+    wait_for_message(front, "core", 1)
+
+    assert Bree.FakeRunner.sessions()[Tasks.agent!(task).actor_name].system_prompt =~
+             "on feature/x, the branch of pull request #7"
+
+    {:ok, other} = Conversations.create(ctx.scope)
+    other_front = Repo.reload(other.front_agent)
+    other_ctx = %{tool_ctx | agent: other_front}
+    again = %{"title" => "More", "instructions" => "More", "repository" => "acme/api"}
+
+    assert {:ok, %{started: false, existing: [existing]}} =
+             StartTask.call(other_ctx, Map.put(again, "base", "feature/x"))
+
+    assert %{
+             task_id: ^id,
+             branch: "feature/x",
+             pull_request: %{number: 7},
+             requested_by: "Ada",
+             in_this_conversation: false
+           } = existing
+
+    assert {:ok, %{tasks: [%{task_id: ^id}]}} =
+             Bree.Tools.Tasks.ListTasks.call(other_ctx, %{
+               "repository" => "acme/api",
+               "pull_request" => 7
+             })
+
+    assert {:ok, %{tasks: []}} =
+             Bree.Tools.Tasks.ListTasks.call(%{other_ctx | principal: ctx.bob}, %{})
+
+    {:ok, _} =
+      Bree.Tools.Tasks.MessageTask.call(other_ctx, %{"task_id" => id, "message" => "and docs"})
+
+    relay = wait_for_message(other_front, "core", 1)
+    assert relay.body =~ ~s(Task "Review fixes")
+    assert relay.body =~ "and docs"
+
+    assert {:ok, %{task_id: new_id}} =
+             StartTask.call(
+               other_ctx,
+               again |> Map.put("base", "feature/x") |> Map.put("new", true)
+             )
+
+    assert new_id != id
     stop_servers()
   end
 

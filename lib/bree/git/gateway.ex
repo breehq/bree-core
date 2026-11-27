@@ -7,6 +7,7 @@ defmodule Bree.Git.Gateway do
   branches the repository allows, and never deletes.
   """
   require Logger
+  import Ecto.Query
   alias Bree.{ActorAuth, Agents, Audit, GitIdentity, GitProvider, Repo}
   alias Bree.Accounts.Principal
   alias Bree.Agents.Lookup
@@ -110,6 +111,7 @@ defmodule Bree.Git.Gateway do
                 data: %{decision_id: id, status: status, repository: decision.data["repository"]}
               )
 
+              if status in 200..299, do: pushed_branch(decision)
               :ok
 
             _ ->
@@ -121,6 +123,24 @@ defmodule Bree.Git.Gateway do
         {:error, :not_found}
     end
   end
+
+  # A task works on the branch it last pushed.
+  defp pushed_branch(%{agent_id: agent_id, data: %{"updates" => updates}})
+       when is_binary(agent_id) do
+    branch =
+      Enum.find_value(updates, fn
+        %{"ref" => "refs/heads/" <> branch} -> branch
+        _ -> nil
+      end)
+
+    if branch,
+      do:
+        Repo.update_all(from(t in Task, where: t.agent_id == ^agent_id),
+          set: [branch: branch, updated_at: DateTime.utc_now()]
+        )
+  end
+
+  defp pushed_branch(_decision), do: :ok
 
   defp verify(token) when is_binary(token) do
     case ActorAuth.verify(token) do

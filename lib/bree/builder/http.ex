@@ -10,37 +10,15 @@ defmodule Bree.Builder.HTTP do
   def validate(envs), do: request(:post, "/v0/validate", json: %{environments: envs})
 
   @impl true
-  def missing(org_id, hashes) do
-    with {:ok, %{"missing" => missing}} <-
-           request(:post, "/v0/orgs/#{org_id}/blobs/missing", json: %{hashes: hashes}),
-         do: {:ok, missing}
-  end
-
-  @impl true
-  def put_blob(org_id, hash, body) do
-    with {:ok, _} <-
-           request(:put, "/v0/orgs/#{org_id}/blobs/#{hash}",
-             body: body,
-             headers: [{"content-type", "application/octet-stream"}]
-           ),
-         do: :ok
-  end
-
-  @impl true
-  def put_tree(org_id, entries) do
-    with {:ok, %{"tree" => tree}} <-
-           request(:post, "/v0/orgs/#{org_id}/trees", json: %{entries: entries}),
-         do: {:ok, tree}
-  end
-
-  @impl true
   def fetch_git(org_id, url, ref, credential) do
-    with {:ok, %{"tree" => tree, "commit" => commit, "ref" => ref}} <-
+    with {:ok, %{"tree" => tree, "commit" => commit, "ref" => ref} = body} <-
            request(:post, "/v0/orgs/#{org_id}/sources/git",
              json: %{url: url, ref: ref || "", credential: credential},
              receive_timeout: :timer.minutes(10)
            ),
-         do: {:ok, %{tree: tree, commit: commit, ref: ref}}
+         do:
+           {:ok,
+            %{tree: tree, commit: commit, ref: ref, environments: body["environments"] || []}}
   end
 
   @impl true

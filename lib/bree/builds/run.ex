@@ -7,7 +7,7 @@ defmodule Bree.Builds.Run do
        boots its golden snapshot;
     3. the warm stage: a sandbox from that template starts the warm services
        and runs the warm command, then is suspended and tagged;
-    4. the build is ready, and the environment's workspaces fork from the tag.
+    4. the build is ready, and workspaces fork from the tag.
 
   A build whose key matches a ready one reuses its template and tag.
   """
@@ -20,19 +20,19 @@ defmodule Bree.Builds.Run do
   @wake_deadline_ms 120_000
   @warm_timeout_s 1800
 
-  def start(org, env, build) do
-    Task.Supervisor.start_child(Bree.Builds.Supervisor, fn -> run(org, env, build) end,
+  def start(org, build) do
+    Task.Supervisor.start_child(Bree.Builds.Supervisor, fn -> run(org, build) end,
       restart: :temporary
     )
   end
 
   @doc false
-  def run(org, env, %Build{} = build) do
+  def run(org, %Build{} = build) do
     Bree.Repo.put_org(org.id)
 
     Logger.metadata(
       org_id: org.id,
-      environment: env.name,
+      environment: build.environment,
       build_id: build.id,
       tree: build.tree
     )
@@ -41,7 +41,7 @@ defmodule Bree.Builds.Run do
 
     result =
       try do
-        steps(org, env, build)
+        steps(org, build)
       rescue
         e ->
           Logger.error(Exception.format(:error, e, __STACKTRACE__))
@@ -60,8 +60,8 @@ defmodule Bree.Builds.Run do
     end
   end
 
-  defp steps(org, env, build) do
-    with {:ok, build} <- image(org, env, build),
+  defp steps(org, build) do
+    with {:ok, build} <- image(org, build),
          {:ok, spec} <- base_spec(build) do
       key = key(build, spec)
       build = Builds.update!(build, key: key)
@@ -79,8 +79,8 @@ defmodule Bree.Builds.Run do
     end
   end
 
-  defp image(org, env, build) do
-    request = %{environment: env.name, tree: build.tree, build: build.id}
+  defp image(org, build) do
+    request = %{environment: build.environment, tree: build.tree, build: build.id}
 
     case Builder.build(org.id, request, &builder_event(build, &1)) do
       {:ok, %{"event" => "built", "image" => image, "runtime" => runtime}} ->

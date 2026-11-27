@@ -44,9 +44,10 @@ defmodule Bree.Agents do
 
   @doc """
   Sends a message to an agent as `principal` and queues a turn for it. `source` is
-  `"human"`, `"front_agent"` or `"core"`.
+  `"human"`, `"front_agent"` or `"core"`. `reply_to:` names the conversation
+  a task turn's outcome is relayed to, when it isn't the agent's own.
   """
-  def send_message(%Agent{} = agent, %Principal{} = principal, body, source) do
+  def send_message(%Agent{} = agent, %Principal{} = principal, body, source, opts \\ []) do
     Multi.new()
     |> Multi.insert(
       :message,
@@ -55,7 +56,8 @@ defmodule Bree.Agents do
         conversation_id: agent.conversation_id,
         agent_id: agent.id,
         principal_id: principal.id,
-        source: source
+        source: source,
+        reply_to_id: opts[:reply_to]
       }
       |> Message.changeset(%{body: body})
     )

@@ -1,90 +1,140 @@
 defmodule Bree.Builds do
   @moduledoc """
-  Environment builds (ADR 0016). An owner builds an environment from a source
-  tree they've uploaded; `Bree.Builds.Run` builds its image with bree-builder,
-  turns it into a template, runs the warm stage on Substrate and tags the
-  result. When the build is ready, the environment's new workspaces start from
-  it.
+  Environment builds (ADR 0016, ADR 0019). A build is one environment a
+  repository's `.bree/` defines, at one commit. `Bree.Builds.Run` builds its
+  image with bree-builder, turns it into a template, runs the warm stage on
+  Substrate and tags the result. Tasks start from a build of their commit;
+  a build of the same tree is reused.
 
   Each build's events are broadcast on `Bree.PubSub` as
   `{:build_event, build_id, event}`; the last is `ready` or `failed`.
   """
   import Ecto.Query
   require Logger
-  alias Bree.{Audit, Environments, Repo, Scope}
+  alias Bree.{Audit, Repo, Scope}
+  alias Bree.Accounts.{Organization, Principal}
   alias Bree.Builds.{Build, Run}
-  alias Bree.Environments.Environment
-
-  @tree ~r/^[0-9a-f]{64}$/
+  alias Bree.Git.Repository
 
   @doc """
-  Starts a build of the environment named `name` from `tree`. Owners only.
-  With `follow: true` the caller is subscribed to its events before it starts.
+  Builds an environment of a repository at `ref` (its default branch when
+  nil), for an owner. `environment` may be nil when the commit defines only
+  one. With `follow: true` the caller is subscribed to its events first.
   """
-  def start(scope, name, tree, opts \\ [])
+  def start(scope, path, ref, environment, opts \\ [])
 
-  def start(%Scope{org: org, principal: %{role: "owner"} = principal}, name, tree, opts) do
-    cond do
-      not (is_binary(tree) and tree =~ @tree) ->
-        {:error, :invalid_tree}
-
-      env = Environments.get(org.id, name) ->
-        build =
-          Repo.with_org(org.id, fn ->
-            build =
-              Repo.insert!(%Build{
-                org_id: org.id,
-                environment_id: env.id,
-                principal_id: principal.id,
-                tree: tree,
-                repository_id: opts[:source][:repository_id],
-                ref: opts[:source][:ref],
-                commit: opts[:source][:commit],
-                status: "building"
-              })
-
-            Audit.record!(org.id, "build.started",
-              principal_id: principal.id,
-              subject: build,
-              data: Map.merge(%{environment: env.name, tree: tree}, opts[:source] || %{})
-            )
-
-            build
-          end)
-
-        if opts[:follow], do: subscribe(build.id)
-        {:ok, _} = Run.start(org, env, build)
-        {:ok, build}
-
-      true ->
-        {:error, :not_found}
-    end
-  end
-
-  def start(_scope, _name, _tree, _opts), do: {:error, :not_an_owner}
-
-  @doc """
-  Starts a build from a ref of one of the organization's repositories (its
-  default branch when nil): the builder fetches it, then it builds like a tree.
-  """
-  def start_from_repository(scope, name, path, ref, opts \\ [])
-
-  def start_from_repository(
-        %Scope{org: org, principal: %{role: "owner"}} = scope,
-        name,
+  def start(
+        %Scope{org: org, principal: %{role: "owner"} = principal},
         path,
         ref,
+        environment,
         opts
       ) do
-    with %Environment{} <- Environments.get(org.id, name) || {:error, :not_found},
-         {:ok, repo} <- Bree.Git.get_repository(org.id, path),
-         {:ok, fetched} <- Bree.Git.fetch(repo, ref) do
-      source = %{repository_id: repo.id, ref: fetched.ref, commit: fetched.commit}
-      start(scope, name, fetched.tree, Keyword.put(opts, :source, source))
+    with {:ok, repo} <- Bree.Git.get_repository(org.id, path),
+         {:ok, fetched} <- Bree.Git.fetch(repo, ref),
+         {:ok, name} <- pick_environment(fetched.environments, environment),
+         true <- name != nil || {:error, :no_environments} do
+      {:ok, create(org, principal, repo, name, fetched, opts)}
     end
   end
 
-  def start_from_repository(_scope, _name, _path, _ref, _opts), do: {:error, :not_an_owner}
+  def start(_scope, _path, _ref, _environment, _opts), do: {:error, :not_an_owner}
+
+  @doc """
+  The build a task's workspace starts from: a build of the same environment
+  and tree that hasn't failed, or a new one.
+  """
+  def for_task(
+        %Organization{} = org,
+        %Principal{} = principal,
+        %Repository{} = repo,
+        name,
+        fetched
+      ) do
+    existing =
+      Repo.with_org(org.id, fn ->
+        Repo.one(
+          from b in Build,
+            where:
+              b.org_id == ^org.id and b.repository_id == ^repo.id and b.environment == ^name and
+                b.tree == ^fetched.tree and b.status != "failed",
+            order_by: [desc: b.inserted_at],
+            limit: 1
+        )
+      end)
+
+    existing || create(org, principal, repo, name, fetched, [])
+  end
+
+  @doc """
+  Which environment of those a commit defines: the one named, the only one, or
+  nil when it defines none (the generic environment).
+  """
+  @spec pick_environment([String.t()], String.t() | nil) ::
+          {:ok, String.t() | nil} | {:error, String.t()}
+  def pick_environment([], nil), do: {:ok, nil}
+
+  def pick_environment([], name),
+    do: {:error, "the repository defines no environments, so there's no #{name}"}
+
+  def pick_environment([one], nil), do: {:ok, one}
+
+  def pick_environment(names, nil),
+    do:
+      {:error,
+       "the repository defines several environments (#{Enum.join(names, ", ")}); name one"}
+
+  def pick_environment(names, name) do
+    if name in names,
+      do: {:ok, name},
+      else:
+        {:error,
+         "the repository defines no environment #{name}; it defines: #{Enum.join(names, ", ")}"}
+  end
+
+  defp create(org, principal, repo, name, fetched, opts) do
+    build =
+      Repo.with_org(org.id, fn ->
+        build =
+          Repo.insert!(%Build{
+            org_id: org.id,
+            repository_id: repo.id,
+            environment: name,
+            principal_id: principal.id,
+            tree: fetched.tree,
+            ref: fetched.ref,
+            commit: fetched.commit,
+            status: "building"
+          })
+
+        Audit.record!(org.id, "build.started",
+          principal_id: principal.id,
+          subject: build,
+          data: %{
+            repository: repo.path,
+            environment: name,
+            ref: fetched.ref,
+            commit: fetched.commit,
+            tree: fetched.tree
+          }
+        )
+
+        build
+      end)
+
+    if opts[:follow], do: subscribe(build.id)
+    {:ok, _} = Run.start(org, build)
+    build
+  end
+
+  @doc "The template a workspace of the build starts from, or why it can't start yet."
+  def template(%Build{status: "ready", template: t, warm_tag: nil}), do: {:ok, t}
+  def template(%Build{status: "ready", template: t, warm_tag: tag}), do: {:ok, {t, tag}}
+
+  def template(%Build{status: "failed", environment: name, error: error}),
+    do: {:error, "the #{name} environment failed to build: #{error}"}
+
+  def template(%Build{environment: name}), do: {:wait, "the #{name} environment is building"}
 
   def subscribe(build_id), do: Phoenix.PubSub.subscribe(Bree.PubSub, topic(build_id))
 
@@ -101,12 +151,12 @@ defmodule Bree.Builds do
     end
   end
 
-  @doc "An environment's latest builds, newest first."
-  def list(org_id, %Environment{id: env_id}, limit \\ 20) do
+  @doc "A repository's latest builds, newest first."
+  def list(org_id, %Repository{id: repo_id}, limit \\ 20) do
     Repo.with_org(org_id, fn ->
       Repo.all(
         from b in Build,
-          where: b.org_id == ^org_id and b.environment_id == ^env_id,
+          where: b.org_id == ^org_id and b.repository_id == ^repo_id,
           order_by: [desc: b.inserted_at],
           limit: ^limit
       )
@@ -136,18 +186,11 @@ defmodule Bree.Builds do
   def mark_ready(%Build{} = build, changes) do
     build =
       Repo.with_org(build.org_id, fn ->
-        build =
-          build
-          |> Ecto.Changeset.change(
-            Keyword.merge(changes, status: "ready", error: nil, finished_at: now())
-          )
-          |> Repo.update!()
-
-        Repo.update_all(from(e in Environment, where: e.id == ^build.environment_id),
-          set: [build_id: build.id, status: "ready", error: nil, updated_at: now()]
-        )
-
         build
+        |> Ecto.Changeset.change(
+          Keyword.merge(changes, status: "ready", error: nil, finished_at: now())
+        )
+        |> Repo.update!()
       end)
 
     Audit.record!(build.org_id, "build.ready",

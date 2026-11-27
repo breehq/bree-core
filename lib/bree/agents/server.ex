@@ -162,13 +162,15 @@ defmodule Bree.Agents.Server do
     end
   end
 
-  # Front agents start from the organization's front runtime; task agents from their task's environment.
-  defp template_for(%{kind: "front"}, org), do: Bree.Runtimes.for_agent(org)
-
+  # Task agents start from their task's build; front agents, and tasks in the generic environment, from the organization's runtime.
   defp template_for(%{kind: "task"} = agent, org) do
-    task = Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
-    org.id |> Bree.Environments.get!(task.environment_id) |> Bree.Environments.template()
+    case Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id) do
+      %{build_id: id} when is_binary(id) -> Bree.Builds.template(Bree.Builds.get(org.id, id))
+      _ -> Bree.Runtimes.for_agent(org)
+    end
   end
+
+  defp template_for(_agent, org), do: Bree.Runtimes.for_agent(org)
 
   defp provision(%{agent: agent, org: org} = state, source) do
     target = {org.atespace, agent.actor_name}
@@ -205,7 +207,7 @@ defmodule Bree.Agents.Server do
     %{state | agent: Agents.update_agent!(agent, status: "failed", last_error: message)}
   end
 
-  # A task in a repository starts from a clone of it, made once per workspace.
+  # A task's workspace starts from a clone of its repository, made once per workspace.
   defp checkout(target, agent) do
     case Provisioner.repository(agent) do
       nil ->

@@ -1,54 +1,38 @@
 defmodule BreeWeb.Api.BuildController do
   @moduledoc """
-  Environment builds (ADR 0016). Owners start them; with `follow`, the
-  response streams the build's events as NDJSON until it's ready or failed,
-  then the build itself.
+  Environment builds (ADRs 0016, 0019). Tasks build what they need on their
+  own; owners can build an environment of a repository ahead of time, or to
+  see why it fails. With `follow`, the response streams the build's events as
+  NDJSON until it's ready or failed, then the build itself.
   """
   use BreeWeb, :controller
 
   import BreeWeb.Api.Auth
-  alias Bree.{Builds, Environments}
+  alias Bree.Builds
   alias BreeWeb.Api.{Errors, JSON}
 
   plug :require_scope, "write" when action in [:create]
 
   @follow_ms 45 * 60_000
 
-  def create(conn, %{"name" => name} = params) do
+  def create(conn, %{"repository" => path} = params) when is_binary(path) do
     follow = params["follow"] in [true, "true"]
 
-    started =
-      case params do
-        %{"repository" => repo} when is_binary(repo) ->
-          Builds.start_from_repository(conn.assigns.scope, name, repo, params["ref"],
-            follow: follow
-          )
-
-        _ ->
-          Builds.start(conn.assigns.scope, name, params["tree"], follow: follow)
-      end
-
-    case started do
+    case Builds.start(conn.assigns.scope, path, params["ref"], params["environment"],
+           follow: follow
+         ) do
       {:ok, build} when follow ->
         stream(conn, build)
 
       {:ok, build} ->
         conn |> put_status(202) |> json(%{build: JSON.render(build)})
 
-      {:error, :invalid_tree} ->
+      {:error, :no_environments} ->
         Errors.send_error(
           conn,
-          400,
-          "invalid",
-          "tree must be a tree digest from POST /sources/trees"
-        )
-
-      {:error, :not_found} ->
-        Errors.send_error(
-          conn,
-          404,
-          "not_found",
-          "no environment named #{name}; an owner can add one: bree environments create #{name}"
+          422,
+          "no_environments",
+          "#{path} defines no environments in .bree/environments/; its tasks use the generic one"
         )
 
       {:error, :not_an_owner} ->
@@ -59,19 +43,28 @@ defmodule BreeWeb.Api.BuildController do
           "only an owner of this organization can build environments"
         )
 
+      {:error, message} when is_binary(message) ->
+        Errors.send_error(conn, 422, "invalid", message)
+
       {:error, reason} ->
         BreeWeb.Api.GitController.send_git_error(conn, reason)
     end
   end
 
-  def index(conn, %{"name" => name}) do
+  def create(conn, _params),
+    do: Errors.send_error(conn, 400, "invalid", "repository is required: owner/name")
+
+  def index(conn, %{"repository" => path}) when is_binary(path) do
     org_id = conn.assigns.scope.org.id
 
-    case Environments.get(org_id, name) do
-      nil -> Errors.send_error(conn, 404, "not_found", "no environment named #{name}")
-      env -> json(conn, %{builds: Enum.map(Builds.list(org_id, env), &JSON.render/1)})
+    case Bree.Git.get_repository(org_id, path) do
+      {:ok, repo} -> json(conn, %{builds: Enum.map(Builds.list(org_id, repo), &JSON.render/1)})
+      {:error, reason} -> BreeWeb.Api.GitController.send_git_error(conn, reason)
     end
   end
+
+  def index(conn, _params),
+    do: Errors.send_error(conn, 400, "invalid", "repository is required: owner/name")
 
   def show(conn, %{"id" => id}) do
     case Builds.get(conn.assigns.scope.org.id, id) do

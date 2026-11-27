@@ -16,7 +16,7 @@ defmodule Bree.Agents.Provisioner do
   @doc """
   The agent's egress rules and runner session, or why it can't run: the model
   API with the organization's credential and the tool gateway for every agent,
-  and the git gateway for a task agent whose task works in a repository.
+  and the git gateway for task agents.
   """
   def plan(%Agent{} = agent) do
     with {:ok, kind, model_rule} <- Bree.Models.access(agent.org_id, agent.harness) do
@@ -26,15 +26,16 @@ defmodule Bree.Agents.Provisioner do
     end
   end
 
-  @doc "The repository a task agent's task works in, if any."
+  @doc "The repository a task agent's task works in."
   def repository(%Agent{kind: "task"} = agent) do
-    case Repo.get_by(Bree.Tasks.Task, agent_id: agent.id) do
-      %{repository_id: id} when is_binary(id) -> Repo.get(Repository, id)
-      _ -> nil
-    end
+    task = Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
+    Repo.get!(Repository, task.repository_id)
   end
 
   def repository(_agent), do: nil
+
+  defp task(%Agent{kind: "task"} = agent), do: Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
+  defp task(_agent), do: nil
 
   @doc """
   The script that checks out a task's repository into its workspace, once:
@@ -44,9 +45,7 @@ defmodule Bree.Agents.Provisioner do
   def checkout_script(%Repository{} = repo, %Bree.Tasks.Task{ref: ref, commit: commit}) do
     gateway = String.trim_trailing(config()[:git_gateway_url], "/") <> "/"
     origin = gateway <> repo.host <> "/" <> repo.path <> ".git"
-    ref = ref || "refs/heads/" <> repo.default_branch
     branch = String.replace_prefix(ref, "refs/heads/", "")
-    target = commit || "FETCH_HEAD"
 
     """
     set -e
@@ -57,7 +56,7 @@ defmodule Bree.Agents.Provisioner do
     git remote remove origin 2>/dev/null || true
     git remote add origin #{sh(origin)}
     git fetch -q --depth=50 origin #{sh(ref)}
-    git checkout -q -f -B #{sh(branch)} #{sh(target)}
+    git checkout -q -f -B #{sh(branch)} #{sh(commit)}
     git branch -q --set-upstream-to=origin/#{sh(branch)} 2>/dev/null || true
     """
   end
@@ -110,7 +109,7 @@ defmodule Bree.Agents.Provisioner do
       harness: agent.harness,
       model: agent.model,
       cwd: "/workspace",
-      system_prompt: Instructions.system_prompt(agent, repo),
+      system_prompt: Instructions.system_prompt(agent, repo, task(agent)),
       builtin_tools: agent.kind != "front",
       mcp_servers: mcp_servers(agent)
     }

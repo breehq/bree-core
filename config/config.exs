@@ -33,12 +33,13 @@ config :bree, Bree.ActorAuth,
 config :bree, Bree.Tools,
   tools: [
     Bree.Tools.Whoami,
+    Bree.Tools.Git.ListRepositories,
+    Bree.Tools.Tasks.ListTasks,
     Bree.Tools.Tasks.StartTask,
     Bree.Tools.Tasks.MessageTask,
     Bree.Tools.Tasks.TaskStatus,
     Bree.Tools.Tasks.TaskEvents,
     Bree.Tools.Tasks.CancelTask,
-    Bree.Tools.Tasks.ListEnvironments,
     Bree.Tools.Git.OpenPullRequest
   ]
 

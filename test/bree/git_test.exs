@@ -6,7 +6,6 @@ defmodule Bree.GitTest do
   alias Bree.{
     Accounts,
     Builds,
-    Environments,
     Fixtures,
     Git,
     GitApp,
@@ -215,8 +214,7 @@ defmodule Bree.GitTest do
     end
 
     test "a build from a repository fetches with a read-only token for that repository", %{
-      owner: owner,
-      org: org
+      owner: owner
     } do
       stub_github(%{
         {"POST", "/app/installations/7/access_tokens"} =>
@@ -226,7 +224,6 @@ defmodule Bree.GitTest do
       })
 
       {:ok, _} = Git.add_repository(owner, "acme/api")
-      {:ok, _env, _} = Repo.with_org(org.id, fn -> Environments.create(owner, "demo") end)
       tree = String.duplicate("b", 64)
 
       expect(Bree.BuilderMock, :fetch_git, fn _org,
@@ -234,7 +231,7 @@ defmodule Bree.GitTest do
                                               "trunk",
                                               cred ->
         assert cred == %{username: "x-access-token", token: "ghs_read"}
-        {:ok, %{tree: tree, commit: "abc123", ref: "refs/heads/trunk"}}
+        {:ok, %{tree: tree, commit: "abc123", ref: "refs/heads/trunk", environments: ["demo"]}}
       end)
 
       stub(Bree.BuilderMock, :build, fn _, _, _ ->
@@ -242,9 +239,11 @@ defmodule Bree.GitTest do
       end)
 
       assert {:ok, build} =
-               Builds.start_from_repository(owner, "demo", "acme/api", nil, follow: true)
+               Builds.start(owner, "acme/api", nil, nil, follow: true)
 
-      assert %{tree: ^tree, commit: "abc123", ref: "refs/heads/trunk"} = build
+      assert %{tree: ^tree, commit: "abc123", ref: "refs/heads/trunk", environment: "demo"} =
+               build
+
       assert build.repository_id
       build_id = build.id
       assert_receive {:build_event, ^build_id, %{event: "failed"}}, 2_000

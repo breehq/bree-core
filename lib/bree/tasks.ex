@@ -7,7 +7,8 @@ defmodule Bree.Tasks do
   """
 
   import Ecto.Query
-  alias Bree.{Agents, Audit, Repo}
+  alias Bree.{Agents, Audit, Builds, Git, Repo}
+  alias Bree.Git.Repository
   alias Bree.Accounts.Principal
   alias Bree.Agents.{Agent, Turn}
   alias Bree.Conversations.Message
@@ -16,22 +17,37 @@ defmodule Bree.Tasks do
   @relay_text_limit 4_000
 
   @doc """
-  Starts a task for `principal`, asked for by the front agent of the conversation,
-  in the environment `attrs[:environment]` names (or the organization's only one).
+  Starts a task for `principal`, asked for by the front agent of the
+  conversation. Every task works in one of the organization's repositories:
+
+    * `repository` names it (`owner/name`);
+    * `base` is the branch to start from, or `pull_request` a pull request
+      whose branch to work on; the default branch when neither is given;
+    * `environment` names one the repository's `.bree/` defines, needed only
+      when it defines several. A repository that defines none gets the generic
+      environment.
+
+  The principal must be able to read the repository. When tasks they can see
+  already work on the branch, the task isn't started and they're returned as
+  `{:error, {:existing, tasks}}`, unless `new` is true.
   """
   def start(%Agent{kind: "front"} = front, %Principal{} = principal, attrs) do
     changeset = Task.changeset(%Task{}, attrs)
+    org = Repo.get!(Bree.Accounts.Organization, front.org_id)
 
     with true <- changeset.valid? || {:error, changeset},
-         {:ok, env} <- Bree.Environments.for_task(front.org_id, attrs[:environment]) do
-      start(front, principal, changeset, env)
+         {:ok, repo} <- repository(org.id, attrs[:repository]),
+         :ok <- Git.check_readable(repo, principal),
+         {:ok, base} <- base(repo, principal, attrs),
+         :ok <- no_existing(front, principal, repo, base, attrs[:new] == true),
+         {:ok, fetched} <- fetch(repo, base.branch),
+         {:ok, env} <- Builds.pick_environment(fetched.environments, blank(attrs[:environment])) do
+      build = env && Builds.for_task(org, principal, repo, env, fetched)
+      start(org, front, principal, changeset, repo, base, env, build, fetched)
     end
   end
 
-  defp start(front, principal, changeset, env) do
-    org = Repo.get!(Bree.Accounts.Organization, front.org_id)
-    build = env.build_id && Repo.get(Bree.Builds.Build, env.build_id)
-
+  defp start(org, front, principal, changeset, repo, base, env, build, fetched) do
     {:ok, task} =
       Repo.transact(fn ->
         agent = Agents.create_agent!(org, front.conversation_id, "task")
@@ -42,10 +58,14 @@ defmodule Bree.Tasks do
             org_id: org.id,
             conversation_id: front.conversation_id,
             agent_id: agent.id,
-            environment_id: env.id,
-            repository_id: build && build.repository_id,
-            ref: build && build.repository_id && build.ref,
-            commit: build && build.repository_id && build.commit,
+            repository_id: repo.id,
+            environment: env,
+            build_id: build && build.id,
+            ref: fetched.ref,
+            commit: fetched.commit,
+            branch: base.branch,
+            pull_request: base.pull_request,
+            pull_request_url: base.pull_request_url,
             requested_by_id: principal.id,
             status: "working"
           )
@@ -58,11 +78,158 @@ defmodule Bree.Tasks do
       principal_id: principal.id,
       agent_id: front.id,
       subject: task,
-      data: %{title: task.title, environment: env.name}
+      data: %{
+        title: task.title,
+        repository: repo.path,
+        environment: env,
+        ref: task.ref,
+        commit: task.commit,
+        build_id: task.build_id
+      }
     )
 
     {:ok, _} = Agents.send_message(agent!(task), principal, task.intent, "front_agent")
     {:ok, task}
+  end
+
+  defp blank(value) when value in [nil, ""], do: nil
+  defp blank(value), do: value
+
+  defp repository(org_id, path) when is_binary(path) and path != "" do
+    case Git.get_repository(org_id, path) do
+      {:ok, repo} ->
+        {:ok, repo}
+
+      {:error, :ambiguous} ->
+        {:error, "#{path} matches repositories at several hosts; name it as host/owner/name"}
+
+      {:error, _} ->
+        {:error, "the organization has no repository #{path}; #{known_repositories(org_id)}"}
+    end
+  end
+
+  defp repository(org_id, _path),
+    do: {:error, "name the repository to work in; #{known_repositories(org_id)}"}
+
+  defp known_repositories(org_id) do
+    case Git.list_repositories(org_id) do
+      [] -> "it has none yet, and an owner can add one: bree git repos add <owner/name>"
+      repos -> "it has: " <> Enum.map_join(repos, ", ", & &1.path)
+    end
+  end
+
+  # The branch a task starts on: a pull request's, the one named, or nil for the default branch.
+  defp base(repo, principal, %{pull_request: number}) when is_integer(number) do
+    with {:ok, pr} <- Git.pull_request(repo, principal, number) do
+      if pr.same_repository,
+        do: {:ok, %{branch: pr.head, pull_request: pr.number, pull_request_url: pr.url}},
+        else:
+          {:error,
+           "pull request ##{number} comes from a fork; Bree works only on branches of #{repo.path}"}
+    end
+  end
+
+  defp base(repo, _principal, attrs) do
+    branch =
+      case blank(attrs[:base]) do
+        nil -> nil
+        "refs/heads/" <> branch -> branch
+        branch -> branch
+      end
+
+    {:ok,
+     %{
+       branch: if(branch == repo.default_branch, do: nil, else: branch),
+       pull_request: nil,
+       pull_request_url: nil
+     }}
+  end
+
+  defp no_existing(_front, _principal, _repo, %{branch: nil}, _new), do: :ok
+  defp no_existing(_front, _principal, _repo, _base, true), do: :ok
+
+  defp no_existing(front, principal, repo, base, false) do
+    filters = %{repository_id: repo.id, branch: base.branch, open: true}
+
+    case visible(front.org_id, principal, front.conversation_id, filters) do
+      [] -> :ok
+      tasks -> {:error, {:existing, tasks}}
+    end
+  end
+
+  defp fetch(repo, branch) do
+    case Git.fetch(repo, branch) do
+      {:ok, fetched} -> {:ok, fetched}
+      {:error, %{message: message}} -> {:error, "couldn't fetch #{repo.path}: #{message}"}
+      {:error, message} when is_binary(message) -> {:error, message}
+      {:error, reason} -> {:error, "couldn't fetch #{repo.path}: #{inspect(reason)}"}
+    end
+  end
+
+  @doc """
+  The tasks `principal` can see, newest activity first: those of
+  `conversation_id`, and those in repositories they can read. Filters:
+  `repository_id`, `branch`, `pull_request`, `status`, and `open` (not
+  cancelled).
+  """
+  def visible(org_id, principal, conversation_id, filters \\ %{}) do
+    query =
+      Enum.reduce(filters, from(t in Task, where: t.org_id == ^org_id), fn
+        {:repository_id, id}, q -> where(q, [t], t.repository_id == ^id)
+        {:branch, branch}, q -> where(q, [t], t.branch == ^branch)
+        {:pull_request, number}, q -> where(q, [t], t.pull_request == ^number)
+        {:status, status}, q -> where(q, [t], t.status == ^status)
+        {:open, true}, q -> where(q, [t], t.status != "cancelled")
+        _, q -> q
+      end)
+
+    tasks = Repo.all(from t in query, order_by: [desc: t.updated_at], limit: 50)
+    repos = Repo.all(from r in Repository, where: r.id in ^Enum.map(tasks, & &1.repository_id))
+
+    readable =
+      for repo <- repos,
+          Git.check_readable(repo, principal) == :ok,
+          into: MapSet.new(),
+          do: repo.id
+
+    Enum.filter(
+      tasks,
+      &(&1.conversation_id == conversation_id or MapSet.member?(readable, &1.repository_id))
+    )
+  end
+
+  @doc "Whether `principal` can see the task, from `conversation_id` (or none)."
+  def visible?(%Task{} = task, principal, conversation_id \\ nil) do
+    task.conversation_id == conversation_id or
+      Git.check_readable(Repo.get!(Repository, task.repository_id), principal) == :ok
+  end
+
+  @doc "What an agent needs to decide whether to continue a task: where it works and how it stands."
+  def summary(%Task{} = task, conversation_id) do
+    repo = Repo.get!(Repository, task.repository_id)
+    requester = Repo.get(Principal, task.requested_by_id)
+
+    %{
+      task_id: task.id,
+      title: task.title,
+      status: task.status,
+      repository: repo.path,
+      environment: task.environment,
+      branch: task.branch,
+      pull_request: task.pull_request && %{number: task.pull_request, url: task.pull_request_url},
+      requested_by: requester && requester.name,
+      in_this_conversation: task.conversation_id == conversation_id,
+      started_at: task.inserted_at,
+      last_activity_at: task.updated_at,
+      latest_result: task.result && tail(task.result, 1_000)
+    }
+  end
+
+  @doc "Records the pull request a task opened for its branch."
+  def pull_request_opened(%Task{} = task, %{number: number, url: url}, head) do
+    task
+    |> Ecto.Changeset.change(branch: head, pull_request: number, pull_request_url: url)
+    |> Repo.update!()
   end
 
   def get(org_id, id) do
@@ -82,12 +249,21 @@ defmodule Bree.Tasks do
 
   def agent!(%Task{agent_id: id}), do: Repo.get!(Agent, id)
 
-  @doc "A message for the task agent: from a person steering directly, or from the front agent."
-  def message(%Task{status: "cancelled"}, _principal, _body, _source), do: {:error, :cancelled}
+  @doc """
+  A message for the task agent: from a person steering directly, or from a
+  front agent. A suspended task agent resumes with its session. The outcome of
+  the turn is relayed to `reply_to`'s front agent, or to the task's own
+  conversation's.
+  """
+  def message(task, principal, body, source, reply_to \\ nil)
 
-  def message(%Task{} = task, %Principal{} = principal, body, source)
+  def message(%Task{status: "cancelled"}, _principal, _body, _source, _reply_to),
+    do: {:error, :cancelled}
+
+  def message(%Task{} = task, %Principal{} = principal, body, source, reply_to)
       when source in ["human", "front_agent"] do
-    with {:ok, result} <- Agents.send_message(agent!(task), principal, body, source) do
+    with {:ok, result} <-
+           Agents.send_message(agent!(task), principal, body, source, reply_to: reply_to) do
       set_status(task, "working")
       {:ok, result}
     end
@@ -118,7 +294,10 @@ defmodule Bree.Tasks do
       id: task.id,
       title: task.title,
       status: task.status,
-      environment: Bree.Environments.get!(task.org_id, task.environment_id).name,
+      repository: Repo.get!(Repository, task.repository_id).path,
+      environment: task.environment,
+      branch: task.branch,
+      pull_request: task.pull_request && %{number: task.pull_request, url: task.pull_request_url},
       sandbox: agent.status,
       turns: length(turns),
       current_turn: last && Map.take(last, [:id, :status, :stop_reason, :error]),
@@ -187,9 +366,11 @@ defmodule Bree.Tasks do
     principal = Repo.get!(Principal, turn.principal_id)
     message = Repo.get!(Message, turn.message_id)
 
+    conversation_id = message.reply_to_id || task.conversation_id
+
     front =
       Repo.one!(
-        from a in Agent, where: a.conversation_id == ^task.conversation_id and a.kind == "front"
+        from a in Agent, where: a.conversation_id == ^conversation_id and a.kind == "front"
       )
 
     steered =

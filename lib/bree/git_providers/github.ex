@@ -120,7 +120,7 @@ defmodule Bree.GitProviders.GitHub do
 
   @impl true
   def open_pull_request(connection, repo, acting, attrs) do
-    with {:ok, token} <- api_token(connection, repo, acting),
+    with {:ok, token} <- api_token(connection, repo, acting, %{"pull_requests" => "write"}),
          {:ok, %{"number" => number, "html_url" => url}} <-
            App.api_post(token, "/repos/#{repo.path}/pulls", %{
              title: attrs.title,
@@ -132,11 +132,37 @@ defmodule Bree.GitProviders.GitHub do
     end
   end
 
-  defp api_token(_connection, _repo, {:user, token}), do: {:ok, token}
+  @impl true
+  def readable?(_connection, _repo, :app), do: true
 
-  defp api_token(%{external_id: installation}, %{external_id: repo_id}, :app) do
+  def readable?(_connection, repo, {:user, token}) do
+    case App.user_get(token, "/repositories/#{repo.external_id}") do
+      {:ok, %{"permissions" => %{"pull" => pull}}} -> pull == true
+      {:ok, _} -> false
+      {:error, :not_found} -> false
+      {:error, message} -> {:error, message}
+    end
+  end
+
+  @impl true
+  def pull_request(connection, repo, acting, number) do
+    with {:ok, token} <- api_token(connection, repo, acting, %{"pull_requests" => "read"}),
+         {:ok, pr} <- App.user_get(token, "/repositories/#{repo.external_id}/pulls/#{number}") do
+      {:ok,
+       %{
+         number: pr["number"],
+         url: pr["html_url"],
+         head: pr["head"]["ref"],
+         same_repository: to_string(get_in(pr, ["head", "repo", "id"])) == repo.external_id
+       }}
+    end
+  end
+
+  defp api_token(_connection, _repo, {:user, token}, _permissions), do: {:ok, token}
+
+  defp api_token(%{external_id: installation}, %{external_id: repo_id}, :app, permissions) do
     with {:ok, %{token: token}} <-
-           App.installation_token(String.to_integer(installation), %{"pull_requests" => "write"},
+           App.installation_token(String.to_integer(installation), permissions,
              repository_ids: [String.to_integer(repo_id)]
            ),
          do: {:ok, token}

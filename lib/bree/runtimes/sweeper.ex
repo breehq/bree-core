@@ -1,5 +1,5 @@
 defmodule Bree.Runtimes.Sweeper do
-  @moduledoc "Provisions front runtimes and environments that are missing, unfinished, or built from an older spec."
+  @moduledoc "Provisions organizations' runtimes that are missing, unfinished, or built from an older spec."
   use GenServer
   require Logger
   alias Bree.Runtimes
@@ -18,9 +18,6 @@ defmodule Bree.Runtimes.Sweeper do
     case Spec.current() do
       {:ok, spec} ->
         for org <- Runtimes.needing_work(spec.digest), do: Runtimes.ensure(org)
-
-        for {env, org} <- Bree.Environments.needing_work(spec.digest),
-            do: Bree.Environments.ensure(env, org)
 
       {:error, error} ->
         Logger.error("can't provision runtimes: #{error}")

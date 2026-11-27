@@ -2,7 +2,7 @@ defmodule Bree.BuildsTest do
   use Bree.DataCase, async: false
 
   import Mox
-  alias Bree.{Accounts, Builds, Environments, Fixtures, Repo, Scope}
+  alias Bree.{Accounts, Builds, Fixtures, Scope}
   alias Bree.Builds.Build
 
   setup :set_mox_global
@@ -30,9 +30,20 @@ defmodule Bree.BuildsTest do
 
     {_, owner} = Fixtures.member!(org, "ada", "owner")
     {_, member} = Fixtures.member!(org, "bob", "member")
-    owner = Scope.new(org, owner)
-    {:ok, env, _} = Repo.with_org(org.id, fn -> Environments.create(owner, "demo") end)
-    %{org: org, owner: owner, member: Scope.new(org, member), env: env}
+    repo = Fixtures.github!(org, owner)
+    Fixtures.stub_github([])
+
+    stub(Bree.BuilderMock, :fetch_git, fn _, _, _, _ ->
+      {:ok,
+       %{
+         tree: @tree,
+         commit: String.duplicate("c", 40),
+         ref: "refs/heads/main",
+         environments: ["demo", "web"]
+       }}
+    end)
+
+    %{org: org, owner: Scope.new(org, owner), member: Scope.new(org, member), repo: repo}
   end
 
   defp built(image) do
@@ -85,7 +96,7 @@ defmodule Bree.BuildsTest do
       {:ok, %{"exit_code" => 0, "output" => "INSERT 50000", "seconds" => 1.2}}
     end)
 
-    {:ok, build} = Builds.start(ctx.owner, "demo", @tree, follow: true)
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
 
     assert %Build{status: "ready", template: "env-" <> _, warm_tag: "warm-" <> _} =
              build = await(build)
@@ -96,9 +107,9 @@ defmodule Bree.BuildsTest do
     assert caps == ["NET_BIND_SERVICE", "CHOWN"]
     assert limits.memory_bytes == 2_147_483_648
 
-    env = Environments.get(ctx.org.id, "demo")
-    assert env.build_id == build.id
-    assert {:ok, {template, tag}} = Environments.template(env)
+    assert %{repository_id: repo_id, environment: "demo", commit: "ccc" <> _} = build
+    assert repo_id == ctx.repo.id
+    assert {:ok, {template, tag}} = Builds.template(build)
     assert {template, tag} == {build.template, build.warm_tag}
   end
 
@@ -108,11 +119,11 @@ defmodule Bree.BuildsTest do
     expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
     expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
     expect(Bree.RunnerMock, :exec, fn _, _ -> {:ok, %{"exit_code" => 0}} end)
-    {:ok, first} = Builds.start(ctx.owner, "demo", @tree, follow: true)
+    {:ok, first} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
     first = await(first)
 
     built("img@sha256:1")
-    {:ok, second} = Builds.start(ctx.owner, "demo", @tree, follow: true)
+    {:ok, second} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
     assert_receive {:build_event, _, %{event: "reused"}}, 2_000
     second = await(second)
 
@@ -120,8 +131,7 @@ defmodule Bree.BuildsTest do
              {"ready", first.template, first.warm_tag}
   end
 
-  test "a failing warm command fails the build with its output, and the environment keeps its build",
-       ctx do
+  test "a failing warm command fails the build with its output", ctx do
     built("img@sha256:2")
     substrate_ok()
     expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
@@ -133,12 +143,13 @@ defmodule Bree.BuildsTest do
 
     expect(Bree.SubstrateMock, :delete_actor, fn "bree-acme", "warm-" <> _ -> {:ok, %{}} end)
 
-    {:ok, build} = Builds.start(ctx.owner, "demo", @tree, follow: true)
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
 
     assert %Build{status: "failed", error: "warm exited with 3:\nERROR: relation widgets"} =
-             await(build)
+             build = await(build)
 
-    assert Environments.get(ctx.org.id, "demo").build_id == nil
+    assert {:error, "the demo environment failed to build: warm exited with 3" <> _} =
+             Builds.template(build)
   end
 
   test "a builder failure fails the build", ctx do
@@ -146,13 +157,18 @@ defmodule Bree.BuildsTest do
       {:ok, %{"event" => "failed", "message" => "step app: exit 1"}}
     end)
 
-    {:ok, build} = Builds.start(ctx.owner, "demo", @tree, follow: true)
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
     assert %Build{status: "failed", error: "step app: exit 1"} = await(build)
   end
 
-  test "only owners build, an existing environment, from a tree digest", ctx do
-    assert {:error, :not_an_owner} = Builds.start(ctx.member, "demo", @tree)
-    assert {:error, :not_found} = Builds.start(ctx.owner, "nope", @tree)
-    assert {:error, :invalid_tree} = Builds.start(ctx.owner, "demo", "../x")
+  test "only owners build, an environment the repository defines", ctx do
+    assert {:error, :not_an_owner} = Builds.start(ctx.member, "acme/api", nil, "demo")
+    assert {:error, :not_found} = Builds.start(ctx.owner, "acme/nope", nil, "demo")
+
+    assert {:error, "the repository defines several environments (demo, web); name one"} =
+             Builds.start(ctx.owner, "acme/api", nil, nil)
+
+    assert {:error, "the repository defines no environment db; it defines: demo, web"} =
+             Builds.start(ctx.owner, "acme/api", nil, "db")
   end
 end

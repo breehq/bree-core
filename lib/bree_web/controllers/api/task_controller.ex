@@ -42,9 +42,13 @@ defmodule BreeWeb.Api.TaskController do
   end
 
   defp fetch(conn, id) do
-    case Tasks.get(conn.assigns.scope.org.id, id) do
-      {:ok, task} -> {:ok, task}
-      {:error, :not_found} -> conn |> put_status(404) |> json(%{error: "not_found"})
+    %{org: org, principal: principal} = conn.assigns.scope
+
+    with {:ok, task} <- Tasks.get(org.id, id),
+         true <- Tasks.visible?(task, principal) do
+      {:ok, task}
+    else
+      _ -> conn |> put_status(404) |> json(%{error: "not_found"})
     end
   end
 end

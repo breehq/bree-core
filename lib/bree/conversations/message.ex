@@ -14,6 +14,7 @@ defmodule Bree.Conversations.Message do
     field :principal_id, :binary_id
     field :source, :string
     field :body, :string
+    field :reply_to_id, :binary_id
     timestamps(updated_at: false)
   end
 

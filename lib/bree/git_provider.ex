@@ -69,6 +69,21 @@ defmodule Bree.GitProvider do
               base: String.t()
             }) :: {:ok, %{number: integer, url: String.t()}} | {:error, String.t()}
 
+  @doc "Whether `acting` can read the repository. Bree's own app always can."
+  @callback readable?(Bree.Git.Connection.t(), Bree.Git.Repository.t(), acting) ::
+              boolean | {:error, String.t()}
+
+  @type pull_request :: %{
+          number: pos_integer,
+          url: String.t(),
+          head: String.t(),
+          same_repository: boolean
+        }
+
+  @doc "A pull request (GitLab: merge request) of the repository, as `acting` sees it."
+  @callback pull_request(Bree.Git.Connection.t(), Bree.Git.Repository.t(), acting, pos_integer) ::
+              {:ok, pull_request} | {:error, :not_found | String.t()}
+
   @doc "The repository's URL for git's smart HTTP protocol."
   @callback clone_url(Bree.Git.Repository.t()) :: String.t()
 

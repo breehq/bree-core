@@ -96,15 +96,15 @@ defmodule Bree.GitGatewayTest do
 
         task_agent = agent.("task", "task-1")
         front = agent.("front", "front-1")
-        {:ok, env, _} = Bree.Environments.create(Scope.new(org, owner), "demo")
 
         Repo.insert!(%Bree.Tasks.Task{
           org_id: org.id,
           conversation_id: conv.id,
           agent_id: task_agent.id,
           requested_by_id: owner.id,
-          environment_id: env.id,
           repository_id: repo.id,
+          ref: "refs/heads/main",
+          commit: String.duplicate("c", 40),
           title: "t",
           intent: "i",
           status: "working"

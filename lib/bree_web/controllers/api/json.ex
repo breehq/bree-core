@@ -34,6 +34,10 @@ defmodule BreeWeb.Api.JSON do
       title: t.title,
       status: t.status,
       conversation_id: t.conversation_id,
+      repository_id: t.repository_id,
+      environment: t.environment,
+      branch: t.branch,
+      pull_request: t.pull_request && %{number: t.pull_request, url: t.pull_request_url},
       created_at: t.inserted_at
     }
 
@@ -66,14 +70,11 @@ defmodule BreeWeb.Api.JSON do
 
   def render(%Organization{} = o), do: Map.take(o, [:id, :slug, :name])
 
-  def render(%Bree.Environments.Environment{} = e),
-    do: Map.take(e, [:id, :name, :status, :error, :build_id, :updated_at])
-
   def render(%Bree.Builds.Build{} = b),
     do:
       Map.take(b, [
         :id,
-        :environment_id,
+        :environment,
         :principal_id,
         :tree,
         :repository_id,

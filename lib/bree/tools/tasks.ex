@@ -10,11 +10,15 @@ defmodule Bree.Tools.Tasks do
 
   def principal(%Context{principal: p}), do: {:ok, p}
 
-  @doc "A task in the calling front agent's conversation."
-  def fetch(%Context{agent: agent, org: org}, id) do
-    case Tasks.get(org.id, id) do
-      {:ok, %{conversation_id: c} = task} when c == agent.conversation_id -> {:ok, task}
-      _ -> {:error, "no task #{id} in this conversation"}
+  @doc "A task the turn's principal can see from the calling front agent's conversation."
+  def fetch(%Context{agent: agent, org: org} = ctx, id) do
+    with {:ok, principal} <- principal(ctx),
+         {:ok, task} <- Tasks.get(org.id, id),
+         true <- Tasks.visible?(task, principal, agent.conversation_id) do
+      {:ok, task}
+    else
+      {:error, message} when is_binary(message) -> {:error, message}
+      _ -> {:error, "no task #{id} that you can see"}
     end
   end
 
