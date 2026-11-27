@@ -15,7 +15,7 @@ defmodule Bree.GitIdentityTest do
   test "a person with GitHub commits with their noreply address", %{org: org} do
     {user, principal} = Fixtures.member!(org, "ada")
 
-    assert GitIdentity.for_principal(principal) == nil
+    assert GitIdentity.for_principal(principal, Bree.GitProviders.GitHub) == nil
 
     Repo.system(fn ->
       Repo.insert!(%Identity{
@@ -26,11 +26,24 @@ defmodule Bree.GitIdentityTest do
       })
     end)
 
-    assert GitIdentity.for_principal(principal) ==
+    assert GitIdentity.for_principal(principal, Bree.GitProviders.GitHub) ==
              %{name: "Ada", email: "583231+ada-l@users.noreply.github.com"}
   end
 
-  test "a principal with no person has no identity until the GitHub App gives Bree one" do
-    assert GitIdentity.for_principal(%Principal{user_id: nil, kind: "agent"}) == nil
+  test "an identity at another provider isn't used", %{org: org} do
+    {user, principal} = Fixtures.member!(org, "bob")
+
+    Repo.system(fn ->
+      Repo.insert!(%Identity{user_id: user.id, provider: "gitlab", subject: "7", login: "bob"})
+    end)
+
+    assert GitIdentity.for_principal(principal, Bree.GitProviders.GitHub) == nil
+  end
+
+  test "a principal with no person has none until the provider's connection gives Bree one" do
+    assert GitIdentity.for_principal(
+             %Principal{user_id: nil, kind: "agent"},
+             Bree.GitProviders.GitHub
+           ) == nil
   end
 end
