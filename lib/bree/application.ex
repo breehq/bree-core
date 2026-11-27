@@ -9,26 +9,41 @@ defmodule Bree.Application do
   def start(_type, _args) do
     Logger.add_handlers(:bree)
 
-    children = [
-      BreeWeb.Telemetry,
-      Bree.Repo.Postgres,
-      Bree.Repo.Guard,
-      Bree.Auth.SetupCodes,
-      {DNSCluster, query: Application.get_env(:bree, :dns_cluster_query) || :ignore},
-      {Phoenix.PubSub, name: Bree.PubSub},
-      Bree.Substrate,
-      Bree.ActorAuth,
-      Bree.Runtimes.Supervisor,
-      Bree.Agents.Supervisor,
-      {Task.Supervisor, name: Bree.Builds.Supervisor},
-      {Task, &Bree.Builds.fail_interrupted/0},
-      BreeWeb.Endpoint
-    ]
+    children =
+      [
+        BreeWeb.Telemetry,
+        Bree.Repo.Postgres,
+        Bree.Repo.Guard,
+        Bree.Auth.SetupCodes,
+        {DNSCluster, query: Application.get_env(:bree, :dns_cluster_query) || :ignore},
+        {Phoenix.PubSub, name: Bree.PubSub},
+        Bree.Substrate,
+        Bree.ActorAuth,
+        Bree.Runtimes.Supervisor,
+        Bree.Agents.Supervisor,
+        {Task.Supervisor, name: Bree.Builds.Supervisor},
+        {Task, &Bree.Builds.fail_interrupted/0},
+        BreeWeb.Endpoint
+      ] ++ webhook_listener()
 
     # See https://elixir.hexdocs.pm/Supervisor.html
     # for other strategies and supported options
     opts = [strategy: :one_for_one, name: Bree.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  defp webhook_listener do
+    config = Application.get_env(:bree, BreeWeb.Webhooks, [])
+
+    if config[:server],
+      do: [
+        {Bandit,
+         plug: BreeWeb.Webhooks,
+         scheme: :http,
+         ip: config[:ip] || {0, 0, 0, 0},
+         port: Keyword.fetch!(config, :port)}
+      ],
+      else: []
   end
 
   # Tell Phoenix to update the endpoint configuration

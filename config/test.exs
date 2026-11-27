@@ -80,3 +80,6 @@ config :bree, Bree.Runtimes,
   spec_file: Path.expand("../test/support/sandbox-spec.json", __DIR__),
   autostart: false,
   poll_ms: 10
+
+config :bree, Bree.GitProviders.GitHub,
+  req_options: [plug: {Req.Test, Bree.GitProviders.GitHub.App}]

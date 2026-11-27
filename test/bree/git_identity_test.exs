@@ -7,7 +7,7 @@ defmodule Bree.GitIdentityTest do
 
   setup do
     {:ok, org} =
-      Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "bree-acme"})
+      Accounts.create_organization(%{name: "Gitco", slug: "gitco", atespace: "bree-gitco"})
 
     %{org: org}
   end

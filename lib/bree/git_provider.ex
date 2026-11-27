@@ -3,7 +3,7 @@ defmodule Bree.GitProvider do
   What differs between git providers (ADR 0017). GitHub is the first; each
   provider is a module implementing this behaviour, and nothing outside these
   modules knows a provider's conventions. Callbacks are added as features need
-  them: connecting, minting tokens, webhooks and API actions come next.
+  them: connecting, minting tokens and API actions come next.
   """
 
   @type identity :: %{subject: String.t(), login: String.t()}
@@ -13,6 +13,16 @@ defmodule Bree.GitProvider do
 
   @doc "The address commits use to link to the person's account without exposing their email."
   @callback commit_email(identity) :: String.t()
+
+  @type delivery :: %{id: String.t(), event: String.t()}
+
+  @doc """
+  Checks that a webhook delivery came from the provider: its signature over the
+  raw body, with the install's webhook secret. Anything unverifiable is refused.
+  """
+  @callback verify_webhook(headers :: [{String.t(), String.t()}], body :: binary) ::
+              {:ok, delivery}
+              | {:error, :not_configured | :unsigned | :bad_signature | :malformed}
 
   @doc "The provider module for an id, or nil for one this install doesn't know."
   @spec get(String.t()) :: module | nil

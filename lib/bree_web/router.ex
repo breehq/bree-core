@@ -108,6 +108,8 @@ defmodule BreeWeb.Router do
     get "/signin", SignInController, :new
     get "/signin/done", SignInController, :done
     post "/signout", SignInController, :delete
+    get "/git/:provider/app/new", GitAppController, :new
+    get "/git/:provider/app/created", GitAppController, :created
     get "/auth/dev/form", SignInController, :dev_form
     get "/auth/:provider", SignInController, :start
     get "/auth/:provider/callback", SignInController, :callback

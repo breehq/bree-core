@@ -42,6 +42,13 @@ if config_env() == :prod do
         raise("BREE_INSTALL_KEY_FILE is required: the key that wraps organizations' data keys")
 end
 
+# The webhook listener (ADR 0017): its own port, the only one meant to face the internet.
+if port = System.get_env("BREE_WEBHOOK_PORT"),
+  do: config(:bree, BreeWeb.Webhooks, server: true, port: String.to_integer(port))
+
+# The public URL providers deliver webhooks to, ending before /webhooks/<provider>.
+if url = System.get_env("BREE_WEBHOOK_URL"), do: config(:bree, :webhook_url, url)
+
 # Sign in with GitHub (ADR 0011): the install's GitHub App or OAuth app.
 if client_id = System.get_env("BREE_GITHUB_CLIENT_ID") do
   config :bree, Bree.Auth.Providers.GitHub,
