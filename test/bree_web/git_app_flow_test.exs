@@ -35,7 +35,7 @@ defmodule BreeWeb.GitAppFlowTest do
         client_id: "Iv1.abc",
         client_secret: "cs",
         webhook_secret: "ws",
-        pem: "-----BEGIN RSA PRIVATE KEY-----",
+        pem: "test-private-key",
         owner: %{login: "someone"},
         html_url: "https://github.com/apps/bree-dev"
       })
@@ -67,7 +67,7 @@ defmodule BreeWeb.GitAppFlowTest do
     assert %GitApp{slug: "bree-dev", owner: "someone", app_id: "42"} = App.get()
     assert {:ok, "ws"} = App.webhook_secret()
 
-    assert {:ok, "-----BEGIN RSA PRIVATE KEY-----"} =
+    assert {:ok, "test-private-key"} =
              InstanceSecrets.reveal("git.github.github.com.private_key")
 
     stored =
@@ -75,7 +75,7 @@ defmodule BreeWeb.GitAppFlowTest do
         Repo.get!(Bree.InstanceSecrets.Secret, "git.github.github.com.private_key")
       end)
 
-    refute stored.ciphertext =~ "PRIVATE KEY"
+    refute stored.ciphertext =~ "test-private-key"
 
     assert html_response(get(signed_in(admin), "/git/github/app/new"), 409) =~ "Already set up"
   end
