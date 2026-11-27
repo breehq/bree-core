@@ -34,26 +34,40 @@ defmodule Bree.Builder.HTTP do
   end
 
   @impl true
+  def fetch_git(org_id, url, ref, credential) do
+    with {:ok, %{"tree" => tree, "commit" => commit, "ref" => ref}} <-
+           request(:post, "/v0/orgs/#{org_id}/sources/git",
+             json: %{url: url, ref: ref || "", credential: credential},
+             receive_timeout: :timer.minutes(10)
+           ),
+         do: {:ok, %{tree: tree, commit: commit, ref: ref}}
+  end
+
+  @impl true
   def build(org_id, body, fun) do
-    into = fn {:data, data}, {req, resp} ->
-      buffer = Req.Response.get_private(resp, :ndjson, "") <> data
-      {lines, [rest]} = buffer |> String.split("\n") |> Enum.split(-1)
+    into = fn
+      {:data, data}, {req, %{status: status} = resp} when status not in 200..299 ->
+        {:cont, {req, Req.Response.update_private(resp, :error_body, data, &(&1 <> data))}}
 
-      last =
-        Enum.reduce(lines, Req.Response.get_private(resp, :last), fn
-          "", last ->
-            last
+      {:data, data}, {req, resp} ->
+        buffer = Req.Response.get_private(resp, :ndjson, "") <> data
+        {lines, [rest]} = buffer |> String.split("\n") |> Enum.split(-1)
 
-          line, _ ->
-            event = Jason.decode!(line)
-            fun.(event)
-            event
-        end)
+        last =
+          Enum.reduce(lines, Req.Response.get_private(resp, :last), fn
+            "", last ->
+              last
 
-      resp =
-        resp |> Req.Response.put_private(:ndjson, rest) |> Req.Response.put_private(:last, last)
+            line, _ ->
+              event = Jason.decode!(line)
+              fun.(event)
+              event
+          end)
 
-      {:cont, {req, resp}}
+        resp =
+          resp |> Req.Response.put_private(:ndjson, rest) |> Req.Response.put_private(:last, last)
+
+        {:cont, {req, resp}}
     end
 
     case request(:post, "/v0/orgs/#{org_id}/builds",
@@ -88,8 +102,13 @@ defmodule Bree.Builder.HTTP do
         {:ok, %Req.Response{status: status} = resp} when status in 200..299 ->
           {:ok, if(is_map(resp.body), do: resp.body, else: resp)}
 
-        {:ok, %Req.Response{status: status, body: body}} ->
-          body = if is_map(body), do: body, else: %{}
+        {:ok, %Req.Response{status: status, body: body} = resp} ->
+          body =
+            cond do
+              is_map(body) -> body
+              raw = Req.Response.get_private(resp, :error_body) -> decode_error(raw)
+              true -> %{}
+            end
 
           {:error,
            error(
@@ -108,6 +127,13 @@ defmodule Bree.Builder.HTTP do
              %{}
            )}
       end
+    end
+  end
+
+  defp decode_error(raw) do
+    case Jason.decode(raw) do
+      {:ok, %{} = body} -> body
+      _ -> %{}
     end
   end
 

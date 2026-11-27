@@ -2,13 +2,110 @@ defmodule Bree.GitProviders.GitHub do
   @moduledoc "GitHub as a git provider (ADR 0017). The install's app is `Bree.GitProviders.GitHub.App`."
   @behaviour Bree.GitProvider
 
+  alias Bree.GitApp
   alias Bree.GitProviders.GitHub.App
 
   @impl true
   def id, do: "github"
 
   @impl true
+  def host, do: App.host()
+
+  @impl true
   def commit_email(%{subject: id, login: login}), do: "#{id}+#{login}@users.noreply.github.com"
+
+  @impl true
+  def clone_url(%{path: path}), do: App.web_url() <> "/" <> path <> ".git"
+
+  ## Linking a person's account: the app's user authorization
+
+  @impl true
+  def link_url(state, redirect_uri) do
+    case App.get() do
+      %GitApp{client_id: client_id} ->
+        query =
+          URI.encode_query(%{client_id: client_id, redirect_uri: redirect_uri, state: state})
+
+        {:ok, App.web_url() <> "/login/oauth/authorize?" <> query}
+
+      nil ->
+        {:error, :not_configured}
+    end
+  end
+
+  @impl true
+  def link(%{"code" => code}, redirect_uri) when is_binary(code) do
+    with {:ok, tokens} <- App.user_token(code: code, redirect_uri: redirect_uri),
+         {:ok, user} <- App.user_get(tokens.access, "/user") do
+      {:ok,
+       %{
+         provider: id(),
+         subject: to_string(user["id"]),
+         login: user["login"],
+         name: user["name"],
+         emails: []
+       }, tokens}
+    end
+  end
+
+  def link(%{"error" => error} = params, _),
+    do: {:error, "GitHub said #{params["error_description"] || error}"}
+
+  def link(_, _), do: {:error, "GitHub didn't return a code"}
+
+  @impl true
+  def refresh_user_token(refresh),
+    do: App.user_token(grant_type: "refresh_token", refresh_token: refresh)
+
+  ## Connections and repositories
+
+  @impl true
+  def connectable(user_token) do
+    with %GitApp{app_id: app_id} <- App.get() || {:error, "this install has no GitHub App"},
+         {:ok, %{"installations" => installations}} <-
+           App.user_get(user_token, "/user/installations?per_page=100") do
+      {:ok,
+       for(
+         %{"id" => id, "app_id" => app, "account" => %{"login" => login}} <- installations,
+         to_string(app) == app_id,
+         do: %{external_id: to_string(id), account: login}
+       )}
+    end
+  end
+
+  @impl true
+  def repository(%{external_id: installation, account: account}, path) do
+    with [^account, name] <- String.split(path, "/") || {:error, :not_found},
+         {:ok, %{token: token}} <-
+           App.installation_token(String.to_integer(installation), %{"metadata" => "read"},
+             repositories: [name]
+           ),
+         {:ok, repo} <- App.user_get(token, "/repos/#{account}/#{name}") do
+      {:ok,
+       %{
+         external_id: to_string(repo["id"]),
+         path: repo["full_name"],
+         default_branch: repo["default_branch"]
+       }}
+    else
+      list when is_list(list) -> {:error, :not_found}
+      {:error, :not_found} -> {:error, :not_found}
+      {:error, "GitHub answered 422" <> _} -> {:error, :not_found}
+      {:error, _} = error -> error
+    end
+  end
+
+  @impl true
+  def fetch_credential(%{external_id: installation}, %{external_id: repo_id}) do
+    with {:ok, %{token: token}} <-
+           App.installation_token(String.to_integer(installation), %{"contents" => "read"},
+             repository_ids: [String.to_integer(repo_id)]
+           ) do
+      {:ok, %{username: "x-access-token", token: token}}
+    end
+  end
+
+  ## Webhooks
 
   @delivery ~r/^[0-9a-f-]{36}$/
   @event ~r/^[a-z_]{1,64}$/

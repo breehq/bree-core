@@ -13,6 +13,9 @@ defmodule Bree.Builder do
   @callback missing(Ecto.UUID.t(), [String.t()]) :: {:ok, [String.t()]} | error
   @callback put_blob(Ecto.UUID.t(), String.t(), iodata()) :: :ok | error
   @callback put_tree(Ecto.UUID.t(), [map()]) :: {:ok, String.t()} | error
+  @doc "Fetches a git ref into the organization's source store: its tree, commit and full ref name."
+  @callback fetch_git(Ecto.UUID.t(), String.t(), String.t() | nil, map() | nil) ::
+              {:ok, %{tree: String.t(), commit: String.t(), ref: String.t()}} | error
   @doc "Runs a build, calling `fun` with each event, and returns the last."
   @callback build(Ecto.UUID.t(), map(), (map() -> any())) :: {:ok, map()} | error
 
@@ -20,6 +23,7 @@ defmodule Bree.Builder do
   def missing(org_id, hashes), do: impl().missing(org_id, hashes)
   def put_blob(org_id, hash, body), do: impl().put_blob(org_id, hash, body)
   def put_tree(org_id, entries), do: impl().put_tree(org_id, entries)
+  def fetch_git(org_id, url, ref, credential), do: impl().fetch_git(org_id, url, ref, credential)
   def build(org_id, request, fun), do: impl().build(org_id, request, fun)
 
   defp impl, do: Application.get_env(:bree, __MODULE__, [])[:impl] || Bree.Builder.HTTP

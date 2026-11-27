@@ -118,6 +118,39 @@ defmodule Bree.People do
   defp display_name(%{login: login}, _) when is_binary(login) and login != "", do: login
   defp display_name(_, [email | _]), do: email |> String.split("@") |> hd()
 
+  @doc """
+  Links a provider identity to a user who is already signed in. An identity
+  belongs to one user, and a user has one identity per provider.
+  """
+  @spec link_identity(Ecto.UUID.t(), identity_info) ::
+          {:ok, Identity.t()} | {:error, :linked_to_someone_else | :other_account_linked}
+  def link_identity(user_id, %{provider: provider, subject: subject} = info) do
+    Repo.system(fn ->
+      existing =
+        Repo.one(from i in Identity, where: i.user_id == ^user_id and i.provider == ^provider)
+
+      case Repo.get_by(Identity, provider: provider, subject: subject) do
+        %Identity{user_id: ^user_id} = identity ->
+          {:ok, identity |> Ecto.Changeset.change(login: info.login) |> Repo.update!()}
+
+        %Identity{} ->
+          {:error, :linked_to_someone_else}
+
+        nil when existing != nil ->
+          {:error, :other_account_linked}
+
+        nil ->
+          {:ok,
+           Repo.insert!(%Identity{
+             user_id: user_id,
+             provider: provider,
+             subject: subject,
+             login: info.login
+           })}
+      end
+    end)
+  end
+
   @doc "A handle to suggest for the user in an organization: their provider login, else their email's local part."
   def preferred_handle(%User{} = user) do
     login = user |> identities() |> Enum.find_value(& &1.login)

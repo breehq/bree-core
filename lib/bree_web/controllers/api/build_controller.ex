@@ -17,7 +17,18 @@ defmodule BreeWeb.Api.BuildController do
   def create(conn, %{"name" => name} = params) do
     follow = params["follow"] in [true, "true"]
 
-    case Builds.start(conn.assigns.scope, name, params["tree"], follow: follow) do
+    started =
+      case params do
+        %{"repository" => repo} when is_binary(repo) ->
+          Builds.start_from_repository(conn.assigns.scope, name, repo, params["ref"],
+            follow: follow
+          )
+
+        _ ->
+          Builds.start(conn.assigns.scope, name, params["tree"], follow: follow)
+      end
+
+    case started do
       {:ok, build} when follow ->
         stream(conn, build)
 
@@ -47,6 +58,9 @@ defmodule BreeWeb.Api.BuildController do
           "forbidden",
           "only an owner of this organization can build environments"
         )
+
+      {:error, reason} ->
+        BreeWeb.Api.GitController.send_git_error(conn, reason)
     end
   end
 

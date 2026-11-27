@@ -54,6 +54,10 @@ defmodule BreeWeb.Router do
     post "/environments", EnvironmentController, :create
     get "/environments/:name", EnvironmentController, :show
     post "/environments/:name/retry", EnvironmentController, :retry
+    get "/git/connections", GitController, :connections
+    post "/git/connections/:provider", GitController, :connect
+    get "/git/repositories", GitController, :repositories
+    post "/git/repositories", GitController, :add_repository
     get "/environments/:name/builds", BuildController, :index
     post "/environments/:name/builds", BuildController, :create
     get "/builds/:id", BuildController, :show
@@ -108,6 +112,8 @@ defmodule BreeWeb.Router do
     get "/signin", SignInController, :new
     get "/signin/done", SignInController, :done
     post "/signout", SignInController, :delete
+    get "/link/:provider", GitLinkController, :start
+    get "/link/:provider/callback", GitLinkController, :callback
     get "/git/:provider/app/new", GitAppController, :new
     get "/git/:provider/app/created", GitAppController, :created
     get "/auth/dev/form", SignInController, :dev_form

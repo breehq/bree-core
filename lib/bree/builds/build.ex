@@ -16,6 +16,9 @@ defmodule Bree.Builds.Build do
     field :environment_id, :binary_id
     field :principal_id, :binary_id
     field :tree, :string
+    field :repository_id, :binary_id
+    field :ref, :string
+    field :commit, :string
     field :status, :string
     field :steps, :map, default: %{}
     field :image, :string

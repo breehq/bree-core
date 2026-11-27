@@ -76,6 +76,9 @@ defmodule BreeWeb.Api.JSON do
         :environment_id,
         :principal_id,
         :tree,
+        :repository_id,
+        :ref,
+        :commit,
         :status,
         :steps,
         :image,
@@ -85,6 +88,12 @@ defmodule BreeWeb.Api.JSON do
         :inserted_at,
         :finished_at
       ])
+
+  def render(%Bree.Git.Connection{} = c),
+    do: Map.take(c, [:id, :provider, :host, :external_id, :account, :inserted_at])
+
+  def render(%Bree.Git.Repository{} = r),
+    do: Map.take(r, [:id, :provider, :host, :path, :default_branch, :connection_id, :inserted_at])
 
   def render(%Bree.Secrets.Secret{} = s),
     do: %{provider: s.name, kind: s.kind, set_by: s.set_by_id, updated_at: s.updated_at}

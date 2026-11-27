@@ -48,7 +48,7 @@ defmodule Bree.GitProviders.GitHub.App do
          url: base_url,
          hook_attributes: %{url: webhook_url, active: true},
          redirect_url: base_url <> "/git/github/app/created",
-         callback_urls: [base_url <> "/auth/github/callback"],
+         callback_urls: [base_url <> "/auth/github/callback", base_url <> "/link/github/callback"],
          public: false,
          request_oauth_on_install: false,
          default_permissions: @permissions,
@@ -125,6 +125,157 @@ defmodule Bree.GitProviders.GitHub.App do
     end
   end
 
+  @doc "A short-lived JWT that authenticates as the app itself, signed with its private key."
+  @spec jwt() :: {:ok, String.t()} | {:error, :not_configured}
+  def jwt do
+    with %GitApp{client_id: client_id} <- get(),
+         {:ok, pem} <- InstanceSecrets.reveal(secret_name("private_key")) do
+      now = System.system_time(:second)
+      jwk = JOSE.JWK.from_pem(pem)
+      claims = %{"iat" => now - 60, "exp" => now + 540, "iss" => client_id}
+      {_, token} = jwk |> JOSE.JWT.sign(%{"alg" => "RS256"}, claims) |> JOSE.JWS.compact()
+      {:ok, token}
+    else
+      _ -> {:error, :not_configured}
+    end
+  end
+
+  @doc "The app's installations: the accounts that installed it."
+  def installations, do: app_get("/app/installations")
+
+  def installation(id) when is_integer(id), do: app_get("/app/installations/#{id}")
+
+  @doc """
+  An installation token with `permissions`, such as `%{"contents" => "read"}`,
+  narrowed to `repository_ids:` or `repositories:` (names). It lasts an hour.
+  """
+  @spec installation_token(integer, map, keyword) ::
+          {:ok, %{token: String.t(), expires_at: String.t()}} | {:error, term}
+  def installation_token(installation_id, permissions, narrow)
+      when is_integer(installation_id) and map_size(permissions) > 0 do
+    scope =
+      case narrow do
+        [repository_ids: [_ | _] = ids] -> %{repository_ids: ids}
+        [repositories: [_ | _] = names] -> %{repositories: names}
+      end
+
+    with {:ok, jwt} <- jwt() do
+      req()
+      |> Req.post(
+        url: api_url() <> "/app/installations/#{installation_id}/access_tokens",
+        headers: [authorization: "Bearer " <> jwt, accept: "application/vnd.github+json"],
+        json: Map.put(scope, :permissions, permissions)
+      )
+      |> case do
+        {:ok, %{status: 201, body: %{"token" => t, "expires_at" => e}}} ->
+          {:ok, %{token: t, expires_at: e}}
+
+        {:ok, %{status: s, body: body}} ->
+          {:error, "GitHub answered #{s} to an installation token: #{message(body)}"}
+
+        {:error, e} ->
+          {:error, "couldn't reach GitHub: #{Exception.message(e)}"}
+      end
+    end
+  end
+
+  @doc "Exchanges a user authorization code, or a refresh token, for the person's tokens."
+  @spec user_token(keyword) ::
+          {:ok, Bree.Git.UserTokens.tokens()} | {:error, :expired | String.t()}
+  def user_token(params) do
+    with %GitApp{client_id: client_id} <- get() || {:error, "this install has no GitHub App"},
+         {:ok, secret} <- InstanceSecrets.reveal(secret_name("client_secret")) do
+      req()
+      |> Req.post(
+        url: web_url() <> "/login/oauth/access_token",
+        headers: [accept: "application/json"],
+        form: [client_id: client_id, client_secret: secret] ++ params
+      )
+      |> case do
+        {:ok, %{status: 200, body: %{"access_token" => access} = body}} ->
+          {:ok,
+           %{
+             access: access,
+             access_expires_at: expires(body["expires_in"]),
+             refresh: body["refresh_token"],
+             refresh_expires_at: expires(body["refresh_token_expires_in"])
+           }}
+
+        {:ok, %{body: %{"error" => "bad_refresh_token"}}} ->
+          {:error, :expired}
+
+        {:ok, %{body: %{"error_description" => d}}} ->
+          {:error, "GitHub refused: #{d}"}
+
+        {:ok, %{status: s}} ->
+          {:error, "GitHub answered #{s} to the token exchange"}
+
+        {:error, e} ->
+          {:error, "couldn't reach GitHub: #{Exception.message(e)}"}
+      end
+    else
+      {:error, :not_found} ->
+        {:error, "this install's GitHub App has no client secret"}
+
+      {:error, :undecryptable} ->
+        {:error, "this install's GitHub App client secret doesn't decrypt"}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp expires(seconds) when is_integer(seconds), do: DateTime.add(DateTime.utc_now(), seconds)
+  defp expires(_), do: nil
+
+  @doc "A GET with a user or installation token."
+  def user_get(token, path) do
+    req()
+    |> Req.get(
+      url: api_url() <> path,
+      headers: [authorization: "Bearer " <> token, accept: "application/vnd.github+json"]
+    )
+    |> case do
+      {:ok, %{status: 200, body: body}} ->
+        {:ok, body}
+
+      {:ok, %{status: 404}} ->
+        {:error, :not_found}
+
+      {:ok, %{status: s, body: body}} ->
+        {:error, "GitHub answered #{s} for #{path}: #{message(body)}"}
+
+      {:error, e} ->
+        {:error, "couldn't reach GitHub: #{Exception.message(e)}"}
+    end
+  end
+
+  defp app_get(path) do
+    with {:ok, jwt} <- jwt() do
+      req()
+      |> Req.get(
+        url: api_url() <> path,
+        headers: [authorization: "Bearer " <> jwt, accept: "application/vnd.github+json"]
+      )
+      |> case do
+        {:ok, %{status: 200, body: body}} ->
+          {:ok, body}
+
+        {:ok, %{status: 404}} ->
+          {:error, :not_found}
+
+        {:ok, %{status: s, body: body}} ->
+          {:error, "GitHub answered #{s} for #{path}: #{message(body)}"}
+
+        {:error, e} ->
+          {:error, "couldn't reach GitHub: #{Exception.message(e)}"}
+      end
+    end
+  end
+
+  defp message(%{"message" => m}), do: m
+  defp message(_), do: "no message"
+
   @spec webhook_secret() :: {:ok, binary} | {:error, :not_found | :undecryptable}
   def webhook_secret, do: InstanceSecrets.reveal(secret_name("webhook_secret"))
 
@@ -134,6 +285,6 @@ defmodule Bree.GitProviders.GitHub.App do
 
   defp req, do: Req.new([retry: false, receive_timeout: 15_000] ++ (config()[:req_options] || []))
   def web_url, do: config()[:web_url] || "https://github.com"
-  defp api_url, do: config()[:api_url] || "https://api.github.com"
+  def api_url, do: config()[:api_url] || "https://api.github.com"
   defp config, do: Application.get_env(:bree, Bree.GitProviders.GitHub, [])
 end

@@ -1,0 +1,17 @@
+defmodule Bree.Git.Repository do
+  @moduledoc "A repository an organization works in, keyed by the provider's own id so renames don't break it (ADR 0017)."
+  use Bree.Schema
+
+  @type t :: %__MODULE__{}
+
+  schema "git_repositories" do
+    field :org_id, :binary_id
+    field :connection_id, :binary_id
+    field :provider, :string
+    field :host, :string
+    field :external_id, :string
+    field :path, :string
+    field :default_branch, :string
+    timestamps()
+  end
+end

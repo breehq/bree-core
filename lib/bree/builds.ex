@@ -37,13 +37,16 @@ defmodule Bree.Builds do
                 environment_id: env.id,
                 principal_id: principal.id,
                 tree: tree,
+                repository_id: opts[:source][:repository_id],
+                ref: opts[:source][:ref],
+                commit: opts[:source][:commit],
                 status: "building"
               })
 
             Audit.record!(org.id, "build.started",
               principal_id: principal.id,
               subject: build,
-              data: %{environment: env.name, tree: tree}
+              data: Map.merge(%{environment: env.name, tree: tree}, opts[:source] || %{})
             )
 
             build
@@ -59,6 +62,29 @@ defmodule Bree.Builds do
   end
 
   def start(_scope, _name, _tree, _opts), do: {:error, :not_an_owner}
+
+  @doc """
+  Starts a build from a ref of one of the organization's repositories (its
+  default branch when nil): the builder fetches it, then it builds like a tree.
+  """
+  def start_from_repository(scope, name, path, ref, opts \\ [])
+
+  def start_from_repository(
+        %Scope{org: org, principal: %{role: "owner"}} = scope,
+        name,
+        path,
+        ref,
+        opts
+      ) do
+    with %Environment{} <- Environments.get(org.id, name) || {:error, :not_found},
+         {:ok, repo} <- Bree.Git.get_repository(org.id, path),
+         {:ok, fetched} <- Bree.Git.fetch(repo, ref) do
+      source = %{repository_id: repo.id, ref: fetched.ref, commit: fetched.commit}
+      start(scope, name, fetched.tree, Keyword.put(opts, :source, source))
+    end
+  end
+
+  def start_from_repository(_scope, _name, _path, _ref, _opts), do: {:error, :not_an_owner}
 
   def subscribe(build_id), do: Phoenix.PubSub.subscribe(Bree.PubSub, topic(build_id))
 
