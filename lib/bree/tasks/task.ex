@@ -10,6 +10,9 @@ defmodule Bree.Tasks.Task do
     field :agent_id, :binary_id
     field :requested_by_id, :binary_id
     field :environment_id, :binary_id
+    field :repository_id, :binary_id
+    field :ref, :string
+    field :commit, :string
     field :title, :string
     field :intent, :string
     field :status, :string

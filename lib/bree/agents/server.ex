@@ -177,7 +177,8 @@ defmodule Bree.Agents.Server do
       with {:ok, rules, session} <- Provisioner.plan(agent),
            :ok <- create_actor(org.atespace, agent.actor_name, source),
            {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
-           {:ok, _} <- put_session(target, session, now_ms() + provision_wait_ms()) do
+           {:ok, _} <- put_session(target, session, now_ms() + provision_wait_ms()),
+           :ok <- checkout(target, agent) do
         :ok
       end
 
@@ -202,6 +203,30 @@ defmodule Bree.Agents.Server do
     )
 
     %{state | agent: Agents.update_agent!(agent, status: "failed", last_error: message)}
+  end
+
+  # A task in a repository starts from a clone of it, made once per workspace.
+  defp checkout(target, agent) do
+    case Provisioner.repository(agent) do
+      nil ->
+        :ok
+
+      repo ->
+        task = Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
+        script = Provisioner.checkout_script(repo, task)
+
+        case Runner.exec(target, %{command: script, timeout_s: 300}) do
+          {:ok, %{"exit_code" => 0}} ->
+            :ok
+
+          {:ok, %{"output" => output}} ->
+            {:error,
+             "checking out #{repo.path} failed: #{String.slice(output || "", -2000, 2000)}"}
+
+          {:error, e} ->
+            {:error, e}
+        end
+    end
   end
 
   # A new sandbox isn't reachable through the router at once.
@@ -266,15 +291,29 @@ defmodule Bree.Agents.Server do
 
   defp start_next(state), do: state
 
+  # Commits are by the turn's principal at the task's repository's provider; without one, git refuses to commit.
+  defp put_git(body, %{kind: "task"} = agent, principal) do
+    task = Repo.get_by(Bree.Tasks.Task, agent_id: agent.id)
+
+    case task && Bree.Git.Gateway.turn_identity(task, principal) do
+      %{name: _, email: _} = identity -> Map.put(body, :git, identity)
+      _ -> body
+    end
+  end
+
+  defp put_git(body, _agent, _principal), do: body
+
   defp start_turn(turn, state) do
     message = Agents.message_for(turn)
     principal = Repo.get!(Principal, turn.principal_id)
 
-    body = %{
-      turn_id: turn.id,
-      principal: %{id: principal.id, display_name: principal.name},
-      prompt: Instructions.frame(message.body, principal.name, message.source)
-    }
+    body =
+      %{
+        turn_id: turn.id,
+        principal: %{id: principal.id, display_name: principal.name},
+        prompt: Instructions.frame(message.body, principal.name, message.source)
+      }
+      |> put_git(state.agent, principal)
 
     case Runner.start_turn(target(state), body) do
       {:ok, %{"state" => "running"}} ->

@@ -97,7 +97,14 @@ defmodule Bree.CoordinatorTest do
     {:ok, task} = Tasks.get(ctx.org.id, task_id)
 
     task_agent = Tasks.agent!(task)
-    assert_receive {:egress, n, [%{https: %{hostnames: ["api.anthropic.com"]}}]}, 1_000
+    # A task without a repository reaches the model and the tool gateway, not the git gateway.
+    assert_receive {:egress, n,
+                    [
+                      %{https: %{hostnames: ["api.anthropic.com"]}},
+                      %{http: %{hostnames: ["core.test.svc"]}}
+                    ]},
+                   1_000
+
     assert n == task_agent.actor_name
 
     relay = wait_for_message(front, "core", 1)

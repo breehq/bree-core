@@ -27,7 +27,10 @@ config :bree, Bree.Builder, impl: Bree.BuilderMock
 config :bree, Bree.Auth.SetupCodes, announce: false
 
 config :bree, Bree.Kube.TokenReview, impl: Bree.TokenReviewMock
-config :bree, Bree.Kube, egress_service_account: "system:serviceaccount:bree-system:bree-egress"
+
+config :bree, Bree.Kube,
+  egress_service_account: "system:serviceaccount:bree-system:bree-egress",
+  gitgw_service_account: "system:serviceaccount:bree-system:bree-gitgw"
 
 config :bree, Bree.Secrets.Keyring,
   impl: Bree.Secrets.Keyring.Local,
@@ -70,6 +73,7 @@ config :bree, Bree.Runner, impl: Bree.RunnerMock
 
 config :bree, Bree.Agents.Provisioner,
   tool_gateway_url: "http://core.test.svc:80/mcp",
+  git_gateway_url: "http://gitgw.test.svc:80",
   tool_gateway_audience: "bree-core"
 
 config :bree, Bree.Agents.Server, idle_ms: 50, provision_retry_ms: 20, provision_wait_ms: 0

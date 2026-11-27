@@ -144,6 +144,45 @@ defmodule Bree.Git do
         Repo.all(from r in Repository, where: r.org_id == ^org.id, order_by: r.path)
       end)
 
+  @pattern ~r/^[A-Za-z0-9._\/*-]{1,100}$/
+
+  @doc """
+  Sets which branches Bree may push to in the repository: patterns where `*`
+  matches anything, so `*` allows every branch and `bree/*` only Bree's own.
+  """
+  def set_push_branches(%Scope{org: org, principal: principal}, path, patterns) do
+    with :ok <- owner(principal),
+         true <- valid_patterns?(patterns) || {:error, :invalid_patterns},
+         {:ok, repo} <- get_repository(org.id, path) do
+      Repo.with_org(org.id, fn ->
+        repo = repo |> Ecto.Changeset.change(push_branches: patterns) |> Repo.update!()
+
+        Audit.record!(org.id, "git.push_branches_set",
+          principal_id: principal.id,
+          subject: repo,
+          data: %{path: repo.path, push_branches: patterns}
+        )
+
+        {:ok, repo}
+      end)
+    end
+  end
+
+  defp valid_patterns?([_ | _] = patterns) when length(patterns) <= 50,
+    do: Enum.all?(patterns, &(is_binary(&1) and &1 =~ @pattern))
+
+  defp valid_patterns?(_), do: false
+
+  @doc "Whether the repository's push rule allows the branch `ref` (`refs/heads/...`)."
+  def push_allowed?(%Repository{push_branches: patterns}, "refs/heads/" <> branch) do
+    Enum.any?(patterns, fn pattern ->
+      regex = "^" <> (pattern |> Regex.escape() |> String.replace("\\*", ".*")) <> "$"
+      Regex.match?(Regex.compile!(regex), branch)
+    end)
+  end
+
+  def push_allowed?(_repo, _ref), do: false
+
   @doc "The organization's repository at `path` (`owner/name` or `host/owner/name`)."
   @spec get_repository(Ecto.UUID.t(), String.t()) ::
           {:ok, Repository.t()} | {:error, :not_found | :ambiguous}
@@ -177,6 +216,72 @@ defmodule Bree.Git do
       )
     end
   end
+
+  @doc """
+  Who a push or API action of a turn acts as: its principal, a person by their
+  linked token or Bree by her app. Never anyone else.
+  """
+  @spec acting_as(Bree.Accounts.Principal.t() | nil, module) ::
+          {:ok, GitProvider.acting()} | {:error, String.t()}
+  def acting_as(nil, _provider), do: {:error, "this happens only during a turn"}
+  def acting_as(%{kind: "agent"}, _provider), do: {:ok, :app}
+
+  def acting_as(%{user_id: user_id} = principal, provider) when is_binary(user_id) do
+    case UserTokens.access(user_id, provider) do
+      {:ok, token} ->
+        {:ok, {:user, token}}
+
+      {:error, :not_linked} ->
+        {:error,
+         "#{principal.name} hasn't linked a #{provider.id()} account; they can run: bree auth link #{provider.id()}"}
+
+      {:error, message} ->
+        {:error, "#{principal.name}'s #{provider.id()} token doesn't work: #{message}"}
+    end
+  end
+
+  def acting_as(_principal, provider),
+    do: {:error, "this turn's principal can't act at #{provider.id()}"}
+
+  @doc "Opens a pull request in the task's repository, as the turn's principal."
+  def open_pull_request(%Bree.Tasks.Task{repository_id: id} = task, principal, attrs)
+      when is_binary(id) do
+    Repo.with_org(task.org_id, fn ->
+      with %Repository{} = repo <-
+             Repo.get(Repository, id) || {:error, "the task's repository is gone"},
+           %Connection{} = connection <-
+             Repo.get(Connection, repo.connection_id) ||
+               {:error, "the repository's connection is gone"},
+           {:ok, provider} <- provider(repo.provider),
+           {:ok, acting} <- acting_as(principal, provider),
+           attrs = Map.put_new(attrs, :base, repo.default_branch),
+           {:ok, pr} <- provider.open_pull_request(connection, repo, acting, attrs) do
+        Audit.record!(task.org_id, "git.pull_request_opened",
+          principal_id: principal.id,
+          agent_id: task.agent_id,
+          subject: repo,
+          data: %{
+            path: repo.path,
+            number: pr.number,
+            url: pr.url,
+            head: attrs.head,
+            base: attrs.base
+          }
+        )
+
+        {:ok, pr}
+      else
+        {:error, :unknown_provider} ->
+          {:error, "this install doesn't know the repository's provider"}
+
+        {:error, message} ->
+          {:error, message}
+      end
+    end)
+  end
+
+  def open_pull_request(_task, _principal, _attrs),
+    do: {:error, "this task doesn't work in a repository"}
 
   defp connection_for(%Scope{} = scope, host, path) do
     [owner | _] = String.split(path, "/")

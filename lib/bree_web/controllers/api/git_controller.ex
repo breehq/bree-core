@@ -6,7 +6,7 @@ defmodule BreeWeb.Api.GitController do
   alias Bree.Git
   alias BreeWeb.Api.{Errors, JSON}
 
-  plug :require_scope, "write" when action in [:connect, :add_repository]
+  plug :require_scope, "write" when action in [:connect, :add_repository, :update_repository]
 
   def connections(conn, _params),
     do: json(conn, %{connections: Enum.map(Git.connections(conn.assigns.scope), &JSON.render/1)})
@@ -28,6 +28,16 @@ defmodule BreeWeb.Api.GitController do
       {:error, reason} -> send_git_error(conn, reason)
     end
   end
+
+  def update_repository(conn, %{"path" => path, "push_branches" => patterns}) do
+    case Git.set_push_branches(conn.assigns.scope, path, patterns) do
+      {:ok, repo} -> json(conn, %{repository: JSON.render(repo)})
+      {:error, reason} -> send_git_error(conn, reason)
+    end
+  end
+
+  def update_repository(conn, _params),
+    do: Errors.send_error(conn, 400, "invalid", "path and push_branches are required")
 
   @doc false
   def send_git_error(conn, reason) do
@@ -67,6 +77,10 @@ defmodule BreeWeb.Api.GitController do
     do:
       {404, "not_found",
        "no connection for that repository's owner; connect it first: bree git connect"}
+
+  defp describe(:invalid_patterns),
+    do:
+      {400, "invalid", "push_branches is a list of up to 50 branch patterns, such as bree/* or *"}
 
   defp describe(:ambiguous),
     do: {409, "ambiguous", "more than one match; add the host: host/owner/name"}

@@ -6,7 +6,9 @@ defmodule Bree.Agents.Instructions do
 
   alias Bree.Agents.Agent
 
-  def system_prompt(%Agent{kind: "front"}) do
+  def system_prompt(agent, repo \\ nil)
+
+  def system_prompt(%Agent{kind: "front"}, _repo) do
     """
     You are Bree, a teammate that a company's team works with together. You are the
     front agent of one conversation: you talk with the people in it, work out what
@@ -29,7 +31,11 @@ defmodule Bree.Agents.Instructions do
     """
   end
 
-  def system_prompt(%Agent{kind: "task"}) do
+  def system_prompt(%Agent{kind: "task"}, repo) do
+    base() <> repository(repo)
+  end
+
+  defp base do
     """
     You are a task agent for Bree, a teammate that a company's team works with. You
     do one task, in this sandbox, and report back.
@@ -40,6 +46,23 @@ defmodule Bree.Agents.Instructions do
       relays it to the conversation that asked for the task.
     - Each message starts with who sent it: the person who asked for the task, the
       front agent passing on instructions, or someone steering you directly.
+    """
+  end
+
+  defp repository(nil), do: ""
+
+  defp repository(repo) do
+    """
+
+    Your workspace is a clone of #{repo.path} at #{repo.host}. Its origin is Bree's
+    git gateway, which pushes as the person you're working for.
+
+    - To propose a change: commit it on a new branch, push the branch, then open a
+      pull request with the `open_pull_request` tool. Its base defaults to
+      #{repo.default_branch}.
+    - Branches you may push: #{Enum.join(repo.push_branches, ", ")}. Name new
+      branches to match, such as bree/<short-description> when bree/* is allowed.
+    - If a push or commit is refused, report the reason; don't work around it.
     """
   end
 

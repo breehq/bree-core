@@ -38,7 +38,8 @@ config :bree, Bree.Tools,
     Bree.Tools.Tasks.TaskStatus,
     Bree.Tools.Tasks.TaskEvents,
     Bree.Tools.Tasks.CancelTask,
-    Bree.Tools.Tasks.ListEnvironments
+    Bree.Tools.Tasks.ListEnvironments,
+    Bree.Tools.Git.OpenPullRequest
   ]
 
 # Configure Elixir's Logger

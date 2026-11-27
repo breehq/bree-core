@@ -58,6 +58,7 @@ defmodule BreeWeb.Router do
     post "/git/connections/:provider", GitController, :connect
     get "/git/repositories", GitController, :repositories
     post "/git/repositories", GitController, :add_repository
+    patch "/git/repositories", GitController, :update_repository
     get "/environments/:name/builds", BuildController, :index
     post "/environments/:name/builds", BuildController, :create
     get "/builds/:id", BuildController, :show
@@ -89,6 +90,8 @@ defmodule BreeWeb.Router do
   scope "/internal/v0", BreeWeb.Internal do
     pipe_through :api
     post "/credentials", CredentialController, :fetch
+    post "/git/authorize", GitGatewayController, :authorize
+    post "/git/report", GitGatewayController, :report
   end
 
   scope "/mcp", BreeWeb do

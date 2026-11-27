@@ -12,6 +12,7 @@ defmodule Bree.Git.Repository do
     field :external_id, :string
     field :path, :string
     field :default_branch, :string
+    field :push_branches, {:array, :string}, default: ["bree/*"]
     timestamps()
   end
 end

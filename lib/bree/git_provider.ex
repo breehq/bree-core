@@ -54,6 +54,21 @@ defmodule Bree.GitProvider do
   @callback fetch_credential(Bree.Git.Connection.t(), Bree.Git.Repository.t()) ::
               {:ok, credential} | {:error, String.t()}
 
+  @typedoc "Who a push or an API action acts as: a person, by their linked token, or Bree's own app."
+  @type acting :: {:user, String.t()} | :app
+
+  @doc "A credential for pushes to one repository, acting as `acting`."
+  @callback push_credential(Bree.Git.Connection.t(), Bree.Git.Repository.t(), acting) ::
+              {:ok, credential} | {:error, String.t()}
+
+  @doc "Opens a pull request (GitLab: a merge request) from `head` into `base`."
+  @callback open_pull_request(Bree.Git.Connection.t(), Bree.Git.Repository.t(), acting, %{
+              title: String.t(),
+              body: String.t(),
+              head: String.t(),
+              base: String.t()
+            }) :: {:ok, %{number: integer, url: String.t()}} | {:error, String.t()}
+
   @doc "The repository's URL for git's smart HTTP protocol."
   @callback clone_url(Bree.Git.Repository.t()) :: String.t()
 

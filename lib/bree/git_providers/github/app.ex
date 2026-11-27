@@ -273,6 +273,31 @@ defmodule Bree.GitProviders.GitHub.App do
     end
   end
 
+  @doc "A POST with a user or installation token."
+  def api_post(token, path, body) do
+    req()
+    |> Req.post(
+      url: api_url() <> path,
+      json: body,
+      headers: [authorization: "Bearer " <> token, accept: "application/vnd.github+json"]
+    )
+    |> case do
+      {:ok, %{status: s, body: body}} when s in [200, 201] ->
+        {:ok, body}
+
+      {:ok, %{status: s, body: body}} ->
+        {:error, "GitHub answered #{s}: #{message(body)}#{errors(body)}"}
+
+      {:error, e} ->
+        {:error, "couldn't reach GitHub: #{Exception.message(e)}"}
+    end
+  end
+
+  defp errors(%{"errors" => [_ | _] = errors}),
+    do: " (" <> Enum.map_join(errors, "; ", &(&1["message"] || inspect(&1))) <> ")"
+
+  defp errors(_), do: ""
+
   defp message(%{"message" => m}), do: m
   defp message(_), do: "no message"
 

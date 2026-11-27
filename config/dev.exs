@@ -121,6 +121,7 @@ config :bree, Bree.Runtimes, spec_file: Path.expand("../../substrate/.dev-sandbo
 
 config :bree, Bree.Agents.Provisioner,
   tool_gateway_url: "http://core.bree-dev.svc.cluster.local:80/mcp",
+  git_gateway_url: "http://bree-gitgw.bree-system.svc.cluster.local:80",
   tool_gateway_audience: "bree-core"
 
 # bree-egress proves itself with a projected service-account token, checked by
@@ -133,7 +134,8 @@ config :bree, Bree.Kube,
      end).(),
   ca_file: Path.join(dev_state, "core-identity/kube-ca.pem"),
   token_file: Path.join(dev_state, "core-identity/kube.token"),
-  egress_service_account: "system:serviceaccount:bree-system:bree-egress"
+  egress_service_account: "system:serviceaccount:bree-system:bree-egress",
+  gitgw_service_account: "system:serviceaccount:bree-system:bree-gitgw"
 
 # bree-builder, port-forwarded by bin/dev core.
 config :bree, Bree.Builder, url: "http://127.0.0.1:18447"

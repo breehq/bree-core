@@ -105,6 +105,43 @@ defmodule Bree.GitProviders.GitHub do
     end
   end
 
+  @impl true
+  def push_credential(_connection, _repo, {:user, token}),
+    do: {:ok, %{username: "x-access-token", token: token}}
+
+  def push_credential(%{external_id: installation}, %{external_id: repo_id}, :app) do
+    with {:ok, %{token: token}} <-
+           App.installation_token(String.to_integer(installation), %{"contents" => "write"},
+             repository_ids: [String.to_integer(repo_id)]
+           ) do
+      {:ok, %{username: "x-access-token", token: token}}
+    end
+  end
+
+  @impl true
+  def open_pull_request(connection, repo, acting, attrs) do
+    with {:ok, token} <- api_token(connection, repo, acting),
+         {:ok, %{"number" => number, "html_url" => url}} <-
+           App.api_post(token, "/repos/#{repo.path}/pulls", %{
+             title: attrs.title,
+             body: attrs.body,
+             head: attrs.head,
+             base: attrs.base
+           }) do
+      {:ok, %{number: number, url: url}}
+    end
+  end
+
+  defp api_token(_connection, _repo, {:user, token}), do: {:ok, token}
+
+  defp api_token(%{external_id: installation}, %{external_id: repo_id}, :app) do
+    with {:ok, %{token: token}} <-
+           App.installation_token(String.to_integer(installation), %{"pull_requests" => "write"},
+             repository_ids: [String.to_integer(repo_id)]
+           ),
+         do: {:ok, token}
+  end
+
   ## Webhooks
 
   @delivery ~r/^[0-9a-f-]{36}$/

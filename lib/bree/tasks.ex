@@ -30,6 +30,7 @@ defmodule Bree.Tasks do
 
   defp start(front, principal, changeset, env) do
     org = Repo.get!(Bree.Accounts.Organization, front.org_id)
+    build = env.build_id && Repo.get(Bree.Builds.Build, env.build_id)
 
     {:ok, task} =
       Repo.transact(fn ->
@@ -42,6 +43,9 @@ defmodule Bree.Tasks do
             conversation_id: front.conversation_id,
             agent_id: agent.id,
             environment_id: env.id,
+            repository_id: build && build.repository_id,
+            ref: build && build.repository_id && build.ref,
+            commit: build && build.repository_id && build.commit,
             requested_by_id: principal.id,
             status: "working"
           )
