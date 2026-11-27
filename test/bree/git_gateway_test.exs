@@ -217,7 +217,7 @@ defmodule Bree.GitGatewayTest do
   test "Bree's own work pushes with her app, for that repository alone", ctx do
     bree =
       Repo.with_org(ctx.org.id, fn ->
-        Repo.insert!(%Principal{org_id: ctx.org.id, kind: "agent", handle: "bree", name: "Bree"})
+        Repo.insert!(%Principal{org_id: ctx.org.id, kind: "bree", handle: "bree", name: "Bree"})
       end)
 
     acting_for(ctx, bree)

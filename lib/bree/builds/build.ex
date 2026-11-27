@@ -31,6 +31,4 @@ defmodule Bree.Builds.Build do
     field :finished_at, :utc_datetime_usec
     timestamps()
   end
-
-  def terminal?(%__MODULE__{status: s}), do: s in ["ready", "failed"]
 end

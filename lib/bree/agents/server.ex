@@ -79,6 +79,7 @@ defmodule Bree.Agents.Server do
   @impl true
   def handle_continue(:boot, state) do
     agent = Repo.get!(Agents.Agent, state.agent_id)
+    Logger.metadata(org_id: agent.org_id, agent_id: agent.id, actor: agent.actor_name)
     state = %{state | agent: agent, org: Repo.get!(Organization, agent.org_id)}
     state = if agent.status == "pending", do: provision(state), else: state
     {:noreply, %{state | run: Agents.open_run(agent.id)} |> follow() |> deliver()}
@@ -361,7 +362,13 @@ defmodule Bree.Agents.Server do
           false
       end
 
-    if opens?, do: %{state | run: Agents.start_run!(state.agent), restarted: false}, else: state
+    if opens? do
+      run = Agents.start_run!(state.agent)
+      Logger.info("run started", run_id: run.id)
+      %{state | run: run, restarted: false}
+    else
+      state
+    end
   end
 
   defp opens_run(_event, state), do: state
@@ -442,6 +449,7 @@ defmodule Bree.Agents.Server do
       end
 
     run = Agents.end_run!(run, status: status, stop_reason: stop_reason, error: error)
+    Logger.info("run #{status} (#{stop_reason || error})", run_id: run.id)
     Bree.Tasks.run_ended(state.agent, run)
     %{state | run: nil, restarted: false}
   end

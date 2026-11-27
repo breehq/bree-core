@@ -42,7 +42,7 @@ defmodule Bree.GitIdentityTest do
 
   test "a principal with no person has none until the provider's connection gives Bree one" do
     assert GitIdentity.for_principal(
-             %Principal{user_id: nil, kind: "agent"},
+             %Principal{user_id: nil, kind: "bree"},
              Bree.GitProviders.GitHub
            ) == nil
   end

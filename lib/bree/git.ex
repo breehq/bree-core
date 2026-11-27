@@ -220,7 +220,7 @@ defmodule Bree.Git do
   end
 
   @doc """
-  Who a push or API action of a turn acts as: its principal, a person by their
+  Who an agent's push or API action acts as: the person it acts for, by their
   linked token or Bree by her app. Never anyone else.
   """
   @spec acting_as(Bree.Accounts.Principal.t() | nil, module) ::
@@ -228,7 +228,7 @@ defmodule Bree.Git do
   def acting_as(nil, _provider),
     do: {:error, "no one has sent the agent work, so there is no one to act for"}
 
-  def acting_as(%{kind: "agent"}, _provider), do: {:ok, :app}
+  def acting_as(%{kind: "bree"}, _provider), do: {:ok, :app}
 
   def acting_as(%{user_id: user_id} = principal, provider) when is_binary(user_id) do
     case UserTokens.access(user_id, provider) do
@@ -244,8 +244,8 @@ defmodule Bree.Git do
     end
   end
 
-  def acting_as(_principal, provider),
-    do: {:error, "this turn's principal can't act at #{provider.id()}"}
+  def acting_as(principal, provider),
+    do: {:error, "#{principal.name} can't act at #{provider.id()}"}
 
   @doc """
   Whether the principal may read the repository: a person by their linked
@@ -292,7 +292,7 @@ defmodule Bree.Git do
     end)
   end
 
-  @doc "Opens a pull request in the task's repository, as the turn's principal."
+  @doc "Opens a pull request in the task's repository, as `principal`."
   def open_pull_request(%Bree.Tasks.Task{repository_id: id} = task, principal, attrs)
       when is_binary(id) do
     Repo.with_org(task.org_id, fn ->

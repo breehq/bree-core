@@ -1,13 +1,13 @@
 defmodule Bree.GitIdentity do
   @moduledoc """
-  Who a turn's commits are by (ADR 0017): the acting principal's identity at
+  Who an agent's commits are by (ADR 0017): the acting principal's identity at
   the repository's git provider, with the provider's address for linking
   commits to the account. A principal without one gets none, and the
   workspace refuses to commit rather than guess. The provider comes from the
   repository, never from a default.
 
   This is attribution, not authority: the git gateway authenticates every push
-  as the turn's principal.
+  as the person the agent acts for.
   """
   alias Bree.Accounts.Principal
   alias Bree.People

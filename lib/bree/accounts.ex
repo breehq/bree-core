@@ -3,7 +3,6 @@ defmodule Bree.Accounts do
 
   import Ecto.Query
   alias Bree.Repo
-  alias Bree.Scope
   alias Bree.Accounts.{Organization, Principal}
 
   def create_organization(attrs) do
@@ -17,22 +16,8 @@ defmodule Bree.Accounts do
     %Principal{org_id: org_id} |> Principal.changeset(attrs) |> Repo.insert()
   end
 
-  def get_principal!(%Scope{org: org}, id), do: Repo.get_by!(Principal, id: id, org_id: org.id)
-
   def get_principal_by_handle(%Organization{id: org_id}, handle),
     do: Repo.get_by(Principal, org_id: org_id, handle: handle)
-
-  @doc "Bree's own principal in the organization, for work she does autonomously."
-  def bree_principal!(%Organization{} = org) do
-    case get_principal_by_handle(org, "bree") do
-      nil ->
-        {:ok, p} = create_principal(org, %{kind: "bree", handle: "bree", name: "Bree"})
-        p
-
-      p ->
-        p
-    end
-  end
 
   @doc "A free handle in the organization based on `base`. `bree` is Bree's own."
   def unique_handle(org_id, base) do

@@ -7,9 +7,9 @@ Goal: a person talks to a **front agent** through the core's API. The front agen
 1. **App.** Phoenix, API only (`Bree` / `BreeWeb`). Postgres. UUIDv7 keys, `org_id` on every tenant table, enforced by Postgres ([ADR 0009](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0009-organizations-are-tenants.md)): composite foreign keys, and forced row-level security keyed to the scope each `Bree.Repo` call declares.
 2. **Domain.** Organizations, principals, conversations, messages, agents (`front` or `task`, one actor each), tasks, runs, agent events, audit events.
 3. **Substrate client.** `ateapi` over gRPC, stubs generated from the pinned proto. Creates, suspends and deletes actors, and writes each actor's egress policy.
-4. **Runner client.** HTTP to each runner through Substrate's router, with mTLS and the `ate-target-actor` header. Mints the short-lived EdDSA tokens the runner checks. A follower per agent long-polls `/v0/events`, stores the events and broadcasts them.
+4. **Runner client.** HTTP to each runner through Substrate's router, with mTLS and the `ate-target-actor` header. Mints the short-lived EdDSA tokens the runner checks. A follower per agent long-polls the runner's log (`/v1/log`), stores each entry and broadcasts it.
 5. **Agent coordinator.** One process per agent: sends each message as it arrives, steering work in progress (ACP v2), tracks runs from the agent's state, stops work on request, suspends the actor after a grace period. Every message carries its principal (ADR 0020).
-6. **Tool gateway (MCP).** Served by the core at `/mcp`. Callers authenticate with the actor JWT that Substrate's egress gateway injects; the core verifies it against Substrate's key set and maps the actor to its agent. Front-agent tools: `start_task`, `message_task`, `task_status`, `task_events`, `cancel_task`. Each call is checked and audited.
+6. **Tool gateway (MCP).** Served by the core at `/mcp`. Callers authenticate with the actor JWT that Substrate's egress gateway injects; the core verifies it against Substrate's key set and maps the actor to its agent. Front-agent tools: `list_repositories`, `list_tasks`, `start_task`, `message_task`, `task_status`, `task_events`, `stop_task`, `cancel_task`; task agents get `open_pull_request`. Each call is checked and audited.
 7. **Relay.** When a task's run ends, the core tells each conversation with a message in it, or the task's origin conversation, attributed to who sent it.
 8. **API and CLI.** Conversations, messages, tasks and their event streams under `/api/v0`, used by the `bree` CLI (`bree-cli`) with a signed-in user's token.
 
@@ -28,13 +28,13 @@ The core runs in Eldar's VM (`mix phx.server`); Substrate runs in kind.
 
 Postgres runs in Docker (`docker compose up -d`). The core connects as `bree`, a role without superuser or `BYPASSRLS`, created by `dev/postgres-init.sql` on a fresh volume. The core refuses to start as any other kind of role. Then, here: `mix phx.server`. A fresh database logs a setup code; from there the `bree` CLI does everything (see bree-cli's README).
 
-The sandbox spec comes from `bin/dev-deploy` in the substrate repo (`substrate/.dev-sandbox.json`). Each organization gets its own atespace and a front runtime for its front agents, and each of its environments (ADR 0014; a new organization has `default`) gets a template. Templates are named after the spec's digest, so targets with the same spec share one. bree-egress (`bin/dev egress` in the home repo) resolves model credentials from the core.
+The sandbox spec comes from `bin/dev-deploy` in the substrate repo (`substrate/.dev-sandbox.json`). Each organization gets its own atespace and a runtime for its front agents and generic workspaces, named after the spec's digest. Each build of a repository's environment gets a template and a warm tag, named after its image and runtime, so identical builds share them. bree-egress (`bin/dev egress` in the home repo) resolves model credentials from the core.
 
 ## Not in this slice
 
 Surfaces (Slack, GitHub, Linear), the web UI, approvals beyond allow and deny, workspace storage beyond the sandbox's own disk, Codex.
 
-## Status (2026-11-26)
+## Status (2026-11-27)
 
 Working end to end with real Claude Code agents on gVisor: a conversation's front agent answers through the API, delegates with `start_task` over MCP (authenticated by Substrate's actor JWT), the task agent works in its own sandbox, its result is relayed back and reported, a second person can open the task and steer it directly, and the front agent follows a task's live events when asked. Idle sandboxes suspend. Every action is audited with its principal.
 

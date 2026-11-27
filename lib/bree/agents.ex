@@ -43,8 +43,6 @@ defmodule Bree.Agents do
     "#{String.first(kind)}-#{suffix}"
   end
 
-  def get_agent!(org_id, id), do: Repo.get_by!(Agent, id: id, org_id: org_id)
-
   def update_agent!(%Agent{} = agent, attrs),
     do: agent |> Ecto.Changeset.change(attrs) |> Repo.update!()
 

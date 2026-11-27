@@ -6,7 +6,7 @@ defmodule Bree.LogFormatter do
   A message logged with `secret: true` is withheld: only the console sees it.
   """
 
-  @keys ~w(request_id org_id principal_id agent_id actor turn_id task_id environment build_id
+  @keys ~w(request_id org_id principal_id agent_id actor run_id task_id environment build_id
            tree template warm_tag image trace_id git_app provider event delivery)a
 
   def format(%{level: level, msg: msg, meta: meta}, _config) do
