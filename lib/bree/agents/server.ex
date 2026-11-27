@@ -273,7 +273,8 @@ defmodule Bree.Agents.Server do
     body = %{
       turn_id: turn.id,
       principal: %{id: principal.id, display_name: principal.name},
-      prompt: Instructions.frame(message.body, principal.name, message.source)
+      prompt: Instructions.frame(message.body, principal.name, message.source),
+      git: Bree.GitIdentity.for_principal(principal)
     }
 
     case Runner.start_turn(target(state), body) do
