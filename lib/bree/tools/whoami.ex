@@ -12,7 +12,7 @@ defmodule Bree.Tools.Whoami do
   def input_schema, do: %{"type" => "object", "properties" => %{}}
 
   @impl true
-  def available?(_agent), do: true
+  def agents, do: [:front, :task]
 
   @impl true
   def call(ctx, _args), do: {:ok, %{kind: ctx.agent.kind, id: ctx.agent.id}}

@@ -34,7 +34,7 @@ defmodule Bree.Tools.Tasks.StartTask do
     }
 
   @impl true
-  def available?(agent), do: T.front?(agent)
+  def agents, do: [:front]
 
   @impl true
   def call(ctx, %{"title" => title, "instructions" => instructions} = args) do

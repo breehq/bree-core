@@ -4,8 +4,6 @@ defmodule Bree.Tools.Tasks do
   alias Bree.Tasks
   alias Bree.Tools.Context
 
-  def front?(agent), do: agent.kind == "front"
-
   @doc "The turn's principal: task tools act for the person whose turn is running."
   def principal(%Context{principal: nil}),
     do: {:error, "no turn is running, so there is no one to act for"}

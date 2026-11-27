@@ -21,7 +21,7 @@ defmodule Bree.Tools.Tasks.TaskEvents do
     }
 
   @impl true
-  def available?(agent), do: T.front?(agent)
+  def agents, do: [:front]
 
   @impl true
   def call(ctx, %{"task_id" => id} = args) do

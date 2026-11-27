@@ -16,7 +16,7 @@ defmodule Bree.Tools.Tasks.TaskStatus do
     do: %{"type" => "object", "properties" => %{"task_id" => %{"type" => "string"}}}
 
   @impl true
-  def available?(agent), do: T.front?(agent)
+  def agents, do: [:front]
 
   @impl true
   def call(ctx, %{"task_id" => id}) do

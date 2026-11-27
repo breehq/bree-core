@@ -29,8 +29,7 @@ defmodule Bree.Tools.Git.OpenPullRequest do
     }
 
   @impl true
-  def available?(%{kind: "task"} = agent), do: Bree.Agents.Provisioner.repository(agent) != nil
-  def available?(_agent), do: false
+  def agents, do: [:task]
 
   @impl true
   def call(%{principal: nil}, _args), do: {:error, "pull requests are opened only during a turn"}

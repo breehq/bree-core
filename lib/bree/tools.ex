@@ -12,7 +12,7 @@ defmodule Bree.Tools do
   def registry, do: :bree |> Application.get_env(__MODULE__, []) |> Keyword.get(:tools, [])
 
   @doc "The tools available to the calling agent."
-  def list(%Context{agent: agent}), do: Enum.filter(registry(), & &1.available?(agent))
+  def list(%Context{} = ctx), do: Enum.filter(registry(), &Bree.Tools.Tool.offered?(&1, ctx))
 
   @doc """
   Validates the arguments, calls the tool and audits the call. Returns `{:ok, text_or_map}`,
@@ -23,8 +23,13 @@ defmodule Bree.Tools do
   def call(%Context{} = ctx, name, args) do
     result =
       case Enum.find(list(ctx), &(&1.name() == name)) do
-        nil -> {:error, :unknown_tool}
-        tool -> with :ok <- validate(tool.input_schema(), args), do: run(tool, ctx, args)
+        nil ->
+          {:error, :unknown_tool}
+
+        tool ->
+          with :ok <- validate(tool.input_schema(), args),
+               :ok <- Bree.Tools.Policy.check(ctx, name, args),
+               do: run(tool, ctx, args)
       end
 
     audit(ctx, name, result)

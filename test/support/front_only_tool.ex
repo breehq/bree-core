@@ -17,7 +17,7 @@ defmodule Bree.TestTools.FrontOnly do
     }
 
   @impl true
-  def available?(agent), do: agent.kind == "front"
+  def agents, do: [:front]
 
   @impl true
   def call(_ctx, %{"title" => "fail"}), do: {:error, "it failed"}

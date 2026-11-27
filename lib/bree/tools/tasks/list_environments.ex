@@ -1,7 +1,6 @@
 defmodule Bree.Tools.Tasks.ListEnvironments do
   @moduledoc false
   @behaviour Bree.Tools.Tool
-  alias Bree.Tools.Tasks, as: T
 
   @impl true
   def name, do: "list_environments"
@@ -16,7 +15,7 @@ defmodule Bree.Tools.Tasks.ListEnvironments do
   def input_schema, do: %{"type" => "object", "properties" => %{}}
 
   @impl true
-  def available?(agent), do: T.front?(agent)
+  def agents, do: [:front]
 
   @impl true
   def call(ctx, _args) do

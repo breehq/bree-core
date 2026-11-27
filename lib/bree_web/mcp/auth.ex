@@ -18,10 +18,16 @@ defmodule BreeWeb.MCP.Auth do
     with {:ok, token} <- bearer(conn),
          {:ok, identity} <- Bree.ActorAuth.verify(token),
          {:ok, {agent, org}} <- lookup(identity) do
+      {principal, repository} =
+        Bree.Repo.with_org(org.id, fn ->
+          {turn_principal(agent), Bree.Agents.Provisioner.repository(agent)}
+        end)
+
       assign(conn, :tool_context, %Context{
         agent: agent,
         org: org,
-        principal: Bree.Repo.with_org(org.id, fn -> turn_principal(agent) end)
+        principal: principal,
+        repository: repository
       })
     else
       {:error, reason} ->
