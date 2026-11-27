@@ -65,7 +65,10 @@ defmodule Bree.Tools.Tasks.StartTask do
         new: args["new"] == true
       }
 
-      case Bree.Tasks.start(ctx.agent, principal, attrs) do
+      case Bree.Tasks.start(principal, attrs,
+             conversation_id: ctx.agent.conversation_id,
+             agent: ctx.agent
+           ) do
         {:ok, task} ->
           {:ok, %{task_id: task.id, title: task.title, status: task.status}}
 

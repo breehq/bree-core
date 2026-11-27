@@ -20,7 +20,7 @@ defmodule BreeWeb.MCP.Auth do
          {:ok, {agent, org}} <- lookup(identity) do
       {principal, repository} =
         Bree.Repo.with_org(org.id, fn ->
-          {turn_principal(agent), Bree.Agents.Provisioner.repository(agent)}
+          {Bree.Agents.acting_principal(agent.id), Bree.Agents.Provisioner.repository(agent)}
         end)
 
       assign(conn, :tool_context, %Context{
@@ -38,14 +38,6 @@ defmodule BreeWeb.MCP.Auth do
         |> put_resp_content_type("application/json")
         |> send_resp(401, Jason.encode!(BreeWeb.MCP.error(nil, -32001, "unauthorized")))
         |> halt()
-    end
-  end
-
-  # Tools act as the principal of the agent's running turn; outside a turn there is none.
-  defp turn_principal(agent) do
-    case Bree.Agents.running_turn(agent.id) do
-      nil -> nil
-      turn -> Bree.Repo.get(Bree.Accounts.Principal, turn.principal_id)
     end
   end
 

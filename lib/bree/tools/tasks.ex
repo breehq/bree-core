@@ -4,13 +4,13 @@ defmodule Bree.Tools.Tasks do
   alias Bree.Tasks
   alias Bree.Tools.Context
 
-  @doc "The turn's principal: task tools act for the person whose turn is running."
+  @doc "Task tools act for the person the agent acts for: the sender of its latest message."
   def principal(%Context{principal: nil}),
-    do: {:error, "no turn is running, so there is no one to act for"}
+    do: {:error, "no one has sent you work, so there is no one to act for"}
 
   def principal(%Context{principal: p}), do: {:ok, p}
 
-  @doc "A task the turn's principal can see from the calling front agent's conversation."
+  @doc "A task that person can see from the calling front agent's conversation."
   def fetch(%Context{agent: agent, org: org} = ctx, id) do
     with {:ok, principal} <- principal(ctx),
          {:ok, task} <- Tasks.get(org.id, id),

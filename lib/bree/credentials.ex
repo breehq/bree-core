@@ -3,7 +3,7 @@ defmodule Bree.Credentials do
   Resolves a credential for an actor's outbound request, for bree-egress
   (ADR 0006, 0012). The URI names the organization; the actor must be a live
   agent of that organization, allowed that secret. Every answer is audited
-  against the agent's running turn.
+  against the person the agent acts for.
   """
   require Logger
   alias Bree.{Agents, Audit, Repo, Secrets}
@@ -30,7 +30,7 @@ defmodule Bree.Credentials do
   def resolve(_, _), do: {:error, :invalid}
 
   defp decide(agent, org, org_id, name) do
-    turn = Agents.running_turn(agent.id)
+    principal = Agents.acting_principal(agent.id)
 
     outcome =
       cond do
@@ -40,7 +40,7 @@ defmodule Bree.Credentials do
       end
 
     Audit.record!(org.id, "credential.resolved",
-      principal_id: turn && turn.principal_id,
+      principal_id: principal && principal.id,
       agent_id: agent.id,
       outcome: if(match?({:ok, _}, outcome), do: "ok", else: "denied"),
       data: %{secret: name, requested_org: org_id, reason: elem_reason(outcome)}

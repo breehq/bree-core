@@ -10,8 +10,9 @@ defmodule Bree.Tools.Tasks.MessageTask do
   def description,
     do:
       "Sends a message to a task's agent: to change or add to what it's doing, or to " <>
-        "continue a finished task with its context. It runs after the task agent's current " <>
-        "turn ends, and its outcome is reported to this conversation."
+        "continue a finished task with its context. It reaches the agent at once and steers " <>
+        "the work in progress, if any. When the agent's work ends, the outcome is reported " <>
+        "to this conversation."
 
   @impl true
   def input_schema,
@@ -29,7 +30,7 @@ defmodule Bree.Tools.Tasks.MessageTask do
     with {:ok, principal} <- T.principal(ctx),
          {:ok, task} <- T.fetch(ctx, id) do
       case Bree.Tasks.message(task, principal, message, "front_agent", ctx.agent.conversation_id) do
-        {:ok, %{turn: turn}} -> {:ok, %{task_id: task.id, queued_turn: turn.id}}
+        {:ok, message} -> {:ok, %{task_id: task.id, message_id: message.id}}
         {:error, :cancelled} -> {:error, "the task was cancelled"}
         {:error, e} -> {:error, T.errors(e)}
       end

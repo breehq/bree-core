@@ -7,7 +7,10 @@ defmodule Bree.Tools.Tasks.CancelTask do
   def name, do: "cancel_task"
 
   @impl true
-  def description, do: "Cancels a task: stops its running turn and drops anything queued."
+  def description,
+    do:
+      "Cancels a task: stops its work and closes it. To stop the work but keep the task, " <>
+        "use stop_task."
 
   @impl true
   def input_schema,

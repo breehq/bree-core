@@ -9,39 +9,33 @@ defmodule Bree.Runner.HTTP do
   @token_ttl 120
 
   @impl true
-  def info(t), do: request(t, :get, "/v0/info")
+  def info(t), do: request(t, :get, "/v1/info")
 
   @impl true
   def put_session(t, body),
-    do: request(t, :put, "/v0/session", json: body, receive_timeout: 120_000)
+    do: request(t, :put, "/v1/session", json: body, receive_timeout: 120_000)
 
   @impl true
-  def start_turn(t, body), do: request(t, :post, "/v0/turns", json: body)
+  def send_acp(t, message),
+    do: request(t, :post, "/v1/acp", json: message, receive_timeout: 120_000)
 
   @impl true
-  def cancel_turn(t, turn_id), do: request(t, :post, "/v0/turns/#{URI.encode(turn_id)}/cancel")
+  def put_git(t, identity), do: request(t, :put, "/v1/git", json: identity)
 
   @impl true
   def start_services(t, services),
-    do: request(t, :post, "/v0/services", json: %{services: services}, receive_timeout: 180_000)
+    do: request(t, :post, "/v1/services", json: %{services: services}, receive_timeout: 180_000)
 
   @impl true
   def exec(t, body),
     do:
-      request(t, :post, "/v0/exec",
+      request(t, :post, "/v1/exec",
         json: body,
         receive_timeout: (Map.get(body, :timeout_s, 600) + 30) * 1000
       )
 
   @impl true
-  def answer_permission(t, request_id, option_id),
-    do:
-      request(t, :post, "/v0/permissions/#{URI.encode(request_id)}",
-        json: %{option_id: option_id}
-      )
-
-  @impl true
-  def stream_events(t, after_seq, wait, fun) do
+  def stream_log(t, after_seq, wait, fun) do
     into = fn {:data, data}, {req, resp} ->
       buffer = Req.Response.get_private(resp, :ndjson, "") <> data
       {lines, [rest]} = buffer |> String.split("\n") |> Enum.split(-1)
@@ -49,7 +43,7 @@ defmodule Bree.Runner.HTTP do
       {:cont, {req, Req.Response.put_private(resp, :ndjson, rest)}}
     end
 
-    case request(t, :get, "/v0/events",
+    case request(t, :get, "/v1/log",
            params: [after: after_seq, wait: wait],
            receive_timeout: (wait + 15) * 1000,
            into: into

@@ -2,7 +2,7 @@ defmodule BreeWeb.Api.JSON do
   @moduledoc "How API resources are rendered."
 
   alias Bree.Accounts.{Organization, Principal}
-  alias Bree.Agents.{Agent, Event, Turn}
+  alias Bree.Agents.{Agent, Event, Run}
   alias Bree.Auth.UserSession
   alias Bree.Invitations.Invitation
   alias Bree.People.User
@@ -41,14 +41,26 @@ defmodule BreeWeb.Api.JSON do
       created_at: t.inserted_at
     }
 
-  def render(%Turn{} = t),
-    do: Map.take(t, [:id, :agent_id, :status, :stop_reason, :error, :started_at, :completed_at])
+  def render(%Run{} = r),
+    do: Map.take(r, [:id, :agent_id, :status, :stop_reason, :error, :started_at, :ended_at])
 
   def render(%Message{} = m),
-    do: Map.take(m, [:id, :agent_id, :principal_id, :source, :body, :inserted_at])
+    do:
+      Map.take(m, [
+        :id,
+        :agent_id,
+        :conversation_id,
+        :principal_id,
+        :source,
+        :body,
+        :status,
+        :run_id,
+        :error,
+        :inserted_at
+      ])
 
   def render(%Event{} = e),
-    do: %{seq: e.seq, type: e.type, turn_id: e.turn_id, at: e.inserted_at, event: e.payload}
+    do: %{seq: e.seq, type: e.type, run_id: e.run_id, at: e.inserted_at, event: e.payload}
 
   def render(%User{} = u), do: %{id: u.id, name: u.name}
 

@@ -1,8 +1,9 @@
 defmodule Bree.Agents.Server do
   @moduledoc """
-  The turn coordinator for one agent. It provisions the agent's actor, runs queued
-  turns one at a time, follows the runner's event log while a turn runs, answers
-  permission requests from policy, and suspends the actor once the agent is idle.
+  The coordinator for one agent (ADR 0020). It provisions the agent's actor,
+  sends each message to the harness as it arrives, follows the runner's log,
+  tracks runs from the agent's state, answers the harness's requests from
+  policy, and suspends the actor once the agent has nothing to do.
 
   Started on demand and stops after suspending; `Bree.Agents.Sweeper` restarts any
   agent that has work but no server.
@@ -35,8 +36,9 @@ defmodule Bree.Agents.Server do
     with {:ok, pid} <- ensure_started(agent), do: GenServer.cast(pid, :kick)
   end
 
-  def cancel(%{id: _, org_id: _} = agent, turn_id) do
-    with {:ok, pid} <- ensure_started(agent), do: GenServer.call(pid, {:cancel, turn_id})
+  @doc "Stops the agent's work in progress with ACP `session/cancel`."
+  def stop(%{id: _, org_id: _} = agent) do
+    with {:ok, pid} <- ensure_started(agent), do: GenServer.call(pid, :stop, 60_000)
   end
 
   def whereis(agent_id) do
@@ -66,7 +68,8 @@ defmodule Bree.Agents.Server do
        agent_id: agent_id,
        agent: nil,
        org: nil,
-       running: nil,
+       run: nil,
+       restarted: false,
        follower: nil,
        idle: nil,
        unreachable_since: nil
@@ -78,68 +81,57 @@ defmodule Bree.Agents.Server do
     agent = Repo.get!(Agents.Agent, state.agent_id)
     state = %{state | agent: agent, org: Repo.get!(Organization, agent.org_id)}
     state = if agent.status == "pending", do: provision(state), else: state
-
-    state =
-      case Agents.running_turn(agent.id) do
-        nil -> state
-        turn -> follow(%{state | running: turn})
-      end
-
-    {:noreply, start_next(state)}
+    {:noreply, %{state | run: Agents.open_run(agent.id)} |> follow() |> deliver()}
   end
 
   @impl true
-  def handle_cast(:kick, state), do: {:noreply, start_next(state)}
+  def handle_cast(:kick, state), do: {:noreply, deliver(state)}
 
   @impl true
-  def handle_call({:cancel, turn_id}, _from, state) do
-    turn = Agents.get_turn!(state.agent, turn_id)
+  def handle_call(:stop, _from, %{agent: %{status: "ready"}} = state) do
+    cancel = %{
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: %{sessionId: state.agent.acp_session_id}
+    }
 
     reply =
-      case turn.status do
-        "queued" ->
-          Agents.update_turn!(turn, status: "cancelled", completed_at: now())
-          :ok
-
-        "running" ->
-          case Runner.cancel_turn(target(state), turn.id) do
-            {:ok, _} -> :ok
-            {:error, e} -> {:error, e.message}
-          end
-
-        _ ->
-          {:error, "the turn has already ended"}
+      case Runner.send_acp(target(state), cancel) do
+        {:ok, _} -> :ok
+        {:error, e} -> {:error, e.message}
       end
 
     {:reply, reply, state}
   end
 
+  def handle_call(:stop, _from, state), do: {:reply, :ok, state}
+
   @impl true
-  def handle_info(:kick, state), do: {:noreply, start_next(state)}
+  def handle_info(:kick, state), do: {:noreply, deliver(state)}
 
   def handle_info(:provision, %{agent: %{status: "pending"}} = state),
-    do: {:noreply, state |> provision() |> start_next()}
+    do: {:noreply, state |> provision() |> follow() |> deliver()}
 
   def handle_info(:provision, state), do: {:noreply, state}
 
   def handle_info({:runner_event, event}, state) do
-    Agents.store_event!(state.agent, event)
-    {:noreply, handle_event(event, state)}
+    state = opens_run(event, state)
+    Agents.store_event!(state.agent, event, state.run && state.run.id)
+    {:noreply, state |> handle_event(event) |> settle()}
   end
 
-  def handle_info(:idle, %{running: nil} = state) do
-    if Agents.has_queued_or_running?(state.agent.id) do
-      {:noreply, start_next(%{state | idle: nil})}
+  def handle_info(:idle, state) do
+    if Agents.busy?(state.agent.id) do
+      {:noreply, %{state | idle: nil}}
     else
+      state = stop_following(state)
       suspend(state)
       {:stop, :normal, state}
     end
   end
 
-  def handle_info(:idle, state), do: {:noreply, %{state | idle: nil}}
-
   def handle_info({:EXIT, pid, reason}, %{follower: pid} = state) do
-    Logger.warning("event follower for #{state.agent.actor_name} exited: #{inspect(reason)}")
+    Logger.warning("log follower for #{state.agent.actor_name} exited: #{inspect(reason)}")
     {:noreply, follow(%{state | follower: nil})}
   end
 
@@ -179,15 +171,23 @@ defmodule Bree.Agents.Server do
       with {:ok, rules, session} <- Provisioner.plan(agent),
            :ok <- create_actor(org.atespace, agent.actor_name, source),
            {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
-           {:ok, _} <- put_session(target, session, now_ms() + provision_wait_ms()),
+           {:ok, info} <- put_session(target, session, now_ms() + provision_wait_ms()),
            :ok <- checkout(target, agent) do
-        :ok
+        {:ok, info["acp_session_id"]}
       end
 
     case result do
-      :ok ->
+      {:ok, session_id} ->
         Audit.record!(org.id, "agent.provisioned", agent_id: agent.id, subject: agent)
-        %{state | agent: Agents.update_agent!(agent, status: "ready", last_error: nil)}
+
+        agent =
+          Agents.update_agent!(agent,
+            status: "ready",
+            last_error: nil,
+            acp_session_id: session_id
+          )
+
+        %{state | agent: agent}
 
       {:error, error} ->
         provision_failed(state, error_message(error))
@@ -264,72 +264,54 @@ defmodule Bree.Agents.Server do
     end
   end
 
-  ## Turns
+  ## Messages
 
-  defp start_next(%{running: nil, agent: %{status: "failed"} = agent} = state) do
-    case Agents.next_queued_turn(agent.id) do
-      nil ->
-        schedule_idle(state)
-
-      turn ->
-        turn =
-          Agents.update_turn!(turn,
-            status: "failed",
-            error: "the agent's sandbox could not be set up: #{agent.last_error}",
-            completed_at: now()
-          )
-
-        Bree.Tasks.turn_ended(agent, turn)
-        start_next(state)
+  defp deliver(%{agent: %{status: "failed"} = agent} = state) do
+    for message <- Agents.queued_messages(agent.id) do
+      message
+      |> Agents.update_message!(
+        status: "failed",
+        error: "the agent's sandbox could not be set up: #{agent.last_error}"
+      )
+      |> then(&Bree.Tasks.message_failed(agent, &1))
     end
+
+    settle(state)
   end
 
-  defp start_next(%{running: nil, agent: %{status: "ready"}} = state) do
-    case Agents.next_queued_turn(state.agent.id) do
-      nil -> schedule_idle(state)
-      turn -> start_turn(turn, cancel_idle(state))
-    end
+  defp deliver(%{agent: %{status: "ready"}} = state) do
+    state = cancel_idle(state)
+
+    Enum.reduce_while(Agents.queued_messages(state.agent.id), state, fn message, state ->
+      case send_message(message, state) do
+        {:ok, state} -> {:cont, state}
+        {:retry, state} -> {:halt, state}
+      end
+    end)
+    |> settle()
   end
 
-  defp start_next(state), do: state
+  defp deliver(state), do: state
 
-  # Commits are by the turn's principal at the task's repository's provider; without one, git refuses to commit.
-  defp put_git(body, %{kind: "task"} = agent, principal) do
-    task = Repo.get_by(Bree.Tasks.Task, agent_id: agent.id)
+  defp send_message(message, state) do
+    principal = Repo.get!(Principal, message.principal_id)
 
-    case task && Bree.Git.Gateway.turn_identity(task, principal) do
-      %{name: _, email: _} = identity -> Map.put(body, :git, identity)
-      _ -> body
-    end
-  end
-
-  defp put_git(body, _agent, _principal), do: body
-
-  defp start_turn(turn, state) do
-    message = Agents.message_for(turn)
-    principal = Repo.get!(Principal, turn.principal_id)
-
-    body =
-      %{
-        turn_id: turn.id,
-        principal: %{id: principal.id, display_name: principal.name},
-        prompt: Instructions.frame(message.body, principal.name, message.source)
+    prompt = %{
+      jsonrpc: "2.0",
+      id: message.id,
+      method: "session/prompt",
+      params: %{
+        sessionId: state.agent.acp_session_id,
+        prompt: Instructions.frame(message.body, principal.name, message.source),
+        idempotencyKey: message.id
       }
-      |> put_git(state.agent, principal)
+    }
 
-    case Runner.start_turn(target(state), body) do
-      {:ok, %{"state" => "running"}} ->
-        turn = Agents.update_turn!(turn, status: "running", started_at: now())
-        follow(%{state | running: turn, unreachable_since: nil})
-
-      {:ok, %{"state" => _ended}} ->
-        follow(%{state | running: turn, unreachable_since: nil})
-
-      {:error, %{error: "busy", message: message}} ->
-        Logger.warning("#{state.agent.actor_name} is busy: #{message}; retrying")
-        Process.send_after(self(), :kick, 2_000)
-        state
-
+    with {:ok, _} <- put_git(state, principal),
+         {:ok, _} <- Runner.send_acp(target(state), prompt) do
+      Agents.update_message!(message, status: "sent", sent_at: now())
+      {:ok, %{state | unreachable_since: nil}}
+    else
       # Waking needs a worker with room; one frees up when another agent goes idle.
       {:error, %{status: status} = e} when status in [nil, 502, 503, 504] ->
         since = state.unreachable_since || now_ms()
@@ -337,63 +319,169 @@ defmodule Bree.Agents.Server do
         if now_ms() - since < provision_wait_ms() do
           Logger.warning("#{state.agent.actor_name} is unreachable (#{e.message}); retrying")
           Process.send_after(self(), :kick, 2_000)
-          %{state | unreachable_since: since}
+          {:retry, %{state | unreachable_since: since}}
         else
-          fail_turn(turn, "the agent's sandbox stayed unreachable: #{e.message}", state)
+          failed(message, "the agent's sandbox stayed unreachable: #{e.message}", state)
+          {:ok, %{state | unreachable_since: nil}}
         end
 
       {:error, e} ->
-        fail_turn(turn, e.message, state)
+        failed(message, e.message, state)
+        {:ok, state}
     end
   end
 
-  defp fail_turn(turn, error, state) do
-    turn = Agents.update_turn!(turn, status: "failed", error: error, completed_at: now())
-    Bree.Tasks.turn_ended(state.agent, turn)
-    start_next(%{state | unreachable_since: nil})
+  defp failed(message, error, state) do
+    message = Agents.update_message!(message, status: "failed", error: error)
+    Bree.Tasks.message_failed(state.agent, message)
   end
 
-  defp handle_event(%{"type" => "permission_request"} = event, state) do
-    {decision, option_id} = Policy.permission(state.agent, event["acp"])
+  # Commits are by the person the agent acts for, at the task's repository's provider; without one, git refuses to commit.
+  defp put_git(%{agent: %{kind: "task"} = agent} = state, principal) do
+    task = Repo.get_by(Bree.Tasks.Task, agent_id: agent.id)
+    Runner.put_git(target(state), task && Bree.Git.Gateway.commit_identity(task, principal))
+  end
+
+  defp put_git(_state, _principal), do: {:ok, %{}}
+
+  ## The log
+
+  # A run opens when the agent leaves idle, or takes in a message while idle.
+  defp opens_run(event, %{run: nil} = state) do
+    opens? =
+      case {Agents.update_of(event), event} do
+        {%{"sessionUpdate" => "state_update", "state" => s}, _}
+        when s in ["running", "requires_action"] ->
+          true
+
+        {nil, %{"type" => "acp", "message" => %{"id" => id, "result" => %{"messageId" => _}}}} ->
+          match?(%{status: "sent"}, Agents.get_message(state.agent.id, to_string(id)))
+
+        _ ->
+          false
+      end
+
+    if opens?, do: %{state | run: Agents.start_run!(state.agent), restarted: false}, else: state
+  end
+
+  defp opens_run(_event, state), do: state
+
+  defp handle_event(state, %{"type" => "acp", "from" => from, "message" => message} = event)
+       when from in ["agent", "runner"] do
+    case {message, Agents.update_of(event)} do
+      {_, %{"sessionUpdate" => "state_update", "state" => "idle"} = update} ->
+        end_run(state, update)
+
+      {%{"id" => id, "method" => "session/request_permission", "params" => params}, _}
+      when from == "agent" ->
+        permission(state, id, params)
+
+      {%{"id" => id, "method" => method}, _} when from == "agent" ->
+        answer(state, %{
+          jsonrpc: "2.0",
+          id: id,
+          error: %{code: -32601, message: "Bree doesn't support #{method}"}
+        })
+
+      {%{"id" => id} = response, _} when not is_map_key(response, "method") ->
+        answered(state, to_string(id), response)
+
+      _ ->
+        state
+    end
+  end
+
+  defp handle_event(state, %{"type" => "harness_started", "resumed" => true}),
+    do: %{state | restarted: state.run != nil}
+
+  defp handle_event(state, _event), do: state
+
+  defp answered(state, id, response) do
+    case Agents.get_message(state.agent.id, id) do
+      %{status: "sent"} = message ->
+        case response do
+          %{"result" => %{"messageId" => acp_id}} ->
+            Agents.update_message!(message,
+              status: "inserted",
+              acp_message_id: acp_id,
+              run_id: state.run && state.run.id
+            )
+
+          %{"error" => %{"code" => -32800}} ->
+            Agents.update_message!(message, status: "cancelled")
+
+          %{"error" => error} ->
+            failed(message, error["message"] || inspect(error), state)
+        end
+
+        state
+
+      _ ->
+        state
+    end
+  end
+
+  defp end_run(%{run: nil} = state, _update), do: state
+
+  defp end_run(%{run: run} = state, update) do
+    stop_reason = update["stopReason"]
+
+    {status, error} =
+      cond do
+        stop_reason == "cancelled" ->
+          {"cancelled", nil}
+
+        stop_reason == "error" ->
+          {"failed", get_in(update, ["error", "message"]) || "the agent failed"}
+
+        stop_reason == nil and state.restarted ->
+          {"failed", "the agent's harness restarted during the work"}
+
+        true ->
+          {"completed", nil}
+      end
+
+    run = Agents.end_run!(run, status: status, stop_reason: stop_reason, error: error)
+    Bree.Tasks.run_ended(state.agent, run)
+    %{state | run: nil, restarted: false}
+  end
+
+  defp permission(state, id, params) do
+    {decision, option_id} = Policy.permission(state.agent, params)
+    principal = Agents.acting_principal(state.agent.id)
 
     Audit.record!(state.agent.org_id, "permission.decided",
-      principal_id: state.running && state.running.principal_id,
+      principal_id: principal && principal.id,
       agent_id: state.agent.id,
       outcome: Atom.to_string(decision),
-      data: %{request: get_in(event, ["acp", "toolCall", "title"]), option: option_id}
+      data: %{request: params["title"], option: option_id}
     )
 
-    case Runner.answer_permission(target(state), event["request_id"], option_id) do
+    outcome =
+      if option_id,
+        do: %{outcome: "selected", optionId: option_id},
+        else: %{outcome: "cancelled"}
+
+    answer(state, %{jsonrpc: "2.0", id: id, result: %{outcome: outcome}})
+  end
+
+  defp answer(state, response) do
+    case Runner.send_acp(target(state), response) do
       {:ok, _} -> :ok
-      {:error, e} -> Logger.warning("answering a permission request failed: #{e.message}")
+      {:error, e} -> Logger.warning("answering the harness failed: #{e.message}")
     end
 
     state
   end
 
-  defp handle_event(
-         %{"type" => type, "turn_id" => turn_id} = event,
-         %{running: %{id: turn_id}} = state
-       )
-       when type in ["turn_completed", "turn_failed"] do
-    turn =
-      Agents.update_turn!(state.running,
-        status: if(type == "turn_completed", do: "completed", else: "failed"),
-        stop_reason: event["stop_reason"],
-        error: event["error"],
-        completed_at: now()
-      )
-
-    Bree.Tasks.turn_ended(state.agent, turn)
-    state = stop_following(%{state | running: nil})
-    start_next(state)
+  # Suspend once there's nothing in flight.
+  defp settle(state) do
+    if Agents.busy?(state.agent.id), do: cancel_idle(state), else: schedule_idle(state)
   end
 
-  defp handle_event(_event, state), do: state
+  ## Following the log
 
-  ## Following the event log
-
-  defp follow(%{follower: nil} = state) do
+  defp follow(%{follower: nil, agent: %{status: "ready"}} = state) do
     server = self()
     target = target(state)
     cursor = Repo.get!(Agents.Agent, state.agent.id).event_cursor
@@ -406,7 +494,7 @@ defmodule Bree.Agents.Server do
     Process.put(:cursor, cursor)
 
     result =
-      Runner.stream_events(target, cursor, @poll_wait, fn event ->
+      Runner.stream_log(target, cursor, @poll_wait, fn event ->
         Process.put(:cursor, event["seq"])
         send(server, {:runner_event, event})
       end)

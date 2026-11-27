@@ -74,8 +74,11 @@ defmodule BreeWeb.Router do
     post "/conversations/:id/messages", ConversationController, :message
     get "/conversations/:id/events", ConversationController, :events
 
+    get "/tasks", TaskController, :index
+    post "/tasks", TaskController, :create
     get "/tasks/:id", TaskController, :show
     post "/tasks/:id/messages", TaskController, :message
+    post "/tasks/:id/stop", TaskController, :stop
     post "/tasks/:id/cancel", TaskController, :cancel
     get "/tasks/:id/events", TaskController, :events
   end

@@ -39,6 +39,7 @@ config :bree, Bree.Tools,
     Bree.Tools.Tasks.MessageTask,
     Bree.Tools.Tasks.TaskStatus,
     Bree.Tools.Tasks.TaskEvents,
+    Bree.Tools.Tasks.StopTask,
     Bree.Tools.Tasks.CancelTask,
     Bree.Tools.Git.OpenPullRequest
   ]

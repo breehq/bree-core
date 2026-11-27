@@ -9,7 +9,7 @@ defmodule Bree.Tools.Tasks.TaskEvents do
   @impl true
   def description,
     do:
-      "What a task agent has been doing: its messages, tool calls and turns, after `cursor`. " <>
+      "What a task agent has been doing: its messages, tool calls and runs, after `cursor`. " <>
         "Pass the returned cursor next time to see only what's new."
 
   @impl true

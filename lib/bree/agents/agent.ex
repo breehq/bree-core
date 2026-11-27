@@ -1,7 +1,7 @@
 defmodule Bree.Agents.Agent do
   @moduledoc """
   One agent session: a harness in one Substrate actor. A conversation has one
-  `front` agent; each task has one `task` agent.
+  `front` agent; each task has one `task` agent, which has no conversation.
   """
   use Bree.Schema
 
@@ -17,6 +17,7 @@ defmodule Bree.Agents.Agent do
     field :status, :string
     field :last_error, :string
     field :event_cursor, :integer, default: 0
+    field :acp_session_id, :string
     timestamps()
   end
 

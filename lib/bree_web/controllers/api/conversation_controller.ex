@@ -27,9 +27,8 @@ defmodule BreeWeb.Api.ConversationController do
 
   def message(conn, %{"id" => id} = params) do
     with {:ok, c} <- fetch(conn, id),
-         {:ok, %{message: m, turn: t}} <-
-           Conversations.say(conn.assigns.scope, c, params["body"] || "") do
-      conn |> put_status(202) |> json(%{message: JSON.render(m), turn: JSON.render(t)})
+         {:ok, m} <- Conversations.say(conn.assigns.scope, c, params["body"] || "") do
+      conn |> put_status(202) |> json(%{message: JSON.render(m)})
     else
       {:error, %Ecto.Changeset{} = cs} ->
         conn |> put_status(422) |> json(%{errors: JSON.errors(cs)})

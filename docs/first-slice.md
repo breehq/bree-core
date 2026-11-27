@@ -5,12 +5,12 @@ Goal: a person talks to a **front agent** through the core's API. The front agen
 ## Pieces
 
 1. **App.** Phoenix, API only (`Bree` / `BreeWeb`). Postgres. UUIDv7 keys, `org_id` on every tenant table, enforced by Postgres ([ADR 0009](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0009-organizations-are-tenants.md)): composite foreign keys, and forced row-level security keyed to the scope each `Bree.Repo` call declares.
-2. **Domain.** Organizations, principals, conversations, messages, agents (`front` or `task`, one actor each), tasks, turns, agent events, audit events.
+2. **Domain.** Organizations, principals, conversations, messages, agents (`front` or `task`, one actor each), tasks, runs, agent events, audit events.
 3. **Substrate client.** `ateapi` over gRPC, stubs generated from the pinned proto. Creates, suspends and deletes actors, and writes each actor's egress policy.
 4. **Runner client.** HTTP to each runner through Substrate's router, with mTLS and the `ate-target-actor` header. Mints the short-lived EdDSA tokens the runner checks. A follower per agent long-polls `/v0/events`, stores the events and broadcasts them.
-5. **Turn coordinator.** One process per agent: one turn at a time, queues what arrives meanwhile, cancels on request, suspends the actor after a grace period. Every turn carries its principal.
+5. **Agent coordinator.** One process per agent: sends each message as it arrives, steering work in progress (ACP v2), tracks runs from the agent's state, stops work on request, suspends the actor after a grace period. Every message carries its principal (ADR 0020).
 6. **Tool gateway (MCP).** Served by the core at `/mcp`. Callers authenticate with the actor JWT that Substrate's egress gateway injects; the core verifies it against Substrate's key set and maps the actor to its agent. Front-agent tools: `start_task`, `message_task`, `task_status`, `task_events`, `cancel_task`. Each call is checked and audited.
-7. **Relay.** When a task's turn ends, the core gives the front agent a turn with the result, attributed to the task's requester.
+7. **Relay.** When a task's run ends, the core tells each conversation with a message in it, or the task's origin conversation, attributed to who sent it.
 8. **API and CLI.** Conversations, messages, tasks and their event streams under `/api/v0`, used by the `bree` CLI (`bree-cli`) with a signed-in user's token.
 
 ## Dev topology
@@ -32,7 +32,7 @@ The sandbox spec comes from `bin/dev-deploy` in the substrate repo (`substrate/.
 
 ## Not in this slice
 
-Surfaces (Slack, GitHub, Linear), the web UI, approvals beyond allow and deny, steering a running turn (messages queue, or cancel and resend), workspace storage beyond the sandbox's own disk, Codex.
+Surfaces (Slack, GitHub, Linear), the web UI, approvals beyond allow and deny, workspace storage beyond the sandbox's own disk, Codex.
 
 ## Status (2026-11-26)
 
@@ -40,7 +40,9 @@ Working end to end with real Claude Code agents on gVisor: a conversation's fron
 
 **Onboarding (ADR 0011)** works through the CLI: a fresh install logs a setup code; `bree auth signup --setup-code` makes the first person its admin; `bree orgs create` and `bree invites create` follow, and invitees sign up and `bree invites accept`. Sign-in is the device flow, approved in the browser. In dev, "Dev sign-in" accepts any email; GitHub needs `BREE_GITHUB_CLIENT_ID` and `BREE_GITHUB_CLIENT_SECRET_FILE`. `BREE_DB` picks another dev database, for trying a fresh install beside the main one. `mix bree.setup_code` issues a new code.
 
-**Tasks work in repositories (ADRs 0016, 0017, 0019).** Every task names one of the organization's repositories and starts from its default branch, a branch, or a pull request's branch. At start the core resolves the branch to a commit, and bree-builder fetches it. When the commit's `.bree/` defines environments, the task's workspace forks from a build of that tree. That build is reused when one exists; otherwise it's built, then turned into a template, warmed and tagged. A repository with no `.bree/` gets the generic environment. Workspaces start about 2 s after the task, seeded database included. The front agent continues existing tasks on a branch instead of starting over. `bin/dev smoke` in the home repo runs it all against a connected repository.
+**Tasks work in repositories (ADRs 0016, 0017, 0019).** Every task names one of the organization's repositories and starts from its default branch, a branch, or a pull request's branch. At start the core resolves the branch to a commit, and bree-builder fetches it. When the commit's `.bree/` defines environments, the task's workspace forks from a build of that tree. That build is reused when one exists; otherwise it's built, then turned into a template, warmed and tagged. A repository with no `.bree/` gets the generic environment. Workspaces start about 2 s after the task, seeded database included. The front agent continues existing tasks on a branch instead of starting over.
+
+**The runner bridges ACP v2; tasks start directly (ADR 0020).** Messages reach agents as they arrive and steer work in progress. People and their own agents start, list, steer and stop tasks from the CLI (`bree tasks start|list|say|stop`), without a conversation. `bin/dev smoke` in the home repo runs it all against a connected repository.
 
 What's deferred, and when to pick it up, is in the home repo's [docs/deferred.md](https://github.com/benjaminwood/bree/blob/main/docs/deferred.md).
 

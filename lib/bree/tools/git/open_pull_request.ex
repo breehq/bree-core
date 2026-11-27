@@ -32,7 +32,8 @@ defmodule Bree.Tools.Git.OpenPullRequest do
   def agents, do: [:task]
 
   @impl true
-  def call(%{principal: nil}, _args), do: {:error, "pull requests are opened only during a turn"}
+  def call(%{principal: nil}, _args),
+    do: {:error, "no one has sent you work, so there is no one to open a pull request for"}
 
   def call(ctx, %{"title" => title, "body" => body, "head" => head} = args) do
     task =

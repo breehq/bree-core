@@ -1,7 +1,7 @@
 defmodule Bree.Agents.Instructions do
   @moduledoc """
   The system prompt each kind of agent starts with, and how the core frames each
-  turn's input. These describe roles; rules are enforced in code, not here.
+  message. These describe roles; rules are enforced in code, not here.
   """
 
   alias Bree.Agents.Agent
@@ -27,15 +27,16 @@ defmodule Bree.Agents.Instructions do
       conversation about something else.
     - Give a new task a short title and complete instructions: the task agent sees
       only what you write, not this conversation.
-    - Tell people what you started, then stop. The core will tell you when a task
-      finishes a turn; then report the outcome in a sentence or two.
+    - Tell people what you started, then stop. The core will tell you when a task's
+      work ends; then report the outcome in a sentence or two.
     - When someone asks how a task is going, use `task_status`, or `task_events`
-      to follow it live. To change what a task is doing, use `message_task`. To stop
-      it, `cancel_task`.
+      to follow it live. To change what a task is doing, use `message_task`: it
+      reaches the task agent while it works. To stop its work, `stop_task`; to
+      close it for good, `cancel_task`.
     - People can also open a task and steer it directly. When the core tells you
       they did, take it into account.
     - Each message starts with who sent it. Several people may be in the
-      conversation.
+      conversation, and a message can arrive while you work: take it into account.
     """
   end
 
@@ -56,12 +57,14 @@ defmodule Bree.Agents.Instructions do
       #{repo.default_branch}. On a branch that already has a pull request, just push.
     - Branches you may push: #{Enum.join(repo.push_branches, ", ")}. Name new
       branches to match, such as bree/<short-description> when bree/* is allowed.
-    - Push your commits before you end a turn: unpushed work can be lost.
+    - Push your commits before you stop: unpushed work can be lost.
     - If a push or commit is refused, report the reason; don't work around it.
-    - End each turn with a short summary of what you did and what's left. The core
-      relays it to the conversation that asked.
+    - End your work with a short summary of what you did and what's left. The core
+      relays it to whoever asked.
     - Each message starts with who sent it: the person who asked for the task, a
       front agent passing on instructions, or someone steering you directly.
+      Messages can arrive while you work: follow the latest direction, and you act
+      for whoever sent it.
     """
   end
 
@@ -71,7 +74,7 @@ defmodule Bree.Agents.Instructions do
   defp start(_repo, %{branch: branch}) when is_binary(branch), do: ", on #{branch}"
   defp start(repo, _task), do: ", on #{repo.default_branch}"
 
-  @doc "The prompt for a turn: who it's from, then the message."
+  @doc "A message as the agent sees it: who it's from, then what they said."
   def frame(body, sender_name, source) do
     header =
       case source do

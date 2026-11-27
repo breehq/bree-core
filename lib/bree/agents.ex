@@ -1,14 +1,14 @@
 defmodule Bree.Agents do
   @moduledoc """
-  Agent sessions, their turns and their events. Work for an agent is always a
-  message turned into a queued turn; `Bree.Agents.Server` runs the queue.
+  Agent sessions, the messages sent to them, their runs and their events
+  (ADR 0020). A message is sent to its agent as soon as it can be, whatever the
+  agent is doing; `Bree.Agents.Server` sends it and follows the agent's log.
   """
 
   import Ecto.Query
-  alias Ecto.Multi
   alias Bree.{Audit, Repo}
   alias Bree.Accounts.{Organization, Principal}
-  alias Bree.Agents.{Agent, Event, Server, Turn}
+  alias Bree.Agents.{Agent, Event, Run, Server}
   alias Bree.Conversations.Message
 
   @pubsub Bree.PubSub
@@ -21,7 +21,10 @@ defmodule Bree.Agents do
   def broadcast(agent_id, message),
     do: Phoenix.PubSub.broadcast(@pubsub, topic(agent_id), message)
 
-  @doc "Creates a pending agent. The actor is created when the agent's server first runs."
+  @doc """
+  Creates a pending agent. The actor is created when the agent's server first
+  runs. Front agents belong to a conversation; task agents to their task.
+  """
   def create_agent!(%Organization{} = org, conversation_id, kind, opts \\ [])
       when kind in ["front", "task"] do
     Repo.insert!(%Agent{
@@ -42,37 +45,31 @@ defmodule Bree.Agents do
 
   def get_agent!(org_id, id), do: Repo.get_by!(Agent, id: id, org_id: org_id)
 
+  def update_agent!(%Agent{} = agent, attrs),
+    do: agent |> Ecto.Changeset.change(attrs) |> Repo.update!()
+
   @doc """
-  Sends a message to an agent as `principal` and queues a turn for it. `source` is
-  `"human"`, `"front_agent"` or `"core"`. `reply_to:` names the conversation
-  a task turn's outcome is relayed to, when it isn't the agent's own.
+  Sends a message to an agent as `principal`. `source` is `"human"`,
+  `"front_agent"` or `"core"`. `conversation:` is where it was said: a front
+  agent's own conversation, or for a task, the conversation its outcome goes
+  to (none when sent to the task directly).
   """
   def send_message(%Agent{} = agent, %Principal{} = principal, body, source, opts \\ []) do
-    Multi.new()
-    |> Multi.insert(
-      :message,
-      %Message{
-        org_id: agent.org_id,
-        conversation_id: agent.conversation_id,
-        agent_id: agent.id,
-        principal_id: principal.id,
-        source: source,
-        reply_to_id: opts[:reply_to]
-      }
-      |> Message.changeset(%{body: body})
-    )
-    |> Multi.insert(:turn, fn %{message: m} ->
-      %Turn{
-        org_id: agent.org_id,
-        agent_id: agent.id,
-        message_id: m.id,
-        principal_id: principal.id,
-        status: "queued"
-      }
-    end)
-    |> Repo.transact()
+    conversation_id =
+      if agent.kind == "front", do: agent.conversation_id, else: opts[:conversation]
+
+    %Message{
+      org_id: agent.org_id,
+      conversation_id: conversation_id,
+      agent_id: agent.id,
+      principal_id: principal.id,
+      source: source,
+      status: "queued"
+    }
+    |> Message.changeset(%{body: body})
+    |> Repo.insert()
     |> case do
-      {:ok, %{message: message, turn: turn}} ->
+      {:ok, message} ->
         Audit.record!(agent.org_id, "message.sent",
           principal_id: principal.id,
           agent_id: agent.id,
@@ -80,57 +77,118 @@ defmodule Bree.Agents do
           data: %{source: source}
         )
 
-        broadcast(agent.id, {:turn, turn})
+        broadcast(agent.id, {:message, message})
         Server.kick(agent)
-        {:ok, %{message: message, turn: turn}}
+        {:ok, message}
 
-      {:error, _step, changeset, _} ->
+      {:error, changeset} ->
         {:error, changeset}
     end
   end
 
-  @doc "Cancels a queued or running turn."
-  def cancel_turn(%Agent{} = agent, %Principal{} = principal, turn_id) do
-    Audit.record!(agent.org_id, "turn.cancel", principal_id: principal.id, agent_id: agent.id)
-    Server.cancel(agent, turn_id)
+  @doc "Stops the agent's work in progress and drops the messages it hasn't taken in."
+  def stop(%Agent{} = agent, %Principal{} = principal) do
+    Audit.record!(agent.org_id, "agent.stopped", principal_id: principal.id, agent_id: agent.id)
+
+    Repo.update_all(
+      from(m in Message, where: m.agent_id == ^agent.id and m.status == "queued"),
+      set: [status: "cancelled"]
+    )
+
+    Server.stop(agent)
   end
 
-  def get_turn!(%Agent{id: agent_id}, id), do: Repo.get_by!(Turn, id: id, agent_id: agent_id)
-
-  def next_queued_turn(agent_id) do
-    Repo.one(
-      from t in Turn,
-        where: t.agent_id == ^agent_id and t.status == "queued",
-        order_by: [asc: t.inserted_at, asc: t.id],
-        limit: 1
+  def queued_messages(agent_id) do
+    Repo.all(
+      from m in Message,
+        where: m.agent_id == ^agent_id and m.status == "queued",
+        order_by: [asc: m.inserted_at, asc: m.id]
     )
   end
 
-  def running_turn(agent_id) do
-    Repo.one(from t in Turn, where: t.agent_id == ^agent_id and t.status == "running", limit: 1)
+  def get_message(agent_id, id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> Repo.get_by(Message, id: id, agent_id: agent_id)
+      :error -> nil
+    end
   end
 
-  def has_queued_or_running?(agent_id) do
+  def update_message!(%Message{} = message, attrs) do
+    message = message |> Ecto.Changeset.change(attrs) |> Repo.update!()
+    broadcast(message.agent_id, {:message, message})
+    message
+  end
+
+  @doc "Whether the agent has messages it hasn't taken in, or work in progress."
+  def busy?(agent_id) do
     Repo.exists?(
-      from t in Turn, where: t.agent_id == ^agent_id and t.status in ["queued", "running"]
+      from m in Message, where: m.agent_id == ^agent_id and m.status in ["queued", "sent"]
+    ) or open_run(agent_id) != nil
+  end
+
+  def open_run(agent_id),
+    do: Repo.one(from r in Run, where: r.agent_id == ^agent_id and r.status == "running")
+
+  def start_run!(%Agent{} = agent) do
+    run =
+      Repo.insert!(%Run{
+        org_id: agent.org_id,
+        agent_id: agent.id,
+        status: "running",
+        started_at: DateTime.utc_now()
+      })
+
+    broadcast(agent.id, {:run, run})
+    run
+  end
+
+  def end_run!(%Run{} = run, attrs) do
+    run =
+      run
+      |> Ecto.Changeset.change(Keyword.put(attrs, :ended_at, DateTime.utc_now()))
+      |> Repo.update!()
+
+    broadcast(run.agent_id, {:run, run})
+    run
+  end
+
+  def run_messages(run_id),
+    do: Repo.all(from m in Message, where: m.run_id == ^run_id, order_by: m.inserted_at)
+
+  def latest_run(agent_id),
+    do:
+      Repo.one(
+        from r in Run,
+          where: r.agent_id == ^agent_id,
+          order_by: [desc: r.started_at, desc: r.id],
+          limit: 1
+      )
+
+  def runs_count(agent_id),
+    do: Repo.aggregate(from(r in Run, where: r.agent_id == ^agent_id), :count)
+
+  @doc """
+  Who the agent acts for: the sender of the latest message it was sent, unless
+  the run that message joined has ended. Nil between runs.
+  """
+  def acting_principal(agent_id) do
+    Repo.one(
+      from m in Message,
+        left_join: r in Run,
+        on: r.id == m.run_id,
+        join: p in Principal,
+        on: p.id == m.principal_id,
+        where:
+          m.agent_id == ^agent_id and m.status in ["sent", "inserted"] and
+            (is_nil(m.run_id) or r.status == "running"),
+        order_by: [desc: m.sent_at, desc: m.id],
+        limit: 1,
+        select: p
     )
   end
 
-  def update_turn!(%Turn{} = turn, attrs) do
-    turn = turn |> Ecto.Changeset.change(attrs) |> Repo.update!()
-    broadcast(turn.agent_id, {:turn, turn})
-    turn
-  end
-
-  def update_agent!(%Agent{} = agent, attrs),
-    do: agent |> Ecto.Changeset.change(attrs) |> Repo.update!()
-
-  def message_for(%Turn{message_id: id}), do: Repo.get!(Message, id)
-
-  @doc "Stores a runner event once (by `seq`) and advances the agent's cursor."
-  def store_event!(%Agent{} = agent, %{"seq" => seq, "type" => type} = raw) do
-    turn_id = if valid_uuid?(raw["turn_id"]), do: raw["turn_id"]
-
+  @doc "Stores a log entry once (by `seq`) in `run_id`, and advances the agent's cursor."
+  def store_event!(%Agent{} = agent, %{"seq" => seq, "type" => type} = raw, run_id) do
     {_, rows} =
       Repo.insert_all(
         Event,
@@ -139,7 +197,7 @@ defmodule Bree.Agents do
             id: UUIDv7.generate(),
             org_id: agent.org_id,
             agent_id: agent.id,
-            turn_id: turn_id,
+            run_id: run_id,
             seq: seq,
             type: type,
             payload: raw,
@@ -163,8 +221,6 @@ defmodule Bree.Agents do
     rows
   end
 
-  defp valid_uuid?(value), do: is_binary(value) and match?({:ok, _}, Ecto.UUID.cast(value))
-
   def list_events(agent_id, after_seq, limit \\ 500) do
     Repo.all(
       from e in Event,
@@ -174,41 +230,56 @@ defmodule Bree.Agents do
     )
   end
 
-  @doc "The agent's text output in a turn, in order."
-  def turn_text(turn_id) do
+  @doc "The ACP `session/update` an event carries, or nil."
+  def update_of(%{"type" => "acp", "message" => %{"method" => "session/update", "params" => p}}),
+    do: p["update"]
+
+  def update_of(_), do: nil
+
+  @doc "The agent's text output in a run, in order."
+  def run_text(run_id) do
     Repo.all(
       from e in Event,
-        where: e.turn_id == ^turn_id and e.type == "acp_update",
+        where: e.run_id == ^run_id and e.type == "acp",
         order_by: e.seq,
         select: e.payload
     )
-    |> Enum.map_join(fn p ->
-      case p do
-        %{
-          "acp" => %{
-            "update" => %{
-              "sessionUpdate" => "agent_message_chunk",
-              "content" => %{"type" => "text", "text" => t}
-            }
-          }
-        } ->
-          t
+    |> Enum.reduce({[], %{}}, fn payload, {order, texts} ->
+      case update_of(payload) do
+        %{"sessionUpdate" => "agent_message_chunk", "messageId" => id, "content" => c} ->
+          {if(Map.has_key?(texts, id), do: order, else: [id | order]),
+           Map.update(texts, id, text(c), &(&1 <> text(c)))}
+
+        %{"sessionUpdate" => "agent_message", "messageId" => id, "content" => content} ->
+          {if(Map.has_key?(texts, id), do: order, else: [id | order]),
+           Map.put(texts, id, content |> List.wrap() |> Enum.map_join(&text/1))}
 
         _ ->
-          ""
+          {order, texts}
       end
     end)
+    |> then(fn {order, texts} -> order |> Enum.reverse() |> Enum.map_join(&texts[&1]) end)
   end
+
+  defp text(%{"type" => "text", "text" => t}), do: t
+  defp text(_), do: ""
 
   @doc "Agents with work in flight in every organization, for restarting their servers."
   def agents_with_work do
     Repo.system(fn ->
-      Repo.all(
-        from t in Turn,
-          where: t.status in ["queued", "running"],
+      messages =
+        from m in Message,
+          where: m.status in ["queued", "sent"],
           distinct: true,
-          select: %{id: t.agent_id, org_id: t.org_id}
-      )
+          select: %{id: m.agent_id, org_id: m.org_id}
+
+      runs =
+        from r in Run,
+          where: r.status == "running",
+          distinct: true,
+          select: %{id: r.agent_id, org_id: r.org_id}
+
+      Enum.uniq(Repo.all(messages) ++ Repo.all(runs))
     end)
   end
 end

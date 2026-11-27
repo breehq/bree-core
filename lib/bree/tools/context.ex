@@ -1,7 +1,7 @@
 defmodule Bree.Tools.Context do
   @moduledoc """
   Who is calling a tool: the agent, its organization, the repository its task
-  works in, and, during a turn, the turn's principal.
+  works in, and the person it acts for: the sender of its latest message.
   """
 
   alias Bree.Accounts.{Organization, Principal}

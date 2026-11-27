@@ -6,7 +6,7 @@ defmodule Bree.GitGatewayTest do
   import Mox
   alias Bree.{ActorJWT, Audit, Fixtures, Git, GitApp, InstanceSecrets, Repo, Scope}
   alias Bree.Accounts.{Organization, Principal}
-  alias Bree.Agents.{Agent, Turn}
+  alias Bree.Agents.Agent
   alias Bree.Conversations.{Conversation, Message}
   alias Bree.Git.{Connection, Gateway, Repository}
   alias Bree.GitProviders.GitHub
@@ -137,14 +137,17 @@ defmodule Bree.GitGatewayTest do
 
   defp token(ctx, actor \\ "task-1"), do: ActorJWT.token(ctx.org.atespace, actor)
 
-  defp running_turn(ctx, principal \\ nil) do
+  # The agent acts for whoever sent it the latest message.
+  defp acting_for(ctx, principal \\ nil) do
     Repo.with_org(ctx.org.id, fn ->
-      Repo.insert!(%Turn{
+      Repo.insert!(%Message{
         org_id: ctx.org.id,
         agent_id: ctx.task_agent.id,
-        message_id: ctx.msg.id,
         principal_id: (principal || ctx.owner).id,
-        status: "running"
+        source: "human",
+        body: "go",
+        status: "sent",
+        sent_at: DateTime.utc_now()
       })
     end)
   end
@@ -155,7 +158,8 @@ defmodule Bree.GitGatewayTest do
         %{"old" => @old, "new" => new, "ref" => ref}
       ])
 
-  test "a fetch reads with a token for the task's repository alone, turn or not", ctx do
+  test "a fetch reads with a token for the task's repository alone, acting for someone or not",
+       ctx do
     assert {:ok, grant} =
              Gateway.authorize(token(ctx), "github.com/acme/api", "git-upload-pack", nil)
 
@@ -166,8 +170,8 @@ defmodule Bree.GitGatewayTest do
                      %{"repository_ids" => [555], "permissions" => %{"contents" => "read"}}}
   end
 
-  test "a push acts as the turn's principal, at branches the repository allows", ctx do
-    running_turn(ctx)
+  test "a push acts as the person the agent acts for, at branches the repository allows", ctx do
+    acting_for(ctx)
 
     assert {:ok, %{token: "ghu_ada", username: "x-access-token"}} =
              push_as(ctx, "refs/heads/bree/fix")
@@ -182,7 +186,7 @@ defmodule Bree.GitGatewayTest do
   end
 
   test "an owner can allow other branches, or any", ctx do
-    running_turn(ctx)
+    acting_for(ctx)
     scope = Scope.new(ctx.org, ctx.owner)
 
     assert {:ok, _} = Git.set_push_branches(scope, "acme/api", ["*"])
@@ -197,12 +201,12 @@ defmodule Bree.GitGatewayTest do
     assert {:error, :invalid_patterns} = Git.set_push_branches(scope, "acme/api", ["a b"])
   end
 
-  test "no push outside a turn, and none for someone who hasn't linked an account", ctx do
-    assert {:error, {:forbidden, "this happens only during a turn"}} =
+  test "no push for nobody, and none for someone who hasn't linked an account", ctx do
+    assert {:error, {:forbidden, "no one has sent the agent work, so there is no one to act for"}} =
              push_as(ctx, "refs/heads/bree/x")
 
     {_, bob} = Fixtures.member!(ctx.org, "bob")
-    running_turn(ctx, bob)
+    acting_for(ctx, bob)
 
     assert {:error,
             {:forbidden,
@@ -210,13 +214,13 @@ defmodule Bree.GitGatewayTest do
              push_as(ctx, "refs/heads/bree/x")
   end
 
-  test "Bree's own turns push with her app, for that repository alone", ctx do
+  test "Bree's own work pushes with her app, for that repository alone", ctx do
     bree =
       Repo.with_org(ctx.org.id, fn ->
         Repo.insert!(%Principal{org_id: ctx.org.id, kind: "agent", handle: "bree", name: "Bree"})
       end)
 
-    running_turn(ctx, bree)
+    acting_for(ctx, bree)
 
     assert {:ok, %{token: "ghs_inst"}} = push_as(ctx, "refs/heads/bree/x")
 
@@ -249,7 +253,7 @@ defmodule Bree.GitGatewayTest do
   end
 
   test "every decision is audited, and a forwarded push's result too", ctx do
-    running_turn(ctx)
+    acting_for(ctx)
     {:ok, grant} = push_as(ctx, "refs/heads/bree/fix")
     {:error, _} = push_as(ctx, "refs/heads/main")
     assert :ok = Gateway.report(grant.decision_id, 200)

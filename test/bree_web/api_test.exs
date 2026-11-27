@@ -46,11 +46,8 @@ defmodule BreeWeb.ApiTest do
     conn: conn,
     auth: auth
   } do
-    stub(Bree.RunnerMock, :start_turn, fn _, %{turn_id: id} ->
-      {:ok, %{"turn_id" => id, "state" => "running"}}
-    end)
-
-    stub(Bree.RunnerMock, :stream_events, fn _, _, _, _ -> Process.sleep(20) && :ok end)
+    stub(Bree.RunnerMock, :send_acp, fn _, _ -> {:ok, %{}} end)
+    stub(Bree.RunnerMock, :stream_log, fn _, _, _, _ -> Process.sleep(20) && :ok end)
 
     c = conn |> api(auth) |> post("/api/v0/conversations", %{title: "Hi"}) |> json_response(201)
     assert %{"front_agent" => %{"kind" => "front"}, "title" => "Hi"} = c
@@ -61,13 +58,23 @@ defmodule BreeWeb.ApiTest do
       |> post("/api/v0/conversations/#{c["id"]}/messages", %{body: "hello"})
       |> json_response(202)
 
-    assert %{
-             "message" => %{"source" => "human", "body" => "hello"},
-             "turn" => %{"status" => "queued"}
-           } = r
+    assert %{"message" => %{"source" => "human", "body" => "hello", "status" => "queued"}} = r
 
     assert %{"tasks" => []} =
              conn |> api(auth) |> get("/api/v0/conversations/#{c["id"]}") |> json_response(200)
+  end
+
+  test "tasks are started and listed directly; a task names its repository", %{
+    conn: conn,
+    auth: auth
+  } do
+    assert %{"tasks" => []} = conn |> api(auth) |> get("/api/v0/tasks") |> json_response(200)
+
+    assert %{"message" => "name the repository to work in" <> _} =
+             conn
+             |> api(auth)
+             |> post("/api/v0/tasks", %{title: "x", instructions: "y"})
+             |> json_response(422)
   end
 
   test "another organization's conversation is not found", %{

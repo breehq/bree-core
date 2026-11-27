@@ -3,7 +3,7 @@ defmodule Bree.CoordinatorTest do
 
   import Mox
   alias Bree.{Accounts, Agents, Conversations, Repo, Scope, Tasks}
-  alias Bree.Agents.{Agent, Turn}
+  alias Bree.Agents.{Agent, Run}
   alias Bree.Conversations.Message
   alias Bree.Tools.Tasks.{StartTask, TaskEvents, TaskStatus}
 
@@ -83,9 +83,9 @@ defmodule Bree.CoordinatorTest do
              %{http: %{hostnames: ["core.test.svc"], ports: [80]}}
            ] = rules
 
-    {:ok, %{turn: t1}} = Conversations.say(ctx.scope, conv, "hello")
-    assert_turn(t1, "completed")
-    assert Agents.turn_text(t1.id) == "echo: From Ada:\n\nhello"
+    {:ok, m1} = Conversations.say(ctx.scope, conv, "hello")
+    run = assert_run(m1, "completed")
+    assert Agents.run_text(run.id) == "echo: From Ada:\n\nhello"
 
     assert %{
              system_prompt: "You are Bree" <> _,
@@ -96,7 +96,7 @@ defmodule Bree.CoordinatorTest do
 
     tool_ctx = %Bree.Tools.Context{agent: Repo.reload(front), org: ctx.org, principal: ctx.ada}
 
-    assert {:error, "no turn is running" <> _} =
+    assert {:error, "no one has sent you work" <> _} =
              StartTask.call(%{tool_ctx | principal: nil}, %{
                "title" => "x",
                "instructions" => "y",
@@ -152,13 +152,13 @@ defmodule Bree.CoordinatorTest do
 
     wait_until(fn ->
       Repo.aggregate(
-        from(t in Turn, where: t.agent_id == ^front.id and t.status == "completed"),
+        from(r in Run, where: r.agent_id == ^front.id and r.status == "completed"),
         :count
       ) == 3
     end)
 
     assert_receive {:suspended, ^n}, 2_000
-    assert Tasks.status(Repo.reload(task)).turns == 2
+    assert Tasks.status(Repo.reload(task)).runs == 2
     assert Enum.any?(Tasks.progress(task).lines, &String.starts_with?(&1, "says: echo: From Bob"))
 
     {:ok, other} = Conversations.create(ctx.scope)
@@ -177,15 +177,15 @@ defmodule Bree.CoordinatorTest do
   end
 
   @tag :capture_log
-  test "a sandbox that can't be set up fails its turns loudly", ctx do
+  test "a sandbox that can't be set up fails its messages loudly", ctx do
     stub(Bree.SubstrateMock, :create_actor, fn _, _, _ ->
       {:error, %Bree.Substrate.Error{status: 14, code: :unavailable, message: "no route"}}
     end)
 
     {:ok, conv} = Conversations.create(ctx.scope)
-    {:ok, %{turn: turn}} = Conversations.say(ctx.scope, conv, "hello")
-    turn = assert_turn(turn, "failed")
-    assert turn.error =~ "could not be set up: no route"
+    {:ok, message} = Conversations.say(ctx.scope, conv, "hello")
+    message = assert_message(message, "failed")
+    assert message.error =~ "could not be set up: no route"
     assert %Agent{status: "failed"} = Repo.reload(conv.front_agent)
     stop_servers()
   end
@@ -203,13 +203,13 @@ defmodule Bree.CoordinatorTest do
 
     Bree.FakeRunner.unreachable(2)
     {:ok, conv} = Conversations.create(ctx.scope)
-    {:ok, %{turn: turn}} = Conversations.say(ctx.scope, conv, "hello")
-    assert_turn(turn, "completed")
+    {:ok, message} = Conversations.say(ctx.scope, conv, "hello")
+    assert_run(message, "completed")
     stop_servers()
   end
 
   @tag :capture_log
-  test "a turn waits while its agent can't wake", ctx do
+  test "a message waits while its agent can't wake", ctx do
     previous = Application.get_env(:bree, Bree.Agents.Server)
 
     Application.put_env(
@@ -221,12 +221,12 @@ defmodule Bree.CoordinatorTest do
     on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
 
     {:ok, conv} = Conversations.create(ctx.scope)
-    {:ok, %{turn: t1}} = Conversations.say(ctx.scope, conv, "hello")
-    assert_turn(t1, "completed")
+    {:ok, m1} = Conversations.say(ctx.scope, conv, "hello")
+    assert_run(m1, "completed")
 
     Bree.FakeRunner.unreachable(2)
-    {:ok, %{turn: t2}} = Conversations.say(ctx.scope, conv, "again")
-    wait_until(fn -> Repo.reload(t2).status == "completed" end, 600)
+    {:ok, m2} = Conversations.say(ctx.scope, conv, "again")
+    wait_until(fn -> Repo.reload(m2).status == "inserted" end, 600)
     stop_servers()
   end
 
@@ -239,8 +239,8 @@ defmodule Bree.CoordinatorTest do
 
     {:ok, conv} = Conversations.create(ctx.scope)
     front = Repo.reload(conv.front_agent)
-    {:ok, %{turn: t}} = Conversations.say(ctx.scope, conv, "hi")
-    assert_turn(t, "completed")
+    {:ok, m} = Conversations.say(ctx.scope, conv, "hi")
+    assert_run(m, "completed")
 
     tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
 
@@ -252,7 +252,7 @@ defmodule Bree.CoordinatorTest do
       })
 
     relay = wait_for_message(front, "core", 1)
-    assert relay.body =~ ~s(Task "Doomed")
+    assert relay.body =~ ~s(task "Doomed")
     assert relay.body =~ "could not be set up: no workers"
     {:ok, task} = Tasks.get(ctx.org.id, id)
     assert task.status == "failed"
@@ -293,8 +293,8 @@ defmodule Bree.CoordinatorTest do
 
     {:ok, conv} = Conversations.create(ctx.scope)
     front = Repo.reload(conv.front_agent)
-    {:ok, %{turn: t}} = Conversations.say(ctx.scope, conv, "hi")
-    assert_turn(t, "completed")
+    {:ok, m} = Conversations.say(ctx.scope, conv, "hi")
+    assert_run(m, "completed")
     front_actor = front.actor_name
     assert_received {:created, ^front_actor, "sandbox-test"}
 
@@ -390,25 +390,70 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
-  test "an agent waits for its organization's runtime, then runs its queued turn", ctx do
+  test "an agent waits for its organization's runtime, then sends its queued message", ctx do
     Repo.update_all(Bree.Runtimes.Runtime, set: [status: "provisioning", template: nil])
     {:ok, conv} = Conversations.create(ctx.scope)
-    {:ok, %{turn: turn}} = Conversations.say(ctx.scope, conv, "hello")
+    {:ok, message} = Conversations.say(ctx.scope, conv, "hello")
     Process.sleep(100)
-    assert Repo.reload(turn).status == "queued"
+    assert Repo.reload(message).status == "queued"
     assert Repo.reload(conv.front_agent).status == "pending"
 
     Bree.Runtimes.mark_ready(ctx.org.id, ctx.org.id, "sandbox-new", "new")
-    assert_turn(turn, "completed")
+    assert_run(message, "completed")
     stop_servers()
   end
 
   @tag :capture_log
-  test "an organization without model access fails its turns, saying how to fix it", ctx do
+  test "an organization without model access fails its messages, saying how to fix it", ctx do
     {:ok, _} = Bree.Secrets.delete(ctx.scope, "anthropic")
     {:ok, conv} = Conversations.create(ctx.scope)
-    {:ok, %{turn: turn}} = Conversations.say(ctx.scope, conv, "hello")
-    assert assert_turn(turn, "failed").error =~ "bree models set anthropic"
+    {:ok, message} = Conversations.say(ctx.scope, conv, "hello")
+    assert assert_message(message, "failed").error =~ "bree models set anthropic"
+    stop_servers()
+  end
+
+  test "a task started directly is steered mid-run, acts for whoever steered it, and stops",
+       ctx do
+    attrs = %{title: "Spike", intent: "hold until told", repository: "acme/api"}
+    {:ok, task} = Tasks.start(ctx.ada, attrs)
+    assert task.conversation_id == nil
+    agent = Tasks.agent!(task)
+    target = {ctx.org.atespace, agent.actor_name}
+
+    [first] = Repo.all(from m in Message, where: m.agent_id == ^agent.id)
+    assert %{source: "human", conversation_id: nil} = first
+    wait_until(fn -> Repo.reload(first).status == "inserted" end)
+    assert Agents.acting_principal(agent.id).id == ctx.ada.id
+    assert %{name: "Ada"} = Bree.FakeRunner.git(target)
+
+    {:ok, steer} = Tasks.message(Repo.reload(task), ctx.bob, "go left", "human")
+    run = assert_run(steer, "completed")
+    assert Repo.reload(first).run_id == run.id, "one run took both messages"
+    assert Agents.run_text(run.id) == "steered: From Bob:\n\ngo left"
+    assert Bree.FakeRunner.git(target) == nil, "Bob has no linked account: nobody to commit as"
+    wait_until(fn -> Repo.reload(task).status == "idle" end)
+    assert Repo.reload(task).result =~ "steered: From Bob"
+
+    {:ok, held} = Tasks.message(Repo.reload(task), ctx.ada, "hold on", "human")
+    wait_until(fn -> Repo.reload(held).status == "inserted" end)
+    {:ok, _} = Tasks.stop(Repo.reload(task), ctx.ada)
+    assert assert_run(held, "cancelled").stop_reason == "cancelled"
+    assert Repo.reload(task).status == "idle", "stopping keeps the task open"
+
+    on_pr = %{attrs | intent: "review"} |> Map.put(:pull_request, 7)
+    {:ok, _} = Tasks.start(ctx.ada, on_pr)
+    assert {:error, {:existing, [%{pull_request: 7}]}} = Tasks.start(ctx.ada, on_pr)
+
+    assert Enum.map(Tasks.visible(ctx.org.id, ctx.ada, nil), & &1.title) |> Enum.member?("Spike")
+    assert Tasks.visible(ctx.org.id, ctx.bob, nil) == []
+    stop_servers()
+  end
+
+  test "the core answers the harness's permission requests from policy", ctx do
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, message} = Conversations.say(ctx.scope, conv, "permission please")
+    run = assert_run(message, "completed")
+    assert Agents.run_text(run.id) == "permission: yes"
     stop_servers()
   end
 
@@ -418,9 +463,21 @@ defmodule Bree.CoordinatorTest do
         do: DynamicSupervisor.terminate_child(Bree.Agents.ServerSupervisor, pid)
   end
 
-  defp assert_turn(turn, status) do
-    wait_until(fn -> Repo.reload(turn).status == status end)
-    Repo.reload(turn)
+  defp assert_message(message, status) do
+    wait_until(fn -> Repo.reload(message).status == status end)
+    Repo.reload(message)
+  end
+
+  # The run the message joined, once it has ended with `status`.
+  defp assert_run(message, status) do
+    wait_until(fn ->
+      case Repo.reload(message).run_id do
+        nil -> false
+        id -> Repo.get!(Run, id).status == status
+      end
+    end)
+
+    Repo.get!(Run, Repo.reload(message).run_id)
   end
 
   defp wait_for_message(agent, source, n) do

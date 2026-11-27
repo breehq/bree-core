@@ -3,7 +3,7 @@ defmodule Bree.Git.Gateway do
   The core's side of the git gateway (ADR 0017). For each request a sandbox's
   git makes, the gateway asks here, and the core decides: the actor must be a
   task agent whose task works in that repository. A fetch reads with a token for
-  that repository alone. A push acts as the running turn's principal, at the
+  that repository alone. A push acts as the person the agent acts for, at the
   branches the repository allows, and never deletes.
   """
   require Logger
@@ -39,8 +39,7 @@ defmodule Bree.Git.Gateway do
     do: {:error, {:forbidden, "only fetches and pushes go through the git gateway"}}
 
   defp decide(agent, org, repository, service, updates) do
-    turn = Agents.running_turn(agent.id)
-    principal = turn && Repo.get(Principal, turn.principal_id)
+    principal = Agents.acting_principal(agent.id)
 
     outcome =
       with {:ok, repo, connection, provider} <- task_repository(agent, repository),
@@ -240,8 +239,8 @@ defmodule Bree.Git.Gateway do
 
   defp forbidden(message), do: {:error, {:forbidden, message}}
 
-  @doc "The commit identity for a turn in a task, when its task works in a repository."
-  def turn_identity(%Task{repository_id: id}, %Principal{} = principal) when is_binary(id) do
+  @doc "Who a task's commits are by, for `principal`, when its task works in a repository."
+  def commit_identity(%Task{repository_id: id}, %Principal{} = principal) when is_binary(id) do
     with %Repository{provider: provider_id} <- Repo.get(Repository, id),
          provider when provider != nil <- GitProvider.get(provider_id) do
       GitIdentity.for_principal(principal, provider)
@@ -250,5 +249,5 @@ defmodule Bree.Git.Gateway do
     end
   end
 
-  def turn_identity(_, _), do: nil
+  def commit_identity(_, _), do: nil
 end
