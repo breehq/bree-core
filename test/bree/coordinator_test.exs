@@ -434,6 +434,26 @@ defmodule Bree.CoordinatorTest do
     wait_until(fn -> Repo.reload(task).status == "idle" end)
     assert Repo.reload(task).result =~ "steered: From Bob"
 
+    run_id = run.id
+
+    assert %{
+             pending_messages: 0,
+             last_seq: last_seq,
+             recent_runs: [%{id: ^run_id, status: "completed"}],
+             messages: [
+               %{
+                 from: "Bob",
+                 via: "direct",
+                 status: "inserted",
+                 run_id: ^run_id,
+                 body: "go left"
+               },
+               %{from: "Ada", status: "inserted", run_id: ^run_id, body: "hold until told"}
+             ]
+           } = Tasks.status(Repo.reload(task))
+
+    assert last_seq > 0
+
     {:ok, held} = Tasks.message(Repo.reload(task), ctx.ada, "hold on", "human")
     wait_until(fn -> Repo.reload(held).status == "inserted" end)
     {:ok, _} = Tasks.stop(Repo.reload(task), ctx.ada)

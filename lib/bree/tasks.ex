@@ -328,7 +328,12 @@ defmodule Bree.Tasks do
     {:ok, set_status(task, "cancelled")}
   end
 
-  @doc "Where a task stands: its status, its runs and the task agent's latest output."
+  @doc """
+  Where a task stands: its status, the task agent's latest output, its recent
+  runs, and its recent messages with who sent them, where from, whether they
+  reached the agent and which run took them in. `last_seq` is the agent's
+  latest event, for following it from now.
+  """
   def status(%Task{} = task) do
     agent = agent!(task)
     last = Agents.latest_run(agent.id)
@@ -344,7 +349,30 @@ defmodule Bree.Tasks do
       sandbox: agent.status,
       runs: Agents.runs_count(agent.id),
       current_run: last && Map.take(last, [:id, :status, :stop_reason, :error]),
-      latest_output: last && last.id |> Agents.run_text() |> tail(@relay_text_limit)
+      pending_messages: Agents.pending_count(agent.id),
+      last_seq: agent.event_cursor,
+      latest_output: last && last.id |> Agents.run_text() |> tail(@relay_text_limit),
+      recent_runs:
+        for(
+          r <- Agents.recent_runs(agent.id, 5),
+          do: Map.take(r, [:id, :status, :stop_reason, :error, :started_at, :ended_at])
+        ),
+      messages: for(m <- Agents.recent_messages(agent.id, 10), do: message_summary(m))
+    }
+  end
+
+  defp message_summary({message, sender}) do
+    %{
+      id: message.id,
+      from: sender,
+      source: message.source,
+      via: if(message.conversation_id, do: "conversation", else: "direct"),
+      conversation_id: message.conversation_id,
+      status: message.status,
+      run_id: message.run_id,
+      error: message.error,
+      body: tail(message.body, 300),
+      sent_at: message.inserted_at
     }
   end
 

@@ -162,6 +162,36 @@ defmodule Bree.Agents do
           limit: 1
       )
 
+  def recent_runs(agent_id, limit),
+    do:
+      Repo.all(
+        from r in Run,
+          where: r.agent_id == ^agent_id,
+          order_by: [desc: r.started_at, desc: r.id],
+          limit: ^limit
+      )
+
+  @doc "The agent's latest messages, newest first, each with its sender's name."
+  def recent_messages(agent_id, limit) do
+    Repo.all(
+      from m in Message,
+        join: p in Principal,
+        on: p.id == m.principal_id,
+        where: m.agent_id == ^agent_id,
+        order_by: [desc: m.inserted_at, desc: m.id],
+        limit: ^limit,
+        select: {m, p.name}
+    )
+  end
+
+  @doc "Messages the agent hasn't taken in yet."
+  def pending_count(agent_id),
+    do:
+      Repo.aggregate(
+        from(m in Message, where: m.agent_id == ^agent_id and m.status in ["queued", "sent"]),
+        :count
+      )
+
   def runs_count(agent_id),
     do: Repo.aggregate(from(r in Run, where: r.agent_id == ^agent_id), :count)
 
