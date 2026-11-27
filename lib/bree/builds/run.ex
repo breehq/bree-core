@@ -143,7 +143,7 @@ defmodule Bree.Builds.Run do
              )
            ),
          :ok <- golden(build, atespace, template) do
-      case build.runtime["warm"] do
+      case warm_stage_of(build.runtime) do
         nil ->
           {:ok, Builds.mark_ready(build, template: template, warm_tag: nil)}
 
@@ -171,7 +171,7 @@ defmodule Bree.Builds.Run do
         :ok
 
       {:ok, %{error: error}} when is_binary(error) ->
-        {:error, build, "the workspace template failed to boot: #{error}"}
+        {:error, build, "the workspace template failed to boot: #{explain(error)}"}
 
       _ ->
         if now_ms() > deadline do
@@ -183,9 +183,36 @@ defmodule Bree.Builds.Run do
     end
   end
 
+  # Image services start with every workspace, so a build with any is warmed:
+  # its snapshot is taken only once they're ready (ADR 0021).
+  defp warm_stage_of(%{"warm" => warm}) when is_map(warm), do: warm
+
+  defp warm_stage_of(runtime) do
+    if image_services(runtime) == %{}, do: nil, else: %{"services" => [], "run" => nil}
+  end
+
+  defp image_services(runtime),
+    do:
+      for(
+        {name, %{"image" => i} = s} <- runtime["services"] || %{},
+        is_binary(i),
+        into: %{},
+        do: {name, s}
+      )
+
+  # The warm stage's services: those it names, which the runner starts, and every image service, which it waits for.
+  defp warm_services(runtime, warm) do
+    named = Map.take(runtime["services"] || %{}, warm["services"] || [])
+
+    for {name, service} <- Map.merge(named, image_services(runtime)), into: %{} do
+      keys = if service["image"], do: ["ready", "port"], else: ["run", "ready", "port", "env"]
+      {name, service |> Map.take(keys) |> Map.reject(fn {_, v} -> v in [nil, ""] end)}
+    end
+  end
+
   defp warm_stage(build, atespace, template, actor, key, warm) do
     target = {atespace, actor}
-    services = Map.take(build.runtime["services"] || %{}, warm["services"] || [])
+    services = warm_services(build.runtime, warm)
     tag = "warm-" <> binary_part(key, 0, 12)
 
     with {:ok, _} <- create_actor(build, atespace, actor, template),
@@ -193,8 +220,11 @@ defmodule Bree.Builds.Run do
            runner(
              build,
              "starting services",
-             wake(fn -> Runner.start_services(target, services) end)
-           ),
+             wake(fn ->
+               unless_crashed(atespace, actor, fn -> Runner.start_services(target, services) end)
+             end)
+           )
+           |> crashed(build, atespace, actor),
          {:ok, result} <- warm_run(build, target, warm["run"]),
          :ok <- warm_result(build, result),
          {:ok, _} <- substrate(build, Substrate.suspend_actor(atespace, actor, :sync)),
@@ -272,6 +302,40 @@ defmodule Bree.Builds.Run do
 
       result ->
         result
+    end
+  end
+
+  # A crashed actor's runner never answers; stop waiting for it.
+  defp unless_crashed(atespace, actor, fun) do
+    case Substrate.get_actor(atespace, actor) do
+      {:ok, %{state: :crashed}} -> {:error, %{status: 500, message: "the warm sandbox crashed"}}
+      _ -> fun.()
+    end
+  end
+
+  # An actor that crashed says why better than its runner's silence does.
+  defp crashed({:error, build, message}, _build, atespace, actor) do
+    case Substrate.get_actor(atespace, actor) do
+      {:ok, %{state: :crashed, crash_message: crash}} when is_binary(crash) ->
+        {:error, build, explain(crash)}
+
+      _ ->
+        {:error, build, message}
+    end
+  end
+
+  defp crashed(result, _build, _atespace, _actor), do: result
+
+  # Substrate names the container that failed; for an image service, say which service it is.
+  defp explain(message) do
+    case Regex.run(~r/"service-([a-z0-9-]+)"/, message) do
+      [_, name] ->
+        "the service #{name} stopped before the workspace was snapshotted. " <>
+          "An image's entrypoint often needs capabilities (services.#{name}.capabilities), " <>
+          "and its output is in the logs. Substrate said: #{message}"
+
+      nil ->
+        message
     end
   end
 

@@ -46,13 +46,26 @@ defmodule Bree.BuildsTest do
     %{org: org, owner: Scope.new(org, owner), member: Scope.new(org, member), repo: repo}
   end
 
-  defp built(image) do
+  defp built(image, runtime \\ @runtime) do
     expect(Bree.BuilderMock, :build, fn _org, %{environment: "demo", tree: @tree}, fun ->
       fun.(%{"event" => "step", "step" => "postgres", "status" => "running"})
       fun.(%{"event" => "step", "step" => "postgres", "status" => "done", "seconds" => 24.1})
-      {:ok, %{"event" => "built", "image" => image, "runtime" => @runtime}}
+      {:ok, %{"event" => "built", "image" => image, "runtime" => runtime}}
     end)
   end
+
+  @image_runtime %{
+    "services" => %{
+      "pg" => %{
+        "image" => "localhost:5001/orgs/x/images/docker.io/library/postgres@sha256:9",
+        "env" => %{"POSTGRES_HOST_AUTH_METHOD" => "trust"},
+        "capabilities" => ["CHOWN", "SETUID"],
+        "port" => 5432
+      }
+    },
+    "warm" => nil,
+    "workspace" => %{"capabilities" => []}
+  }
 
   defp substrate_ok do
     stub(Bree.SubstrateMock, :create_atespace, fn "bree-acme" -> {:ok, :ok} end)
@@ -66,6 +79,7 @@ defmodule Bree.BuildsTest do
     stub(Bree.SubstrateMock, :create_tag, fn _, _, _ -> {:ok, :ok} end)
     stub(Bree.SubstrateMock, :get_tag, fn _, _ -> {:ok, %{ready: true}} end)
     stub(Bree.SubstrateMock, :delete_actor, fn _, _ -> {:ok, %{}} end)
+    stub(Bree.SubstrateMock, :get_actor, fn _, name -> {:ok, %{name: name, state: :running}} end)
   end
 
   defp await(build) do
@@ -111,6 +125,60 @@ defmodule Bree.BuildsTest do
     assert repo_id == ctx.repo.id
     assert {:ok, {template, tag}} = Builds.template(build)
     assert {template, tag} == {build.template, build.warm_tag}
+  end
+
+  test "an image service runs beside the workspace, and the build waits for it before its snapshot",
+       ctx do
+    built("img@sha256:5", @image_runtime)
+    substrate_ok()
+    test = self()
+
+    expect(Bree.SubstrateMock, :create_actor_template, fn _, _, t ->
+      send(test, {:containers, t.containers})
+      {:ok, :ok}
+    end)
+
+    expect(Bree.RunnerMock, :start_services, fn _, services ->
+      assert services == %{"pg" => %{"port" => 5432}}
+      {:ok, %{}}
+    end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert %Build{status: "ready", warm_tag: "warm-" <> _} = await(build)
+
+    assert_received {:containers, [workspace, pg]}
+    assert workspace.image == "img@sha256:5"
+
+    assert %{
+             name: "service-pg",
+             image: "localhost:5001/orgs/x/images/docker.io/library/postgres@sha256:9",
+             env: [%{name: "POSTGRES_HOST_AUTH_METHOD", value: "trust"}]
+           } = pg
+
+    assert pg.security_context.capabilities.add == ["CHOWN", "SETUID"]
+  end
+
+  @tag :capture_log
+  test "a service that stops before the snapshot fails the build, naming it", ctx do
+    built("img@sha256:6", @image_runtime)
+    substrate_ok()
+    expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+
+    stub(Bree.SubstrateMock, :get_actor, fn _, name ->
+      {:ok,
+       %{
+         name: name,
+         state: :crashed,
+         crash_message: ~s(while restoring "service-pg" application container: exit status 128)
+       }}
+    end)
+
+    stub(Bree.RunnerMock, :start_services, fn _, _ -> {:error, %{status: 503, message: "x"}} end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert %Build{status: "failed", error: error} = await(build)
+    assert error =~ "the service pg stopped before the workspace was snapshotted"
+    assert error =~ "services.pg.capabilities"
   end
 
   test "a build with the same image and runtime reuses the ready one's template and tag", ctx do
