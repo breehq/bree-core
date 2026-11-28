@@ -41,6 +41,35 @@ defmodule Bree.Builds do
 
   def start(_scope, _path, _ref, _environment, _opts), do: {:error, :not_an_owner}
 
+  @doc "How the organization's builds run (ADR 0023), its defaults when unset."
+  def settings(org_id) do
+    Repo.with_org(org_id, fn -> Repo.get(Bree.Builds.Settings, org_id) end) ||
+      %Bree.Builds.Settings{org_id: org_id}
+  end
+
+  @doc "Changes how the organization's builds run, for an owner."
+  def put_settings(%Scope{org: org, principal: %{role: "owner"} = principal}, attrs) do
+    Repo.with_org(org.id, fn ->
+      changeset = Bree.Builds.Settings.changeset(settings(org.id), attrs)
+
+      save =
+        if Ecto.get_meta(changeset.data, :state) == :loaded,
+          do: &Repo.update/1,
+          else: &Repo.insert/1
+
+      with {:ok, saved} <- save.(changeset) do
+        Audit.record!(org.id, "build.settings_changed",
+          principal_id: principal.id,
+          data: Map.take(saved, [:executor_idle_minutes])
+        )
+
+        {:ok, saved}
+      end
+    end)
+  end
+
+  def put_settings(_scope, _attrs), do: {:error, :not_an_owner}
+
   @doc "The organization's tool caches (ADR 0023)."
   def tool_caches(%Scope{org: org}), do: Bree.Builder.tool_caches(org.id)
 

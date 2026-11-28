@@ -266,6 +266,31 @@ defmodule Bree.BuildsTest do
     assert cancelled.principal_id == ctx.owner.principal.id
   end
 
+  test "build settings: owners set how long executors stay warm, and builds carry it", ctx do
+    assert Builds.settings(ctx.org.id).executor_idle_minutes == nil
+
+    assert {:error, :not_an_owner} =
+             Builds.put_settings(ctx.member, %{"executor_idle_minutes" => 60})
+
+    assert {:error, %Ecto.Changeset{}} =
+             Builds.put_settings(ctx.owner, %{"executor_idle_minutes" => -1})
+
+    assert {:ok, _} = Builds.put_settings(ctx.owner, %{"executor_idle_minutes" => 60})
+    assert {:ok, _} = Builds.put_settings(ctx.owner, %{"executor_idle_minutes" => 90})
+    assert Builds.settings(ctx.org.id).executor_idle_minutes == 90
+
+    test = self()
+
+    expect(Bree.BuilderMock, :build, fn _org, request, _fun ->
+      send(test, {:idle, request.executor_idle_seconds})
+      {:ok, %{"event" => "failed", "message" => "stop here"}}
+    end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    await(build)
+    assert_received {:idle, 5400}
+  end
+
   test "an image service runs beside the workspace, and the build waits for it before its snapshot",
        ctx do
     built("img@sha256:5", @image_runtime)

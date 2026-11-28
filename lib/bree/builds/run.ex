@@ -103,6 +103,13 @@ defmodule Bree.Builds.Run do
     end
   end
 
+  defp executor_idle(org_id) do
+    case Builds.settings(org_id).executor_idle_minutes do
+      nil -> 0
+      minutes -> minutes * 60
+    end
+  end
+
   # Only builds of the default branch write tool caches (ADR 0023).
   defp trusted?(%Build{task_id: nil, ref: "refs/heads/" <> branch, repository_id: id})
        when is_binary(id) do
@@ -121,7 +128,8 @@ defmodule Bree.Builds.Run do
       build: build.id,
       trusted: trusted?(build),
       no_cache: build.options["no_cache"] == true,
-      rerun: build.options["rerun"] || []
+      rerun: build.options["rerun"] || [],
+      executor_idle_seconds: executor_idle(build.org_id)
     }
 
     case Builder.build(org.id, request, &builder_event(build, &1)) do
