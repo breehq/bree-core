@@ -26,11 +26,17 @@ defmodule Bree.Builder do
               {:ok, %{tree: String.t(), environments: [String.t()], digests: map}} | error
   @doc "Runs a build, calling `fun` with each event, and returns the last."
   @callback build(Ecto.UUID.t(), map(), (map() -> any())) :: {:ok, map()} | error
+  @doc "The organization's tool caches: `%{\"name\", \"layers\", \"bytes\", \"created\"}` (ADR 0023)."
+  @callback tool_caches(Ecto.UUID.t()) :: {:ok, [map()]} | error
+  @doc "Empties a tool cache, so builds start it afresh."
+  @callback evict_tool_cache(Ecto.UUID.t(), String.t()) :: :ok | error
 
   def validate(envs), do: impl().validate(envs)
   def fetch_git(org_id, url, ref, credential), do: impl().fetch_git(org_id, url, ref, credential)
   def put_archive(org_id, archive), do: impl().put_archive(org_id, archive)
   def build(org_id, request, fun), do: impl().build(org_id, request, fun)
+  def tool_caches(org_id), do: impl().tool_caches(org_id)
+  def evict_tool_cache(org_id, name), do: impl().evict_tool_cache(org_id, name)
 
   defp impl, do: Application.get_env(:bree, __MODULE__, [])[:impl] || Bree.Builder.HTTP
 end

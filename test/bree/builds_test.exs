@@ -161,6 +161,51 @@ defmodule Bree.BuildsTest do
     refute Enum.any?(events, &(&1.action == "build.anything_else"))
   end
 
+  test "a forced build tells the builder what to rerun, and the audit log keeps it", ctx do
+    test = self()
+
+    expect(Bree.BuilderMock, :build, fn _org, request, _fun ->
+      send(test, {:request, request})
+      {:ok, %{"event" => "failed", "message" => "stop here"}}
+    end)
+
+    {:ok, build} =
+      Builds.start(ctx.owner, "acme/api", nil, "demo",
+        follow: true,
+        rerun: ["seed"],
+        no_cache: false
+      )
+
+    await(build)
+    assert_received {:request, %{rerun: ["seed"], no_cache: false}}
+    assert Builds.get(ctx.org.id, build.id).options == %{"rerun" => ["seed"]}
+
+    forced =
+      Bree.Repo.with_org(ctx.org.id, fn ->
+        Bree.Repo.one(from e in Bree.Audit.Event, where: e.action == "build.forced")
+      end)
+
+    assert forced.data == %{"rerun" => ["seed"]}
+    assert forced.principal_id == ctx.owner.principal.id
+  end
+
+  test "only owners evict tool caches, and evictions are audited", ctx do
+    expect(Bree.BuilderMock, :evict_tool_cache, fn org_id, "npm" ->
+      assert org_id == ctx.org.id
+      :ok
+    end)
+
+    assert {:error, :not_an_owner} = Builds.evict_tool_cache(ctx.member, "npm")
+    assert :ok = Builds.evict_tool_cache(ctx.owner, "npm")
+
+    evicted =
+      Bree.Repo.with_org(ctx.org.id, fn ->
+        Bree.Repo.one(from e in Bree.Audit.Event, where: e.action == "tool_cache.evicted")
+      end)
+
+    assert evicted.data == %{"name" => "npm"}
+  end
+
   test "an image service runs beside the workspace, and the build waits for it before its snapshot",
        ctx do
     built("img@sha256:5", @image_runtime)

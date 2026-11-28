@@ -70,7 +70,7 @@ defmodule Bree.Workspaces do
   with uncommitted changes. Returns the build; when it's not reused, its
   outcome reaches the agent as a message from the core.
   """
-  def build(%Task{} = task, %Principal{} = principal, name) do
+  def build(%Task{} = task, %Principal{} = principal, name, opts \\ []) do
     agent = Bree.Tasks.agent!(task)
     org = Repo.get!(Organization, task.org_id)
     repo = Repo.get!(Repository, task.repository_id)
@@ -81,7 +81,7 @@ defmodule Bree.Workspaces do
          {:ok, stored} <- builder(Builder.put_archive(org.id, archive)),
          {:ok, name} <- Builds.pick_environment(stored.environments, name),
          true <- name != nil || {:error, "the workspace defines no environments"} do
-      case Builds.from_workspace(org, principal, task, repo, name, stored, head) do
+      case Builds.from_workspace(org, principal, task, repo, name, stored, head, opts) do
         {:reused, build} ->
           {:ok, build, :reused}
 

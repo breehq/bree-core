@@ -41,6 +41,33 @@ defmodule Bree.Builds do
 
   def start(_scope, _path, _ref, _environment, _opts), do: {:error, :not_an_owner}
 
+  @doc "The organization's tool caches (ADR 0023)."
+  def tool_caches(%Scope{org: org}), do: Bree.Builder.tool_caches(org.id)
+
+  @doc "Empties a tool cache, for an owner, so builds start it afresh."
+  def evict_tool_cache(%Scope{org: org, principal: %{role: "owner"} = principal}, name)
+      when is_binary(name) do
+    with :ok <- Bree.Builder.evict_tool_cache(org.id, name) do
+      Repo.with_org(org.id, fn ->
+        Audit.record!(org.id, "tool_cache.evicted",
+          principal_id: principal.id,
+          data: %{name: name}
+        )
+      end)
+
+      :ok
+    end
+  end
+
+  def evict_tool_cache(_scope, _name), do: {:error, :not_an_owner}
+
+  # What forces a build to rerun steps, kept with it.
+  defp options(opts) do
+    %{}
+    |> then(&if(opts[:no_cache], do: Map.put(&1, "no_cache", true), else: &1))
+    |> then(&if(opts[:rerun] not in [nil, []], do: Map.put(&1, "rerun", opts[:rerun]), else: &1))
+  end
+
   @doc """
   The build a task's workspace starts from: a build of the same environment
   and digest that hasn't failed, or a new one (ADR 0022).
@@ -71,12 +98,14 @@ defmodule Bree.Builds do
         repo,
         name,
         stored,
-        head
+        head,
+        opts \\ []
       ) do
     source = %{tree: stored.tree, ref: nil, commit: head, digests: stored.digests}
     digest = digest_of(source, name)
+    ready = if opts[:no_cache], do: nil, else: latest(org.id, repo.id, name, digest, ["ready"])
 
-    case latest(org.id, repo.id, name, digest, ["ready"]) do
+    case ready do
       %Build{} = ready ->
         build =
           Repo.with_org(org.id, fn ->
@@ -109,7 +138,7 @@ defmodule Bree.Builds do
         {:reused, build}
 
       nil ->
-        {:started, create(org, principal, repo, name, source, task: task)}
+        {:started, create(org, principal, repo, name, source, Keyword.put(opts, :task, task))}
     end
   end
 
@@ -194,6 +223,7 @@ defmodule Bree.Builds do
             ref: fetched.ref,
             commit: fetched.commit,
             digest: digest_of(fetched, name),
+            options: options(opts),
             status: "building"
           })
 
@@ -207,9 +237,18 @@ defmodule Bree.Builds do
             commit: fetched.commit,
             tree: fetched.tree,
             digest: digest_of(fetched, name),
-            task_id: opts[:task] && opts[:task].id
+            task_id: opts[:task] && opts[:task].id,
+            options: build.options
           }
         )
+
+        if build.options != %{} do
+          Audit.record!(org.id, "build.forced",
+            principal_id: principal.id,
+            subject: build,
+            data: build.options
+          )
+        end
 
         build
       end)

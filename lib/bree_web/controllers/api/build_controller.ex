@@ -18,8 +18,17 @@ defmodule BreeWeb.Api.BuildController do
   def create(conn, %{"repository" => path} = params) when is_binary(path) do
     follow = params["follow"] in [true, "true"]
 
+    rerun =
+      case params["rerun"] do
+        list when is_list(list) -> Enum.filter(list, &is_binary/1)
+        s when is_binary(s) and s != "" -> String.split(s, ",", trim: true)
+        _ -> []
+      end
+
     case Builds.start(conn.assigns.scope, path, params["ref"], params["environment"],
-           follow: follow
+           follow: follow,
+           no_cache: params["no_cache"] in [true, "true"],
+           rerun: rerun
          ) do
       {:ok, build} when follow ->
         stream(conn, build)

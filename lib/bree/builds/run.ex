@@ -97,7 +97,9 @@ defmodule Bree.Builds.Run do
       environment: build.environment,
       tree: build.tree,
       build: build.id,
-      trusted: trusted?(build)
+      trusted: trusted?(build),
+      no_cache: build.options["no_cache"] == true,
+      rerun: build.options["rerun"] || []
     }
 
     case Builder.build(org.id, request, &builder_event(build, &1)) do

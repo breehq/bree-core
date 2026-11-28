@@ -87,6 +87,19 @@ defmodule Bree.Builder.HTTP do
     end
   end
 
+  @impl true
+  def tool_caches(org_id) do
+    with {:ok, %{"tool_caches" => caches}} <- request(:get, "/v0/orgs/#{org_id}/tool-caches", []) do
+      {:ok, caches}
+    end
+  end
+
+  @impl true
+  def evict_tool_cache(org_id, name) do
+    with {:ok, _} <- request(:delete, "/v0/orgs/#{org_id}/tool-caches/#{URI.encode(name)}", []),
+         do: :ok
+  end
+
   defp request(method, path, opts) do
     with {:ok, token} <- token() do
       req =

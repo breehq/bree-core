@@ -24,6 +24,8 @@ defmodule Bree.Builds.Build do
     field :commit, :string
     field :digest, :string
     field :task_id, :binary_id
+    # How it was asked for: "no_cache" reruns every step, "rerun" the steps named.
+    field :options, :map, default: %{}
     field :status, :string
     field :steps, :map, default: %{}
     field :image, :string
