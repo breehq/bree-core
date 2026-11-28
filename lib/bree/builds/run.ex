@@ -13,6 +13,8 @@ defmodule Bree.Builds.Run do
   """
   require Logger
   alias Bree.{Builder, Builds, Runner, Substrate}
+
+  @builder_audits ~w(build.step_egress build.tool_cache_written)
   alias Bree.Builds.{Build, Template}
   alias Bree.Runtimes.Spec
 
@@ -124,6 +126,23 @@ defmodule Bree.Builds.Run do
   end
 
   defp builder_event(build, %{"event" => "log"} = e), do: emit(build, e)
+
+  # What the build did that the audit log keeps (rule 8), attributed to the build's principal.
+  defp builder_event(build, %{"event" => "audit", "action" => action, "data" => data})
+       when action in @builder_audits and is_map(data) do
+    Bree.Audit.record!(build.org_id, action,
+      principal_id: build.principal_id,
+      subject: build,
+      data: data
+    )
+  end
+
+  defp builder_event(build, %{"event" => "audit", "action" => action}) do
+    Logger.warning("ignored an unknown audit action from the builder: #{inspect(action)}",
+      build_id: build.id
+    )
+  end
+
   defp builder_event(_build, _e), do: :ok
 
   defp steps_of(build_id), do: Process.get({:steps, build_id}, %{})

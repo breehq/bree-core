@@ -2,6 +2,7 @@ defmodule Bree.BuildsTest do
   use Bree.DataCase, async: false
 
   import Mox
+  import Ecto.Query
   alias Bree.{Accounts, Builds, Fixtures, Scope}
   alias Bree.Builds.Build
 
@@ -125,6 +126,39 @@ defmodule Bree.BuildsTest do
     assert repo_id == ctx.repo.id
     assert {:ok, {template, tag}} = Builds.template(build)
     assert {template, tag} == {build.template, build.warm_tag}
+  end
+
+  test "what the builder reports for the audit log is recorded, attributed to the build's principal",
+       ctx do
+    expect(Bree.BuilderMock, :build, fn _org, _request, fun ->
+      fun.(%{
+        "event" => "audit",
+        "step" => "tools",
+        "action" => "build.step_egress",
+        "data" => %{
+          "step" => "tools",
+          "connections" => [
+            %{"host" => "deb.debian.org", "port" => 80, "decision" => "allowed", "count" => 3}
+          ]
+        }
+      })
+
+      fun.(%{"event" => "audit", "action" => "build.anything_else", "data" => %{}})
+      {:ok, %{"event" => "failed", "message" => "stop here"}}
+    end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    await(build)
+
+    events =
+      Bree.Repo.with_org(ctx.org.id, fn ->
+        Bree.Repo.all(from e in Bree.Audit.Event, where: like(e.action, "build.%"))
+      end)
+
+    egress = Enum.find(events, &(&1.action == "build.step_egress"))
+    assert egress.principal_id == ctx.owner.principal.id
+    assert [%{"host" => "deb.debian.org", "count" => 3}] = egress.data["connections"]
+    refute Enum.any?(events, &(&1.action == "build.anything_else"))
   end
 
   test "an image service runs beside the workspace, and the build waits for it before its snapshot",
