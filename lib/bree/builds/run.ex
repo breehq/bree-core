@@ -79,8 +79,24 @@ defmodule Bree.Builds.Run do
     end
   end
 
+  # Only builds of the default branch write tool caches (ADR 0023).
+  defp trusted?(%Build{task_id: nil, ref: "refs/heads/" <> branch, repository_id: id})
+       when is_binary(id) do
+    case Bree.Repo.get(Bree.Git.Repository, id) do
+      %{default_branch: ^branch} -> true
+      _ -> false
+    end
+  end
+
+  defp trusted?(_build), do: false
+
   defp image(org, build) do
-    request = %{environment: build.environment, tree: build.tree, build: build.id}
+    request = %{
+      environment: build.environment,
+      tree: build.tree,
+      build: build.id,
+      trusted: trusted?(build)
+    }
 
     case Builder.build(org.id, request, &builder_event(build, &1)) do
       {:ok, %{"event" => "built", "image" => image, "runtime" => runtime}} ->
