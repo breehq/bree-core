@@ -41,7 +41,12 @@ config :bree, Bree.Tools,
     Bree.Tools.Tasks.TaskEvents,
     Bree.Tools.Tasks.StopTask,
     Bree.Tools.Tasks.CancelTask,
-    Bree.Tools.Git.OpenPullRequest
+    Bree.Tools.Git.OpenPullRequest,
+    Bree.Tools.Environments.ValidateEnvironment,
+    Bree.Tools.Environments.BuildEnvironment,
+    Bree.Tools.Environments.RunInEnvironment,
+    Bree.Tools.Environments.EnvironmentInfo,
+    Bree.Tools.Environments.MoveToEnvironment
   ]
 
 # Configure Elixir's Logger

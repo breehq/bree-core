@@ -23,7 +23,106 @@ defmodule Bree.FakeRunner do
   end
 
   @impl true
-  def info(_t), do: {:ok, %{"last_seq" => 0}}
+  def info({_, actor} = t),
+    do: {:ok, %{"last_seq" => length(log(t)), "acp_session_id" => session_id(actor)}}
+
+  defp session_id(actor), do: Agent.get(__MODULE__, &get_in(&1, [:session_ids, actor]))
+
+  @doc "Workspace files and session archives, by actor: what was put and exported."
+  def files({_, actor}), do: Agent.get(__MODULE__, &get_in(&1, [:files, actor]))
+
+  @doc "Sets an actor's workspace files, which `archive_files` returns as a tar."
+  def put_workspace({_, actor}, files),
+    do: Agent.update(__MODULE__, &put_in(&1, [Access.key(:workspaces, %{}), actor], files))
+
+  @doc "The next archive or import calls fail with this message."
+  def fail_archives(message), do: Agent.update(__MODULE__, &Map.put(&1, :fail_archives, message))
+
+  @impl true
+  def archive_files({_, actor}, body) do
+    with :ok <- archive_failure() do
+      files = Agent.get(__MODULE__, &get_in(&1, [:workspaces, actor])) || %{}
+      wanted = Map.get(body, :paths, [])
+
+      chosen =
+        for {path, data} <- files,
+            Map.get(body, :tracked, false) or Enum.any?(wanted, &String.starts_with?(path, &1)),
+            do: {String.to_charlist(path), data}
+
+      {:ok, tar([{~c"manifest", Jason.encode!(body)} | chosen])}
+    end
+  end
+
+  @impl true
+  def copy_files({_, actor_from} = from, {_, actor}, body) do
+    Agent.update(
+      __MODULE__,
+      &Map.update(&1, :copies, [{actor_from, actor, body}], fn c ->
+        c ++ [{actor_from, actor, body}]
+      end)
+    )
+
+    with {:ok, archive} <- archive_files(from, body),
+         :ok <- restore_failure(body) do
+      Agent.update(__MODULE__, &put_in(&1, [Access.key(:files, %{}), actor], archive))
+
+      {:ok,
+       if(Map.get(body, :repository) == "local",
+         do: %{"files" => 1, "repository" => %{"wants" => 1}},
+         else: %{"files" => 1}
+       )}
+    end
+  end
+
+  @doc "Every copy of workspace files: `{from, to, body}`."
+  def copies, do: Agent.get(__MODULE__, &Map.get(&1, :copies, []))
+
+  @doc "The next copy of a repository's own work can't be restored."
+  def fail_restore, do: Agent.update(__MODULE__, &Map.put(&1, :fail_restore, true))
+
+  defp restore_failure(%{repository: "local"}) do
+    if Agent.get_and_update(__MODULE__, &Map.pop(&1, :fail_restore)),
+      do: {:error, %{status: 409, error: "repository_not_restored", message: "fetch failed"}},
+      else: :ok
+  end
+
+  defp restore_failure(_body), do: :ok
+
+  @impl true
+  def copy_session({_, from}, {_, actor}, _harness, _cwd) do
+    with :ok <- archive_failure() do
+      archive = tar([{~c"session", "transcript of " <> from}])
+      Agent.update(__MODULE__, &put_in(&1, [Access.key(:imported, %{}), actor], archive))
+      {:ok, %{"files" => 1}}
+    end
+  end
+
+  def imported({_, actor}), do: Agent.get(__MODULE__, &get_in(&1, [:imported, actor]))
+
+  defp archive_failure do
+    case Agent.get_and_update(__MODULE__, &Map.pop(&1, :fail_archives)) do
+      nil -> :ok
+      message -> {:error, %{status: 400, error: "bad_archive", message: message}}
+    end
+  end
+
+  defp tar(entries) do
+    {:ok, fd} = :file.open([], [:ram, :read, :write, :binary])
+
+    {:ok, tar} =
+      :erl_tar.init(fd, :write, fn
+        :write, {fd, data} -> :file.write(fd, data)
+        :position, {fd, pos} -> :file.position(fd, pos)
+        :read2, {fd, size} -> :file.read(fd, size)
+        :close, _fd -> :ok
+      end)
+
+    for {name, data} <- entries, do: :ok = :erl_tar.add(tar, data, name, [])
+    :ok = :erl_tar.close(tar)
+    {:ok, _} = :file.position(fd, 0)
+    {:ok, bin} = :file.read(fd, 100_000_000)
+    :zlib.gzip(bin)
+  end
 
   @doc "The next `n` session or message requests fail with 503, like a sandbox the router can't reach."
   def unreachable(n), do: Agent.update(__MODULE__, &Map.put(&1, :unreachable, n))
@@ -37,7 +136,9 @@ defmodule Bree.FakeRunner do
         Map.update(state, :sessions, %{actor => body}, &Map.put(&1, actor, body))
       end)
 
-      {:ok, %{"harness_state" => "ready", "acp_session_id" => "sess-" <> actor}}
+      id = Map.get(body, :acp_session_id) || "sess-" <> actor
+      Agent.update(__MODULE__, &put_in(&1, [Access.key(:session_ids, %{}), actor], id))
+      {:ok, %{"harness_state" => "ready", "acp_session_id" => id}}
     end
   end
 
@@ -125,6 +226,18 @@ defmodule Bree.FakeRunner do
               })
             ])
 
+          take_failing() ->
+            append(actor, [
+              answer,
+              running,
+              update(%{
+                "sessionUpdate" => "state_update",
+                "state" => "idle",
+                "stopReason" => "error",
+                "error" => %{"message" => "the model failed"}
+              })
+            ])
+
           true ->
             append(actor, [answer, running, chunk("echo: " <> text), idle()])
         end
@@ -174,6 +287,18 @@ defmodule Bree.FakeRunner do
   defp idle,
     do:
       update(%{"sessionUpdate" => "state_update", "state" => "idle", "stopReason" => "end_turn"})
+
+  @doc "The next `n` runs that start end in an error."
+  def fail_runs(n), do: Agent.update(__MODULE__, &Map.put(&1, :failing, n))
+
+  defp take_failing do
+    Agent.get_and_update(__MODULE__, fn state ->
+      case Map.get(state, :failing, 0) do
+        n when n > 0 -> {true, Map.put(state, :failing, n - 1)}
+        _ -> {false, state}
+      end
+    end)
+  end
 
   defp take_unreachable do
     Agent.get_and_update(__MODULE__, fn state ->

@@ -20,6 +20,13 @@ defmodule Bree.Runner do
   @callback start_services(target, map()) :: {:ok, map()} | error
   @doc "Runs a command in the workspace: `%{command, env, timeout_s}`."
   @callback exec(target, map()) :: {:ok, map()} | error
+  @doc "A gzipped tar of workspace files: `%{paths, tracked, git}` (ADR 0022)."
+  @callback archive_files(target, map()) :: {:ok, binary} | error
+  @doc "Streams workspace files (`archive_files`'s body) from one sandbox into another's workspace."
+  @callback copy_files(from :: target, to :: target, map()) :: {:ok, map()} | error
+  @doc "Streams the harness's session files from one sandbox into another, before its session is configured."
+  @callback copy_session(from :: target, to :: target, harness :: String.t(), cwd :: String.t()) ::
+              {:ok, map()} | error
   @doc "Streams the log after `after_seq` for up to `wait` seconds, calling `fun` for each entry."
   @callback stream_log(target, non_neg_integer(), non_neg_integer(), (map() -> any())) ::
               :ok | error
@@ -32,5 +39,11 @@ defmodule Bree.Runner do
   def put_git(t, identity), do: impl().put_git(t, identity)
   def start_services(t, services), do: impl().start_services(t, services)
   def exec(t, body), do: impl().exec(t, body)
+  def archive_files(t, body), do: impl().archive_files(t, body)
+  def copy_files(from, to, body), do: impl().copy_files(from, to, body)
+
+  def copy_session(from, to, harness, cwd),
+    do: impl().copy_session(from, to, harness, cwd)
+
   def stream_log(t, after_seq, wait, fun), do: impl().stream_log(t, after_seq, wait, fun)
 end

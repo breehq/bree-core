@@ -347,6 +347,8 @@ defmodule Bree.Tasks do
       branch: task.branch,
       pull_request: task.pull_request && %{number: task.pull_request, url: task.pull_request_url},
       sandbox: agent.status,
+      build: (b = task.build_id && Builds.get(task.org_id, task.build_id)) && build_summary(b),
+      moving: agent.pending_move && agent.pending_move["build_id"],
       runs: Agents.runs_count(agent.id),
       current_run: last && Map.take(last, [:id, :status, :stop_reason, :error]),
       pending_messages: Agents.pending_count(agent.id),
@@ -453,6 +455,68 @@ defmodule Bree.Tasks do
   end
 
   def run_ended(_agent, _run), do: :ok
+
+  @doc "Records the build a task's agent moved into (ADR 0022)."
+  def moved(%Agent{kind: "task"} = agent, build) do
+    Repo.get_by!(Task, agent_id: agent.id)
+    |> Ecto.Changeset.change(build_id: build.id, environment: build.environment)
+    |> Repo.update!()
+  end
+
+  @doc """
+  What a task's workspace was built from, what its branch defines now, and
+  the builds the task asked for (ADR 0022). With `branch: true` it fetches the
+  branch to compare digests.
+  """
+  def environment(%Task{} = task, opts \\ []) do
+    build = task.build_id && Builds.get(task.org_id, task.build_id)
+    repo = Repo.get!(Repository, task.repository_id)
+
+    %{
+      environment: task.environment,
+      build: build && build_summary(build),
+      branch: if(opts[:branch], do: branch_environments(repo, task, build)),
+      requested_builds: for(b <- Builds.for_task_list(task.org_id, task.id), do: build_summary(b))
+    }
+  end
+
+  defp build_summary(b) do
+    %{
+      id: b.id,
+      environment: b.environment,
+      status: b.status,
+      source: if(b.task_id && is_nil(b.ref), do: "workspace", else: "branch"),
+      ref: b.ref,
+      commit: b.commit,
+      digest: b.digest,
+      error: b.error,
+      created_at: b.inserted_at
+    }
+  end
+
+  defp branch_environments(repo, task, build) do
+    branch = task.branch || repo.default_branch
+
+    case fetch(repo, branch) do
+      {:ok, fetched} ->
+        digest = task.environment && fetched.digests[task.environment]
+
+        %{
+          name: branch,
+          commit: fetched.commit,
+          environments: fetched.environments,
+          same_as_workspace:
+            cond do
+              is_nil(task.environment) -> fetched.environments == []
+              is_nil(build) or is_nil(build.digest) or is_nil(digest) -> nil
+              true -> digest == build.digest
+            end
+        }
+
+      {:error, message} ->
+        %{name: branch, error: message}
+    end
+  end
 
   @doc false
   def message_failed(%Agent{kind: "task"} = agent, %Message{} = message) do

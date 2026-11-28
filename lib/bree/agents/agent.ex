@@ -18,6 +18,11 @@ defmodule Bree.Agents.Agent do
     field :last_error, :string
     field :event_cursor, :integer, default: 0
     field :acp_session_id, :string
+    # The runner's log restarts in a new sandbox; its events are stored after the old one's.
+    field :seq_offset, :integer, default: 0
+    field :previous_actor, :string
+    field :next_actor, :string
+    field :pending_move, :map
     timestamps()
   end
 

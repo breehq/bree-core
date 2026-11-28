@@ -1,7 +1,7 @@
 defmodule Bree.Builder do
   @moduledoc """
   The core's client for bree-builder (ADR 0016): validating definitions,
-  fetching git refs into its per-organization source store, and building images.
+  fetching git refs and workspace archives into its per-organization source store, and building images.
   The builder authenticates the core by its service-account token.
   """
 
@@ -14,17 +14,22 @@ defmodule Bree.Builder do
           tree: String.t(),
           commit: String.t(),
           ref: String.t(),
-          environments: [String.t()]
+          environments: [String.t()],
+          digests: %{String.t() => String.t()}
         }
 
   @doc "Fetches a git ref into the organization's source store: its tree, commit, full ref name and the environments it defines."
   @callback fetch_git(Ecto.UUID.t(), String.t(), String.t() | nil, map() | nil) ::
               {:ok, fetched} | error
+  @doc "Stores a gzipped tar of a workspace's files as a tree: its digest, the environments it defines and their digests."
+  @callback put_archive(Ecto.UUID.t(), binary) ::
+              {:ok, %{tree: String.t(), environments: [String.t()], digests: map}} | error
   @doc "Runs a build, calling `fun` with each event, and returns the last."
   @callback build(Ecto.UUID.t(), map(), (map() -> any())) :: {:ok, map()} | error
 
   def validate(envs), do: impl().validate(envs)
   def fetch_git(org_id, url, ref, credential), do: impl().fetch_git(org_id, url, ref, credential)
+  def put_archive(org_id, archive), do: impl().put_archive(org_id, archive)
   def build(org_id, request, fun), do: impl().build(org_id, request, fun)
 
   defp impl, do: Application.get_env(:bree, __MODULE__, [])[:impl] || Bree.Builder.HTTP

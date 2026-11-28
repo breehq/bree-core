@@ -58,7 +58,8 @@ defmodule Bree.CoordinatorTest do
       tree: String.duplicate("a", 64),
       commit: String.duplicate("c", 40),
       ref: "refs/heads/" <> (ref || "main"),
-      environments: environments
+      environments: environments,
+      digests: Map.new(environments, &{&1, "d-" <> &1})
     }
   end
 
@@ -283,9 +284,10 @@ defmodule Bree.CoordinatorTest do
         repository_id: ctx.repo.id,
         environment: "api",
         principal_id: ctx.ada.id,
-        tree: String.duplicate("a", 64),
+        tree: String.duplicate("b", 64),
         ref: "refs/heads/main",
         commit: String.duplicate("c", 40),
+        digest: "d-api",
         status: "ready",
         template: "env-api",
         warm_tag: "warm-api"

@@ -24,6 +24,10 @@ defmodule Bree.GitProvider do
               {:ok, delivery}
               | {:error, :not_configured | :unsigned | :bad_signature | :malformed}
 
+  @doc "The branch a verified push delivery moved, or `:ignore` for anything else."
+  @callback pushed_branch(event :: String.t(), payload :: map) ::
+              {:ok, %{repository: String.t(), branch: String.t()}} | :ignore
+
   @type tokens :: Bree.Git.UserTokens.tokens()
   @type account :: %{external_id: String.t(), account: String.t()}
   @type repository :: %{external_id: String.t(), path: String.t(), default_branch: String.t()}

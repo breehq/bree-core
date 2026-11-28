@@ -38,7 +38,8 @@ defmodule Bree.Agents do
     })
   end
 
-  defp actor_name(kind) do
+  @doc "A new actor name for an agent of `kind`."
+  def actor_name(kind) do
     suffix = :crypto.strong_rand_bytes(8) |> Base.encode32(case: :lower, padding: false)
     "#{String.first(kind)}-#{suffix}"
   end

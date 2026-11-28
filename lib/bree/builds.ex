@@ -4,7 +4,8 @@ defmodule Bree.Builds do
   repository's `.bree/` defines, at one commit. `Bree.Builds.Run` builds its
   image with bree-builder, turns it into a template, runs the warm stage on
   Substrate and tags the result. Tasks start from a build of their commit;
-  a build of the same tree is reused.
+  a build of the same digest, which names what it's built from, is reused
+  (ADR 0022).
 
   Each build's events are broadcast on `Bree.PubSub` as
   `{:build_event, build_id, event}`; the last is `ready` or `failed`.
@@ -42,7 +43,7 @@ defmodule Bree.Builds do
 
   @doc """
   The build a task's workspace starts from: a build of the same environment
-  and tree that hasn't failed, or a new one.
+  and digest that hasn't failed, or a new one (ADR 0022).
   """
   def for_task(
         %Organization{} = org,
@@ -52,18 +53,105 @@ defmodule Bree.Builds do
         fetched
       ) do
     existing =
-      Repo.with_org(org.id, fn ->
-        Repo.one(
-          from b in Build,
-            where:
-              b.org_id == ^org.id and b.repository_id == ^repo.id and b.environment == ^name and
-                b.tree == ^fetched.tree and b.status != "failed",
-            order_by: [desc: b.inserted_at],
-            limit: 1
-        )
-      end)
+      latest(org.id, repo.id, name, digest_of(fetched, name), ["ready", "building", "warming"])
 
     existing || create(org, principal, repo, name, fetched, [])
+  end
+
+  @doc """
+  Builds an environment from a task's workspace: its files as stored by the
+  builder (`stored`, with `tree` and `digests`) and the workspace's HEAD
+  (ADR 0022). A ready build of the same digest is reused at once, as a build
+  of its own for the task.
+  """
+  def from_workspace(
+        %Organization{} = org,
+        %Principal{} = principal,
+        task,
+        repo,
+        name,
+        stored,
+        head
+      ) do
+    source = %{tree: stored.tree, ref: nil, commit: head, digests: stored.digests}
+    digest = digest_of(source, name)
+
+    case latest(org.id, repo.id, name, digest, ["ready"]) do
+      %Build{} = ready ->
+        build =
+          Repo.with_org(org.id, fn ->
+            Repo.insert!(%Build{
+              org_id: org.id,
+              repository_id: repo.id,
+              environment: name,
+              principal_id: principal.id,
+              task_id: task.id,
+              tree: stored.tree,
+              commit: head,
+              digest: digest,
+              status: "ready",
+              steps: ready.steps,
+              image: ready.image,
+              runtime: ready.runtime,
+              key: ready.key,
+              template: ready.template,
+              warm_tag: ready.warm_tag,
+              finished_at: now()
+            })
+          end)
+
+        Audit.record!(org.id, "build.reused",
+          principal_id: principal.id,
+          subject: build,
+          data: %{task_id: task.id, environment: name, digest: digest, from: ready.id}
+        )
+
+        {:reused, build}
+
+      nil ->
+        {:started, create(org, principal, repo, name, source, task: task)}
+    end
+  end
+
+  @doc """
+  After a push to a branch, builds each environment it defines whose digest
+  has no build yet, as Bree, so tasks on it don't wait (ADR 0022).
+  """
+  def on_push(%Repository{} = repo, branch) do
+    org = Repo.get!(Organization, repo.org_id)
+    bree = Repo.get_by!(Principal, org_id: org.id, kind: "bree")
+
+    with {:ok, fetched} <- Bree.Git.fetch(repo, branch) do
+      started =
+        for name <- fetched.environments,
+            latest(org.id, repo.id, name, digest_of(fetched, name), [
+              "ready",
+              "building",
+              "warming"
+            ]) ==
+              nil do
+          create(org, bree, repo, name, fetched, []).id
+        end
+
+      {:ok, started}
+    end
+  end
+
+  defp digest_of(source, name), do: get_in(source, [:digests, name])
+
+  defp latest(_org_id, _repo_id, _name, nil, _statuses), do: nil
+
+  defp latest(org_id, repo_id, name, digest, statuses) do
+    Repo.with_org(org_id, fn ->
+      Repo.one(
+        from b in Build,
+          where:
+            b.org_id == ^org_id and b.repository_id == ^repo_id and b.environment == ^name and
+              b.digest == ^digest and b.status in ^statuses,
+          order_by: [desc: b.inserted_at],
+          limit: 1
+      )
+    end)
   end
 
   @doc """
@@ -101,9 +189,11 @@ defmodule Bree.Builds do
             repository_id: repo.id,
             environment: name,
             principal_id: principal.id,
+            task_id: opts[:task] && opts[:task].id,
             tree: fetched.tree,
             ref: fetched.ref,
             commit: fetched.commit,
+            digest: digest_of(fetched, name),
             status: "building"
           })
 
@@ -115,7 +205,9 @@ defmodule Bree.Builds do
             environment: name,
             ref: fetched.ref,
             commit: fetched.commit,
-            tree: fetched.tree
+            tree: fetched.tree,
+            digest: digest_of(fetched, name),
+            task_id: opts[:task] && opts[:task].id
           }
         )
 
@@ -149,6 +241,18 @@ defmodule Bree.Builds do
       {:ok, id} -> Repo.with_org(org_id, fn -> Repo.get_by(Build, org_id: org_id, id: id) end)
       :error -> nil
     end
+  end
+
+  @doc "The builds a task asked for, newest first."
+  def for_task_list(org_id, task_id, limit \\ 10) do
+    Repo.with_org(org_id, fn ->
+      Repo.all(
+        from b in Build,
+          where: b.org_id == ^org_id and b.task_id == ^task_id,
+          order_by: [desc: b.inserted_at],
+          limit: ^limit
+      )
+    end)
   end
 
   @doc "A repository's latest builds, newest first."

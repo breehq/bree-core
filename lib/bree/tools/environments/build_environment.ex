@@ -1,0 +1,40 @@
+defmodule Bree.Tools.Environments.BuildEnvironment do
+  @moduledoc false
+  @behaviour Bree.Tools.Tool
+  alias Bree.Tools.Environments, as: E
+
+  @impl true
+  def name, do: "build_environment"
+
+  @impl true
+  def description,
+    do:
+      "Builds an environment from your workspace as it is: every file git tracks, with uncommitted changes; " <>
+        "nothing is committed or pushed. Returns at once with the build's id. When it isn't reused, the core " <>
+        "messages you when it's ready or has failed. Name the environment when .bree/environments/ defines several."
+
+  @impl true
+  def input_schema,
+    do: %{"type" => "object", "properties" => %{"environment" => %{"type" => "string"}}}
+
+  @impl true
+  def agents, do: [:task]
+
+  @impl true
+  def call(ctx, args) do
+    with {:ok, task, principal} <- E.task_and_principal(ctx),
+         {:ok, build, how} <- Bree.Workspaces.build(task, principal, args["environment"]) do
+      {:ok,
+       %{
+         build_id: build.id,
+         environment: build.environment,
+         status: build.status,
+         note:
+           case how do
+             :reused -> "An identical build is ready; this one reuses it."
+             :started -> "Building. The core will message you when it's done."
+           end
+       }}
+    end
+  end
+end

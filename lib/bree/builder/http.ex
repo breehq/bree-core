@@ -18,7 +18,30 @@ defmodule Bree.Builder.HTTP do
            ),
          do:
            {:ok,
-            %{tree: tree, commit: commit, ref: ref, environments: body["environments"] || []}}
+            %{
+              tree: tree,
+              commit: commit,
+              ref: ref,
+              environments: body["environments"] || [],
+              digests: body["digests"] || %{}
+            }}
+  end
+
+  @impl true
+  def put_archive(org_id, archive) do
+    with {:ok, %{"tree" => tree} = body} <-
+           request(:post, "/v0/orgs/#{org_id}/sources/archive",
+             body: archive,
+             headers: [{"content-type", "application/gzip"}],
+             receive_timeout: :timer.minutes(10)
+           ),
+         do:
+           {:ok,
+            %{
+              tree: tree,
+              environments: body["environments"] || [],
+              digests: body["digests"] || %{}
+            }}
   end
 
   @impl true

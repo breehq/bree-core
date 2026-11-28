@@ -81,6 +81,7 @@ defmodule BreeWeb.Router do
     post "/tasks/:id/stop", TaskController, :stop
     post "/tasks/:id/cancel", TaskController, :cancel
     get "/tasks/:id/events", TaskController, :events
+    get "/tasks/:id/environment", TaskController, :environment
   end
 
   scope "/internal/v0", BreeWeb.Internal do

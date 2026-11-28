@@ -1,0 +1,350 @@
+defmodule Bree.EnvironmentsTest do
+  use Bree.DataCase, async: false
+
+  import Mox
+  alias Bree.{Accounts, Agents, Builds, FakeRunner, Repo, Scope, Tasks}
+  alias Bree.Builds.Build
+  alias Bree.Conversations.Message
+  alias Bree.Tools.Context
+
+  alias Bree.Tools.Environments.{
+    BuildEnvironment,
+    EnvironmentInfo,
+    MoveToEnvironment,
+    ValidateEnvironment
+  }
+
+  setup :set_mox_global
+
+  setup do
+    Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, {:shared, self()})
+    start_supervised!(FakeRunner)
+    previous = Application.get_env(:bree, Bree.Runner)
+    Application.put_env(:bree, Bree.Runner, impl: FakeRunner)
+    on_exit(fn -> Application.put_env(:bree, Bree.Runner, previous) end)
+
+    test = self()
+    stub(Bree.SubstrateMock, :create_actor, fn _, name, _ -> {:ok, %{name: name}} end)
+
+    stub(Bree.SubstrateMock, :fork_actor, fn _, name, template, tag ->
+      send(test, {:forked, name, template, tag})
+      {:ok, %{name: name}}
+    end)
+
+    stub(Bree.SubstrateMock, :put_egress_policy, fn _, _, _ -> {:ok, %{}} end)
+
+    stub(Bree.SubstrateMock, :suspend_actor, fn _, name, _ ->
+      send(test, {:suspended, name}) && {:ok, %{}}
+    end)
+
+    stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+      send(test, {:deleted, name}) && {:ok, %{}}
+    end)
+
+    {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+    {ada_user, ada} = Bree.Fixtures.member!(org, "ada", "owner")
+    repo = Bree.Fixtures.github!(org, ada)
+    Bree.Fixtures.link_github!(ada_user, "ada")
+    Bree.Fixtures.stub_github(["ada"])
+    Repo.put_org(org.id)
+
+    stub(Bree.BuilderMock, :fetch_git, fn _org, _url, ref, _cred ->
+      {:ok,
+       %{
+         tree: String.duplicate("a", 64),
+         commit: String.duplicate("c", 40),
+         ref: "refs/heads/" <> (ref || "main"),
+         environments: ["demo"],
+         digests: %{"demo" => "d-demo"}
+       }}
+    end)
+
+    stub(Bree.BuilderMock, :build, fn _, _, _ ->
+      {:ok, %{"event" => "failed", "message" => "step tools failed"}}
+    end)
+
+    scope = Scope.new(org, ada)
+    {:ok, _} = Bree.Secrets.put(scope, "anthropic", "anthropic_oauth_token", "sk-ant-oat-test")
+
+    build = fn digest, template ->
+      Repo.insert!(%Build{
+        org_id: org.id,
+        repository_id: repo.id,
+        environment: "demo",
+        principal_id: ada.id,
+        tree: String.duplicate("b", 64),
+        ref: "refs/heads/main",
+        commit: String.duplicate("c", 40),
+        digest: digest,
+        status: "ready",
+        template: template,
+        warm_tag: "warm-" <> template,
+        runtime: %{"services" => %{"db" => %{"image" => "postgres"}}}
+      })
+    end
+
+    current = build.("d-demo", "env-demo")
+    next = build.("d-next", "env-next")
+    %{org: org, ada: ada, repo: repo, current: current, next: next}
+  end
+
+  defp start_task(ctx, intent \\ "hold until told") do
+    {:ok, task} = Tasks.start(ctx.ada, %{title: "Env", intent: intent, repository: "acme/api"})
+    agent = Tasks.agent!(task)
+    [first] = Repo.all(from m in Message, where: m.agent_id == ^agent.id)
+    wait_until(fn -> Repo.reload(first).status == "inserted" end)
+    {task, Repo.reload(agent)}
+  end
+
+  defp tool(ctx, agent), do: %Context{agent: agent, org: ctx.org, principal: ctx.ada}
+  defp target(ctx, actor), do: {ctx.org.atespace, actor}
+
+  test "a task starts from the build of its digest", ctx do
+    {task, agent} = start_task(ctx)
+    assert task.build_id == ctx.current.id
+    actor = agent.actor_name
+    assert_receive {:forked, ^actor, "env-demo", "warm-env-demo"}, 1_000
+    stop_servers()
+  end
+
+  test "the agent moves into a new sandbox when its run ends, with its session and chosen files",
+       ctx do
+    {task, agent} = start_task(ctx)
+    old = agent.actor_name
+    FakeRunner.put_workspace(target(ctx, old), %{"app.rb" => "x", "notes.md" => "n"})
+
+    assert {:ok, text} =
+             MoveToEnvironment.call(tool(ctx, agent), %{
+               "build_id" => ctx.next.id,
+               "carry" => ["notes.md"]
+             })
+
+    assert text =~ "when this turn ends"
+
+    assert {:error, _} =
+             MoveToEnvironment.call(tool(ctx, agent), %{
+               "build_id" => ctx.next.id,
+               "carry" => ["../x"]
+             })
+
+    {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
+    wait_until(fn -> Repo.reload(agent).actor_name != old end)
+    agent = Repo.reload(agent)
+    new = agent.actor_name
+    assert_receive {:forked, ^new, "env-next", "warm-env-next"}, 1_000
+    assert agent.previous_actor == old
+    assert agent.pending_move == nil
+    assert Repo.reload(task).build_id == ctx.next.id
+
+    assert FakeRunner.imported(target(ctx, new))
+    assert FakeRunner.files(target(ctx, new))
+    assert [{^old, ^new, %{repository: "local", paths: ["notes.md"]}}] = FakeRunner.copies()
+    assert agent.next_actor == nil
+    assert FakeRunner.sessions()[new].acp_session_id == agent.acp_session_id
+    assert_receive {:suspended, ^old}, 1_000
+
+    wait_until(fn -> Enum.any?(FakeRunner.prompts(target(ctx, new)), &(&1 =~ "You've moved")) end)
+    [moved] = FakeRunner.prompts(target(ctx, new))
+    assert moved =~ "From Bree's core, for Ada:"
+    assert moved =~ "and: notes.md"
+    assert moved =~ "services (db)"
+
+    # The first run in the new sandbox went well, so the old one goes.
+    assert_receive {:deleted, ^old}, 2_000
+    wait_until(fn -> Repo.reload(agent).previous_actor == nil end)
+
+    seqs = for e <- Agents.list_events(agent.id, 0, 1_000), do: e.seq
+    assert seqs == Enum.to_list(1..length(seqs))
+
+    assert length(seqs) ==
+             length(FakeRunner.log(target(ctx, old))) + length(FakeRunner.log(target(ctx, new)))
+
+    stop_servers()
+  end
+
+  test "a move carries the whole repository when its own work can't be restored", ctx do
+    {task, agent} = start_task(ctx)
+    old = agent.actor_name
+    {:ok, _} = MoveToEnvironment.call(tool(ctx, agent), %{"build_id" => ctx.next.id})
+    FakeRunner.fail_restore()
+    {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
+
+    wait_until(fn -> Repo.reload(agent).actor_name != old end)
+    new = Repo.reload(agent).actor_name
+
+    assert [{^old, ^new, %{repository: "local"}}, {^old, ^new, %{repository: "whole"}}] =
+             FakeRunner.copies()
+
+    stop_servers()
+  end
+
+  test "the git gateway knows the sandbox an agent is moving into", ctx do
+    {_task, agent} = start_task(ctx)
+    Agents.update_agent!(Repo.reload(agent), next_actor: "t-next")
+    assert {%{id: id}, _org} = Bree.Agents.Lookup.by_actor(ctx.org.atespace, "t-next")
+    assert id == agent.id
+    assert Bree.Agents.Lookup.by_actor(ctx.org.atespace, "t-other") == nil
+    stop_servers()
+  end
+
+  test "a failed move leaves the agent where it was, and tells it", ctx do
+    {task, agent} = start_task(ctx)
+    old = agent.actor_name
+    {:ok, _} = MoveToEnvironment.call(tool(ctx, agent), %{"build_id" => ctx.next.id})
+    FakeRunner.fail_archives("disk full")
+    {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
+
+    wait_until(fn ->
+      Enum.any?(FakeRunner.prompts(target(ctx, old)), &(&1 =~ "Moving to build"))
+    end)
+
+    prompt = FakeRunner.prompts(target(ctx, old)) |> List.last()
+    assert prompt =~ "disk full"
+    assert prompt =~ "You're still in the same sandbox"
+    agent = Repo.reload(agent)
+    assert agent.actor_name == old
+    assert agent.pending_move == nil
+    assert Repo.reload(task).build_id == ctx.current.id
+    stop_servers()
+  end
+
+  test "when the first run in the new sandbox fails, the agent moves back", ctx do
+    {task, agent} = start_task(ctx)
+    old = agent.actor_name
+    {:ok, _} = MoveToEnvironment.call(tool(ctx, agent), %{"build_id" => ctx.next.id})
+    FakeRunner.fail_runs(1)
+    {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
+
+    wait_until(fn -> Enum.any?(FakeRunner.prompts(target(ctx, old)), &(&1 =~ "you're back")) end)
+    agent = Repo.reload(agent)
+    assert agent.actor_name == old
+    assert agent.previous_actor == nil
+    assert_receive {:deleted, new} when new != old, 1_000
+
+    seqs = for e <- Agents.list_events(agent.id, 0, 1_000), do: e.seq
+    assert seqs == Enum.uniq(seqs)
+    stop_servers()
+  end
+
+  test "validate_environment checks the workspace's definitions", ctx do
+    {_task, agent} = start_task(ctx)
+    text = "version: 0\n"
+
+    FakeRunner.put_workspace(target(ctx, agent.actor_name), %{
+      ".bree/environments/demo.yml" => text,
+      "app.rb" => "x"
+    })
+
+    expect(Bree.BuilderMock, :validate, fn %{"demo" => ^text} ->
+      {:ok,
+       %{
+         "environments" => [
+           %{"name" => "demo", "problems" => [%{"path" => "base", "message" => "required"}]}
+         ]
+       }}
+    end)
+
+    assert {:ok, %{valid: false, environments: [%{"name" => "demo"}]}} =
+             ValidateEnvironment.call(tool(ctx, agent), %{})
+
+    assert {:error, "the workspace has no .bree/environments/web.yml"} =
+             ValidateEnvironment.call(tool(ctx, agent), %{"environment" => "web"})
+
+    stop_servers()
+  end
+
+  test "build_environment reuses a ready build of the same digest, or builds and tells the agent",
+       ctx do
+    {task, agent} = start_task(ctx)
+
+    archive = fn digest ->
+      fn _org, _bin ->
+        {:ok,
+         %{tree: String.duplicate("e", 64), environments: ["demo"], digests: %{"demo" => digest}}}
+      end
+    end
+
+    stub(Bree.BuilderMock, :put_archive, archive.("d-next"))
+
+    assert {:ok, %{build_id: id, status: "ready", note: note}} =
+             BuildEnvironment.call(tool(ctx, agent), %{})
+
+    assert note =~ "reuses"
+    reused = Builds.get(ctx.org.id, id)
+    assert reused.task_id == task.id and reused.template == "env-next" and reused.ref == nil
+
+    stub(Bree.BuilderMock, :put_archive, archive.("d-other"))
+
+    assert {:ok, %{build_id: id2, status: "building"}} =
+             BuildEnvironment.call(tool(ctx, agent), %{})
+
+    wait_until(fn -> Builds.get(ctx.org.id, id2).status == "failed" end)
+
+    wait_until(fn ->
+      Enum.any?(
+        FakeRunner.prompts(target(ctx, agent.actor_name)),
+        &(&1 =~ "you built from your workspace failed")
+      )
+    end)
+
+    assert {:ok, info} = EnvironmentInfo.call(tool(ctx, agent), %{})
+    assert info.build.id == ctx.current.id
+    assert info.branch.same_as_workspace == true
+    assert Enum.map(info.requested_builds, & &1.id) == [id2, id]
+    assert hd(info.requested_builds).source == "workspace"
+    stop_servers()
+  end
+
+  test "a push builds only the environments whose digest has no build", ctx do
+    stub(Bree.BuilderMock, :fetch_git, fn _org, _url, _ref, _cred ->
+      {:ok,
+       %{
+         tree: String.duplicate("f", 64),
+         commit: String.duplicate("d", 40),
+         ref: "refs/heads/feature",
+         environments: ["demo", "web"],
+         digests: %{"demo" => "d-demo", "web" => "d-web"}
+       }}
+    end)
+
+    Repo.insert!(%Bree.Accounts.Principal{
+      org_id: ctx.org.id,
+      kind: "bree",
+      handle: "bree",
+      name: "Bree"
+    })
+
+    assert {:ok, [id]} = Builds.on_push(ctx.repo, "feature")
+    build = Builds.get(ctx.org.id, id)
+    assert build.environment == "web" and build.digest == "d-web"
+    assert Repo.get!(Bree.Accounts.Principal, build.principal_id).kind == "bree"
+    wait_until(fn -> Builds.get(ctx.org.id, id).status == "failed" end)
+
+    assert {:ok, %{repository: "42", branch: "x"}} =
+             Bree.GitProviders.GitHub.pushed_branch("push", %{
+               "ref" => "refs/heads/x",
+               "deleted" => false,
+               "repository" => %{"id" => 42}
+             })
+
+    assert :ignore =
+             Bree.GitProviders.GitHub.pushed_branch("push", %{
+               "ref" => "refs/tags/v1",
+               "deleted" => false,
+               "repository" => %{"id" => 42}
+             })
+  end
+
+  defp stop_servers do
+    for {_, pid, _, _} <- DynamicSupervisor.which_children(Bree.Agents.ServerSupervisor),
+        do: DynamicSupervisor.terminate_child(Bree.Agents.ServerSupervisor, pid)
+  end
+
+  defp wait_until(fun, tries \\ 300) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition not met")
+      true -> Process.sleep(10) && wait_until(fun, tries - 1)
+    end
+  end
+end

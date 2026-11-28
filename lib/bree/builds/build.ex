@@ -4,9 +4,11 @@ defmodule Bree.Builds.Build do
   0019). `building` while
   the builder runs its steps, `warming` while the warm stage runs on Substrate,
   then `ready` with the template and warm tag that workspaces start from, or
-  `failed` with the error. `key` names what the warm stage depends on (the
-  image and the runtime), so a build with the same key reuses a ready one's
-  template and tag.
+  `failed` with the error. `digest` names what the build is built from
+  (ADR 0022), so a build is reused by digest. `key` names what the warm stage
+  depends on (the image and the runtime), so a build with the same key reuses a
+  ready one's template and tag. A build from a task's workspace has the task
+  and no ref; its commit is the workspace's HEAD.
   """
   use Bree.Schema
 
@@ -20,6 +22,8 @@ defmodule Bree.Builds.Build do
     field :tree, :string
     field :ref, :string
     field :commit, :string
+    field :digest, :string
+    field :task_id, :binary_id
     field :status, :string
     field :steps, :map, default: %{}
     field :image, :string

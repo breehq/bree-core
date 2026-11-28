@@ -66,6 +66,11 @@ defmodule BreeWeb.Api.TaskController do
     with {:ok, task} <- fetch(conn, id), do: json(conn, Tasks.status(task))
   end
 
+  @doc "What the task's workspace was built from, and what its branch defines now (ADR 0022)."
+  def environment(conn, %{"id" => id}) do
+    with {:ok, task} <- fetch(conn, id), do: json(conn, Tasks.environment(task, branch: true))
+  end
+
   def message(conn, %{"id" => id} = params) do
     with {:ok, task} <- fetch(conn, id) do
       case Tasks.message(task, conn.assigns.scope.principal, params["body"] || "", "human") do

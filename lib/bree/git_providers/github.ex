@@ -190,6 +190,16 @@ defmodule Bree.GitProviders.GitHub do
     end
   end
 
+  @impl true
+  def pushed_branch("push", %{
+        "ref" => "refs/heads/" <> branch,
+        "deleted" => false,
+        "repository" => %{"id" => id}
+      }),
+      do: {:ok, %{repository: to_string(id), branch: branch}}
+
+  def pushed_branch(_event, _payload), do: :ignore
+
   defp secret do
     case App.webhook_secret() do
       {:ok, secret} -> {:ok, secret}

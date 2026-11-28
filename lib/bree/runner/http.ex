@@ -7,6 +7,7 @@ defmodule Bree.Runner.HTTP do
   @behaviour Bree.Runner
 
   @token_ttl 120
+  @copy_timeout 600_000
 
   @impl true
   def info(t), do: request(t, :get, "/v1/info")
@@ -33,6 +34,146 @@ defmodule Bree.Runner.HTTP do
         json: body,
         receive_timeout: (Map.get(body, :timeout_s, 600) + 30) * 1000
       )
+
+  @impl true
+  def archive_files(t, body), do: archive(t, :post, "/v1/files/archive", json: body)
+
+  @impl true
+  def copy_files(from, to, body),
+    do: copy({from, :post, "/v1/files/archive", [json: body]}, {to, "/v1/files", []})
+
+  @impl true
+  def copy_session(from, to, harness, cwd),
+    do:
+      copy(
+        {from, :get, "/v1/session/archive", []},
+        {to, "/v1/session/archive", [params: [harness: harness, cwd: cwd]]}
+      )
+
+  # Streams one runner's archive into another's PUT. The writer pulls each
+  # chunk, so the core holds at most one.
+  defp copy({from, method, path, opts}, {to, put_path, put_opts}) do
+    reader = self()
+
+    {writer, ref} =
+      spawn_monitor(fn ->
+        chunks =
+          Stream.repeatedly(fn ->
+            send(reader, {:copy_pull, self()})
+
+            receive do
+              {:copy_chunk, data} -> data
+              :copy_done -> :done
+              :copy_abort -> exit(:aborted)
+            end
+          end)
+          |> Stream.take_while(&(&1 != :done))
+
+        exit(
+          {:copied,
+           request(
+             to,
+             :put,
+             put_path,
+             put_opts ++
+               [
+                 body: chunks,
+                 headers: [{"content-type", "application/gzip"}],
+                 receive_timeout: @copy_timeout
+               ]
+           )}
+        )
+      end)
+
+    into = fn {:data, data}, {req, resp} ->
+      cond do
+        resp.status not in 200..299 ->
+          {:cont, {req, %{resp | body: (resp.body || "") <> data}}}
+
+        pull(writer, ref) ->
+          send(writer, {:copy_chunk, data})
+          {:cont, {req, resp}}
+
+        true ->
+          {:halt, {req, Req.Response.put_private(resp, :copy, :writer_gone)}}
+      end
+    end
+
+    read = request(from, method, path, opts ++ [into: into, receive_timeout: @copy_timeout])
+
+    case read do
+      {:ok, %Req.Response{} = resp} when not is_map_key(resp.private, :copy) ->
+        if pull(writer, ref), do: send(writer, :copy_done)
+        written(writer, ref)
+
+      {:ok, _halted} ->
+        written(writer, ref)
+
+      {:error, _} = error ->
+        send(writer, :copy_abort)
+        written(writer, ref)
+        error
+    end
+  end
+
+  defp pull(writer, ref) do
+    receive do
+      {:copy_pull, ^writer} ->
+        true
+
+      {:DOWN, ^ref, :process, _, _} = down ->
+        send(self(), down)
+        false
+    after
+      @copy_timeout ->
+        Process.exit(writer, :kill)
+        false
+    end
+  end
+
+  defp written(writer, ref) do
+    result = await_writer(ref)
+
+    receive do
+      {:copy_pull, ^writer} -> :ok
+    after
+      0 -> :ok
+    end
+
+    result
+  end
+
+  defp await_writer(ref) do
+    receive do
+      {:DOWN, ^ref, :process, _, {:copied, result}} ->
+        result
+
+      {:DOWN, ^ref, :process, _, reason} ->
+        {:error,
+         %{status: nil, error: "copy_failed", message: "copying failed: #{inspect(reason)}"}}
+    after
+      @copy_timeout ->
+        {:error, %{status: nil, error: "copy_timeout", message: "copying timed out"}}
+    end
+  end
+
+  defp archive(t, method, path, opts) do
+    case request(t, method, path, [decode_body: false, receive_timeout: 600_000] ++ opts) do
+      {:ok, %Req.Response{body: body}} when is_binary(body) ->
+        {:ok, body}
+
+      {:ok, other} ->
+        {:error,
+         %{
+           status: nil,
+           error: "bad_response",
+           message: "expected an archive, got #{inspect(other)}"
+         }}
+
+      error ->
+        error
+    end
+  end
 
   @impl true
   def stream_log(t, after_seq, wait, fun) do
@@ -76,7 +217,12 @@ defmodule Bree.Runner.HTTP do
         {:ok, if(is_map(body), do: body, else: resp)}
 
       {:ok, %Req.Response{status: status, body: body}} ->
-        body = if is_map(body), do: body, else: %{}
+        body =
+          cond do
+            is_map(body) -> body
+            is_binary(body) -> with({:ok, %{} = m} <- Jason.decode(body), do: m, else: (_ -> %{}))
+            true -> %{}
+          end
 
         {:error,
          %{

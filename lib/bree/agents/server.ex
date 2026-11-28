@@ -115,11 +115,7 @@ defmodule Bree.Agents.Server do
 
   def handle_info(:provision, state), do: {:noreply, state}
 
-  def handle_info({:runner_event, event}, state) do
-    state = opens_run(event, state)
-    Agents.store_event!(state.agent, event, state.run && state.run.id)
-    {:noreply, state |> handle_event(event) |> settle()}
-  end
+  def handle_info({:runner_event, event}, state), do: {:noreply, runner_event(event, state)}
 
   def handle_info(:idle, state) do
     if Agents.busy?(state.agent.id) do
@@ -347,6 +343,14 @@ defmodule Bree.Agents.Server do
 
   ## The log
 
+  # The runner numbers its own log; a moved agent's events continue after the old sandbox's.
+  defp runner_event(event, state) do
+    event = Map.update!(event, "seq", &(&1 + state.agent.seq_offset))
+    state = opens_run(event, state)
+    Agents.store_event!(state.agent, event, state.run && state.run.id)
+    state |> handle_event(event) |> settle()
+  end
+
   # A run opens when the agent leaves idle, or takes in a message while idle.
   defp opens_run(event, %{run: nil} = state) do
     opens? =
@@ -451,7 +455,128 @@ defmodule Bree.Agents.Server do
     run = Agents.end_run!(run, status: status, stop_reason: stop_reason, error: error)
     Logger.info("run #{status} (#{stop_reason || error})", run_id: run.id)
     Bree.Tasks.run_ended(state.agent, run)
-    %{state | run: nil, restarted: false}
+    after_run(%{state | run: nil, restarted: false}, run)
+  end
+
+  ## Moving (ADR 0022)
+
+  defp after_run(state, run) do
+    state = %{state | agent: Repo.get!(Agents.Agent, state.agent.id)}
+    state = settle_previous(state, run)
+
+    case state.agent.pending_move do
+      nil -> state
+      move -> move(state, move)
+    end
+  end
+
+  # The old sandbox is kept until the first run in the new one ends: if it failed, the agent goes back.
+  defp settle_previous(%{agent: %{previous_actor: nil}} = state, _run), do: state
+
+  defp settle_previous(%{agent: agent, org: org} = state, %{status: "failed"} = run) do
+    old = {org.atespace, agent.previous_actor}
+
+    case Runner.info(old) do
+      {:ok, %{"last_seq" => last}} ->
+        state = switch(state, agent.previous_actor, agent.event_cursor - last, nil)
+        Substrate.delete_actor(org.atespace, agent.actor_name)
+        Audit.record!(org.id, "agent.moved_back", agent_id: agent.id, subject: agent)
+
+        notify(state, run_principal(run), """
+        Your first run in the new sandbox failed (#{run.error}), so you're back in the sandbox you moved from, as it was then. Work you did since the move is not here.
+        """)
+
+      {:error, e} ->
+        Logger.error("moving back to #{agent.previous_actor} failed: #{e.message}")
+        %{state | agent: Agents.update_agent!(agent, previous_actor: nil)}
+    end
+  end
+
+  defp settle_previous(%{agent: agent, org: org} = state, _run) do
+    Substrate.delete_actor(org.atespace, agent.previous_actor)
+    %{state | agent: Agents.update_agent!(agent, previous_actor: nil)}
+  end
+
+  defp move(%{agent: agent, org: org} = state, move) do
+    principal = Repo.get!(Principal, move["principal_id"])
+    carry = move["carry"] || []
+    agent = Agents.update_agent!(agent, pending_move: nil)
+    state = %{state | agent: agent}
+    Logger.info("moving to build #{move["build_id"]}")
+
+    case Bree.Workspaces.move(agent, org, move, fn -> Provisioner.plan(agent) end) do
+      {:ok, build, actor, services, repository} ->
+        old = agent.actor_name
+        state = switch(state, actor, agent.event_cursor, old)
+        Bree.Tasks.moved(agent, build)
+        Substrate.suspend_actor(org.atespace, old, :async)
+
+        Audit.record!(org.id, "agent.moved",
+          principal_id: principal.id,
+          agent_id: agent.id,
+          subject: build,
+          data: %{from: old, to: actor, carry: carry, repository: repository}
+        )
+
+        Logger.info("moved to #{actor}", actor: actor)
+        notify(state, principal, Bree.Workspaces.moved_message(build, carry, services))
+
+      {:error, message} ->
+        Logger.warning("moving failed: #{message}")
+
+        Audit.record!(org.id, "agent.moved",
+          principal_id: principal.id,
+          agent_id: agent.id,
+          outcome: "error",
+          data: %{build_id: move["build_id"], error: message}
+        )
+
+        notify(state, principal, """
+        Moving to build #{move["build_id"]} failed: #{message}
+        You're still in the same sandbox, with everything as it was.
+        """)
+    end
+  end
+
+  # Points the agent at another actor and follows that actor's log.
+  defp switch(state, actor, seq_offset, previous) do
+    state = stop_following(state)
+    state = flush_events(state)
+
+    agent =
+      Agents.update_agent!(state.agent,
+        actor_name: actor,
+        seq_offset: seq_offset,
+        previous_actor: previous
+      )
+
+    Logger.metadata(actor: actor)
+    follow(%{state | agent: agent})
+  end
+
+  defp flush_events(state) do
+    receive do
+      {:runner_event, event} -> flush_events(runner_event(event, state))
+    after
+      0 -> state
+    end
+  end
+
+  defp notify(state, principal, body) do
+    {:ok, _} = Agents.send_message(state.agent, principal, body, "core")
+    state
+  end
+
+  # The run's last sender, or whoever asked for the task: never Bree in someone's place.
+  defp run_principal(run) do
+    case Agents.run_messages(run.id) do
+      [] ->
+        task = Repo.get_by!(Bree.Tasks.Task, agent_id: run.agent_id)
+        Repo.get!(Principal, task.requested_by_id)
+
+      messages ->
+        Repo.get!(Principal, List.last(messages).principal_id)
+    end
   end
 
   defp permission(state, id, params) do
@@ -492,7 +617,7 @@ defmodule Bree.Agents.Server do
   defp follow(%{follower: nil, agent: %{status: "ready"}} = state) do
     server = self()
     target = target(state)
-    cursor = Repo.get!(Agents.Agent, state.agent.id).event_cursor
+    cursor = max(Repo.get!(Agents.Agent, state.agent.id).event_cursor - state.agent.seq_offset, 0)
     %{state | follower: spawn_link(fn -> follow_loop(server, target, cursor) end)}
   end
 

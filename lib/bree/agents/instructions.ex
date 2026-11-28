@@ -59,6 +59,12 @@ defmodule Bree.Agents.Instructions do
       branches to match, such as bree/<short-description> when bree/* is allowed.
     - Push your commits before you stop: unpushed work can be lost.
     - If a push or commit is refused, report the reason; don't work around it.
+    - This sandbox is built from the repository's .bree/environments/. To change
+      it, edit the definition, then `validate_environment`, `build_environment`
+      (the core messages you when the build is done), optionally
+      `run_in_environment` to try it, and `move_to_environment` to continue in a
+      sandbox of the new build. Your session moves with you. `environment_info`
+      says what you're in and whether the task's branch defines something newer.
     - End your work with a short summary of what you did and what's left. The core
       relays it to whoever asked.
     - Each message starts with who sent it: the person who asked for the task, a
@@ -80,7 +86,7 @@ defmodule Bree.Agents.Instructions do
       case source do
         "human" -> "From #{sender_name}:"
         "front_agent" -> "From the front agent, on behalf of #{sender_name}:"
-        "core" -> "From Bree's core:"
+        "core" -> "From Bree's core, for #{sender_name}:"
       end
 
     [%{type: "text", text: header <> "\n\n" <> body}]
