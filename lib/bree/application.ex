@@ -22,7 +22,8 @@ defmodule Bree.Application do
         Bree.Runtimes.Supervisor,
         Bree.Agents.Supervisor,
         {Task.Supervisor, name: Bree.Builds.Supervisor},
-        {Task, &Bree.Builds.fail_interrupted/0},
+        {Registry, keys: :unique, name: Bree.Builds.Runs},
+        {Task, &Bree.Builds.resume_interrupted/0},
         BreeWeb.Endpoint
       ] ++ webhook_listener()
 

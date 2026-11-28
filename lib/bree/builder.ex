@@ -28,6 +28,8 @@ defmodule Bree.Builder do
   @callback build(Ecto.UUID.t(), map(), (map() -> any())) :: {:ok, map()} | error
   @doc "The organization's tool caches: `%{\"name\", \"layers\", \"bytes\", \"created\"}` (ADR 0023)."
   @callback tool_caches(Ecto.UUID.t()) :: {:ok, [map()]} | error
+  @doc "Stops a running build."
+  @callback cancel_build(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok | error
   @doc "Empties a tool cache, so builds start it afresh."
   @callback evict_tool_cache(Ecto.UUID.t(), String.t()) :: :ok | error
 
@@ -36,6 +38,7 @@ defmodule Bree.Builder do
   def put_archive(org_id, archive), do: impl().put_archive(org_id, archive)
   def build(org_id, request, fun), do: impl().build(org_id, request, fun)
   def tool_caches(org_id), do: impl().tool_caches(org_id)
+  def cancel_build(org_id, build_id), do: impl().cancel_build(org_id, build_id)
   def evict_tool_cache(org_id, name), do: impl().evict_tool_cache(org_id, name)
 
   defp impl, do: Application.get_env(:bree, __MODULE__, [])[:impl] || Bree.Builder.HTTP

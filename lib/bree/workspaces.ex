@@ -101,6 +101,17 @@ defmodule Bree.Workspaces do
   end
 
   # Waits for the build's outcome and tells the agent.
+  @doc "Tells the agent of a resumed workspace build how it ends, as for a new one."
+  def report_resumed(%Build{task_id: task_id, principal_id: principal_id} = build)
+      when is_binary(task_id) do
+    Repo.with_org(build.org_id, fn ->
+      task = Repo.get!(Task, task_id)
+      report_build(Bree.Tasks.agent!(task), Repo.get!(Principal, principal_id), build)
+    end)
+  end
+
+  def report_resumed(_build), do: :ok
+
   defp report_build(agent, principal, %Build{id: id, org_id: org_id}) do
     background(org_id, fn ->
       Builds.subscribe(id)

@@ -58,6 +58,8 @@ defmodule BreeWeb.Router do
     get "/git/repositories/builds", BuildController, :index
     post "/git/repositories/builds", BuildController, :create
     get "/builds/:id", BuildController, :show
+    get "/builds/:id/events", BuildController, :events
+    delete "/builds/:id", BuildController, :delete
     get "/tool-caches", ToolCacheController, :index
     delete "/tool-caches/:name", ToolCacheController, :delete
     post "/environments/validate", SourceController, :validate

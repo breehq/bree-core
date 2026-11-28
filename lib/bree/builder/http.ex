@@ -5,6 +5,7 @@ defmodule Bree.Builder.HTTP do
   read on every call since it rotates.
   """
   @behaviour Bree.Builder
+  require Logger
 
   @impl true
   def validate(envs), do: request(:post, "/v0/validate", json: %{environments: envs})
@@ -45,7 +46,58 @@ defmodule Bree.Builder.HTTP do
   end
 
   @impl true
+  # A build is a job in the builder: a dropped stream reattaches from the last
+  # event seen, and a builder that restarted runs the build again.
+  @resume_window_ms 10 * 60_000
+
   def build(org_id, body, fun) do
+    ref = make_ref()
+    Process.put({__MODULE__, ref}, 0)
+
+    seen = fn event ->
+      if is_integer(event["seq"]), do: Process.put({__MODULE__, ref}, event["seq"])
+      fun.(event)
+    end
+
+    try do
+      attach(org_id, body, seen, ref, now_ms() + @resume_window_ms)
+    after
+      Process.delete({__MODULE__, ref})
+    end
+  end
+
+  defp attach(org_id, body, fun, ref, deadline) do
+    case stream(org_id, body, fun, Process.get({__MODULE__, ref})) do
+      {:ok, %{"event" => e} = last} when e in ["built", "failed"] ->
+        {:ok, last}
+
+      {:error, %{status: status}} = error when status not in [nil, 502, 503, 504] ->
+        error
+
+      other ->
+        if now_ms() < deadline do
+          Logger.warning("the builder's stream ended early (#{inspect(other)}); reattaching")
+          Process.sleep(2_000)
+          attach(org_id, body, fun, ref, deadline)
+        else
+          {:error,
+           error(nil, "incomplete", "lost the builder's stream and couldn't reattach", %{})}
+        end
+    end
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
+  @impl true
+  def cancel_build(org_id, build_id) do
+    case request(:delete, "/v0/orgs/#{org_id}/builds/#{build_id}", []) do
+      {:ok, _} -> :ok
+      {:error, %{status: 404}} -> :ok
+      error -> error
+    end
+  end
+
+  defp stream(org_id, body, fun, after_seq) do
     into = fn
       {:data, data}, {req, %{status: status} = resp} when status not in 200..299 ->
         {:cont, {req, Req.Response.update_private(resp, :error_body, data, &(&1 <> data))}}
@@ -73,6 +125,7 @@ defmodule Bree.Builder.HTTP do
 
     case request(:post, "/v0/orgs/#{org_id}/builds",
            json: body,
+           params: [after: after_seq],
            into: into,
            receive_timeout: :timer.minutes(30)
          ) do

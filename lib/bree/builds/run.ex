@@ -22,15 +22,37 @@ defmodule Bree.Builds.Run do
   @wake_deadline_ms 120_000
   @warm_timeout_s 1800
 
-  def start(org, build) do
-    Task.Supervisor.start_child(Bree.Builds.Supervisor, fn -> run(org, build) end,
+  def start(org, build, opts \\ []) do
+    Task.Supervisor.start_child(Bree.Builds.Supervisor, fn -> run(org, build, opts) end,
       restart: :temporary
     )
   end
 
+  @doc """
+  Stops a build: its job in the builder, its run here, and its warm sandbox.
+  """
+  def cancel(org, %Build{} = build) do
+    _ = Builder.cancel_build(org.id, build.id)
+
+    case Registry.lookup(Bree.Builds.Runs, build.id) do
+      [{pid, _}] -> Process.exit(pid, :kill)
+      [] -> :ok
+    end
+
+    if build.key,
+      do: Substrate.delete_actor(org.atespace, "warm-" <> binary_part(build.key, 0, 12))
+
+    build = Builds.mark_failed(build, "the build was cancelled")
+    emit(build, %{event: "failed", error: build.error})
+    build
+  end
+
   @doc false
-  def run(org, %Build{} = build) do
+  def run(org, %Build{} = build, opts \\ []) do
     Bree.Repo.put_org(org.id)
+    {:ok, _} = Registry.register(Bree.Builds.Runs, build.id, nil)
+    # A resumed build's warm sandbox may be left over, half warmed.
+    Process.put(:bree_build_resumed, opts[:resume] == true)
 
     Logger.metadata(
       org_id: org.id,
@@ -173,10 +195,12 @@ defmodule Bree.Builds.Run do
          {:ok, :ok} <-
            substrate(
              build,
-             Substrate.create_actor_template(
-               atespace,
-               template,
-               Template.build(spec.template, build.image, build.runtime)
+             template_created(
+               Substrate.create_actor_template(
+                 atespace,
+                 template,
+                 Template.build(spec.template, build.image, build.runtime)
+               )
              )
            ),
          :ok <- golden(build, atespace, template) do
@@ -195,6 +219,10 @@ defmodule Bree.Builds.Run do
       end
     end
   end
+
+  # Templates are named by what they're made of, so one that exists is this one.
+  defp template_created({:error, %Substrate.Error{code: :already_exists}}), do: {:ok, :ok}
+  defp template_created(result), do: result
 
   defp golden(build, atespace, template) do
     deadline = now_ms() + @golden_deadline_ms
@@ -251,6 +279,8 @@ defmodule Bree.Builds.Run do
     target = {atespace, actor}
     services = warm_services(build.runtime, warm)
     tag = "warm-" <> binary_part(key, 0, 12)
+
+    if Process.get(:bree_build_resumed), do: Substrate.delete_actor(atespace, actor)
 
     with {:ok, _} <- create_actor(build, atespace, actor, template),
          {:ok, _} <-

@@ -359,19 +359,44 @@ defmodule Bree.Builds do
     build
   end
 
-  @doc "Fails builds a restart interrupted: their run ended with the core."
-  def fail_interrupted do
-    Repo.system(fn ->
-      Repo.update_all(
-        from(b in Build, where: b.status in ["building", "warming"]),
-        set: [
-          status: "failed",
-          error: "the build was interrupted when Bree restarted; build again",
-          finished_at: now(),
-          updated_at: now()
-        ]
+  @doc """
+  Resumes builds a restart interrupted. A build still running in the builder
+  is reattached to; one the builder lost runs again, its finished steps
+  cached; one warming starts its warm stage again.
+  """
+  def resume_interrupted do
+    builds =
+      Repo.system(fn ->
+        Repo.all(from b in Build, where: b.status in ["building", "warming"])
+      end)
+
+    for build <- builds do
+      org = Repo.system(fn -> Repo.get!(Organization, build.org_id) end)
+
+      Logger.info("resuming build #{build.id} (#{build.status})",
+        build_id: build.id,
+        org_id: org.id
       )
-    end)
+
+      {:ok, _} = Run.start(org, build, resume: true)
+      Bree.Workspaces.report_resumed(build)
+    end
+
+    :ok
+  end
+
+  @doc "Stops a running build: for an owner, or whoever started it."
+  def cancel(%Scope{org: org, principal: principal}, id) do
+    with %Build{} = build <- get(org.id, id) || {:error, :not_found},
+         true <-
+           principal.role == "owner" || build.principal_id == principal.id || {:error, :forbidden},
+         true <- build.status in ["building", "warming"] || {:error, :not_running} do
+      Repo.with_org(org.id, fn ->
+        build = Run.cancel(org, build)
+        Audit.record!(org.id, "build.cancelled", principal_id: principal.id, subject: build)
+        {:ok, build}
+      end)
+    end
   end
 
   defp now, do: DateTime.utc_now()

@@ -253,6 +253,36 @@ defmodule Bree.EnvironmentsTest do
     stop_servers()
   end
 
+  test "a workspace build a restart interrupted still tells its agent how it ended", ctx do
+    {task, agent} = start_task(ctx)
+
+    build =
+      Repo.with_org(ctx.org.id, fn ->
+        Repo.insert!(%Build{
+          org_id: ctx.org.id,
+          repository_id: task.repository_id,
+          environment: "demo",
+          principal_id: ctx.ada.id,
+          task_id: task.id,
+          tree: String.duplicate("e", 64),
+          commit: String.duplicate("c", 40),
+          status: "building"
+        })
+      end)
+
+    :ok = Builds.resume_interrupted()
+    wait_until(fn -> Builds.get(ctx.org.id, build.id).status == "failed" end)
+
+    wait_until(fn ->
+      Enum.any?(
+        FakeRunner.prompts(target(ctx, agent.actor_name)),
+        &(&1 =~ "you built from your workspace failed")
+      )
+    end)
+
+    stop_servers()
+  end
+
   test "build_environment reuses a ready build of the same digest, or builds and tells the agent",
        ctx do
     {task, agent} = start_task(ctx)

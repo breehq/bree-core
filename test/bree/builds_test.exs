@@ -206,6 +206,66 @@ defmodule Bree.BuildsTest do
     assert evicted.data == %{"name" => "npm"}
   end
 
+  test "a build a restart interrupted is resumed, not failed", ctx do
+    test = self()
+
+    stub(Bree.BuilderMock, :build, fn _org, request, _fun ->
+      send(test, {:resumed, request.build})
+      {:ok, %{"event" => "failed", "message" => "stop here"}}
+    end)
+
+    build =
+      Bree.Repo.with_org(ctx.org.id, fn ->
+        Bree.Repo.insert!(%Build{
+          org_id: ctx.org.id,
+          repository_id: ctx.repo.id,
+          environment: "demo",
+          principal_id: ctx.owner.principal.id,
+          tree: @tree,
+          ref: "refs/heads/main",
+          commit: String.duplicate("c", 40),
+          status: "building"
+        })
+      end)
+
+    Builds.subscribe(build.id)
+    :ok = Builds.resume_interrupted()
+    id = build.id
+    assert_receive {:resumed, ^id}, 2_000
+    assert %Build{status: "failed", error: "stop here"} = await(build)
+  end
+
+  test "a running build can be cancelled, by its owner or whoever started it", ctx do
+    test = self()
+
+    stub(Bree.BuilderMock, :build, fn _org, _request, _fun ->
+      send(test, :building)
+      Process.sleep(:infinity)
+    end)
+
+    expect(Bree.BuilderMock, :cancel_build, fn org_id, _id ->
+      assert org_id == ctx.org.id
+      :ok
+    end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert_receive :building, 2_000
+    assert {:error, :forbidden} = Builds.cancel(ctx.member, build.id)
+
+    assert {:ok, %Build{status: "failed", error: "the build was cancelled"}} =
+             Builds.cancel(ctx.owner, build.id)
+
+    assert {:error, :not_running} = Builds.cancel(ctx.owner, build.id)
+    assert [] = Registry.lookup(Bree.Builds.Runs, build.id)
+
+    cancelled =
+      Bree.Repo.with_org(ctx.org.id, fn ->
+        Bree.Repo.one(from e in Bree.Audit.Event, where: e.action == "build.cancelled")
+      end)
+
+    assert cancelled.principal_id == ctx.owner.principal.id
+  end
+
   test "an image service runs beside the workspace, and the build waits for it before its snapshot",
        ctx do
     built("img@sha256:5", @image_runtime)

@@ -11,7 +11,7 @@ defmodule BreeWeb.Api.BuildController do
   alias Bree.Builds
   alias BreeWeb.Api.{Errors, JSON}
 
-  plug :require_scope, "write" when action in [:create]
+  plug :require_scope, "write" when action in [:create, :delete]
 
   @follow_ms 45 * 60_000
 
@@ -79,6 +79,48 @@ defmodule BreeWeb.Api.BuildController do
     case Builds.get(conn.assigns.scope.org.id, id) do
       nil -> Errors.send_error(conn, 404, "not_found", "no build #{id}")
       build -> json(conn, %{build: JSON.render(build)})
+    end
+  end
+
+  @doc "Follows a build's events until it's ready or failed, then sends the build."
+  def events(conn, %{"id" => id}) do
+    org_id = conn.assigns.scope.org.id
+    # Subscribed before reading, so no event falls between the two.
+    Builds.subscribe(id)
+
+    case Builds.get(org_id, id) do
+      nil ->
+        Errors.send_error(conn, 404, "not_found", "no build #{id}")
+
+      %{status: status} = build when status in ["ready", "failed"] ->
+        conn
+        |> put_resp_content_type("application/x-ndjson")
+        |> send_chunked(200)
+        |> finish(build)
+
+      build ->
+        stream(conn, build)
+    end
+  end
+
+  def delete(conn, %{"id" => id}) do
+    case Builds.cancel(conn.assigns.scope, id) do
+      {:ok, build} ->
+        json(conn, %{build: JSON.render(build)})
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no build #{id}")
+
+      {:error, :forbidden} ->
+        Errors.send_error(
+          conn,
+          403,
+          "forbidden",
+          "only an owner, or whoever started it, can cancel a build"
+        )
+
+      {:error, :not_running} ->
+        Errors.send_error(conn, 409, "not_running", "build #{id} isn't running")
     end
   end
 
