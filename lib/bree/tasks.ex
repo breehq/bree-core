@@ -435,6 +435,27 @@ defmodule Bree.Tasks do
     end)
   end
 
+  defp interrupted(task, run) do
+    by =
+      Repo.one(
+        from e in Audit.Event,
+          join: p in Principal,
+          on: p.id == e.principal_id,
+          where:
+            e.subject_id == ^task.id and e.action in ["task.stopped", "task.cancelled"] and
+              e.inserted_at >= ^run.started_at,
+          order_by: [desc: e.inserted_at],
+          limit: 1,
+          select: {e.action, p.name}
+      )
+
+    case by do
+      {"task.cancelled", name} -> "was cancelled by #{name} before it finished"
+      {"task.stopped", name} -> "was stopped by #{name} before it finished; it stays open"
+      nil -> "was interrupted before it finished"
+    end
+  end
+
   @doc false
   def run_ended(%Agent{kind: "task"} = agent, %Run{} = run) do
     task = Repo.get_by!(Task, agent_id: agent.id)
@@ -448,6 +469,7 @@ defmodule Bree.Tasks do
     outcome =
       case run.status do
         "failed" -> "failed: #{run.error}"
+        "cancelled" -> interrupted(task, run)
         status -> "#{status} (#{run.stop_reason})"
       end
 

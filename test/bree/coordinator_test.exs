@@ -176,6 +176,12 @@ defmodule Bree.CoordinatorTest do
     assert {:ok, %{events: []}} =
              TaskEvents.call(tool_ctx, %{"task_id" => task.id, "cursor" => cursor})
 
+    {:ok, held} = Tasks.message(Repo.reload(task), ctx.bob, "hold on", "human")
+    wait_until(fn -> Repo.reload(held).status == "inserted" end)
+    {:ok, _} = Tasks.stop(Repo.reload(task), ctx.ada)
+    relay3 = wait_for_message(front, "core", 3)
+    assert relay3.body =~ "was stopped by Ada before it finished"
+
     stop_servers()
   end
 
