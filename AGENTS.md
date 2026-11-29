@@ -23,6 +23,10 @@ Hard rules here: no LLM calls or agent loops; everything is organization-scoped;
 - Use `Req` for HTTP. Don't add another HTTP client.
 - The plan for the current work is [docs/first-slice.md](docs/first-slice.md).
 
+## Proof of concept
+
+`/poc` is a throwaway debugging page (dev routes only): talk to Bree, follow tasks and builds, read logs. It's `lib/bree_web/poc/`, `priv/poc/` and the POC block in the router; delete all three together when it goes. It uses only the public API, with a short-lived session for the browser's signed-in user, plus a log proxy for instance admins.
+
 ## Status
 
 First slice working end to end; see the status and open items in [docs/first-slice.md](docs/first-slice.md).

@@ -107,6 +107,20 @@ defmodule BreeWeb.Router do
     delete "/", MCPController, :method_not_allowed
   end
 
+  # POC: a dev-only debugging page. Delete with lib/bree_web/poc and priv/poc.
+  if Application.compile_env(:bree, :dev_routes) do
+    pipeline :poc do
+      plug :fetch_session
+    end
+
+    scope "/poc", BreeWeb.POC do
+      pipe_through :poc
+      get "/", Controller, :index
+      get "/token", Controller, :token
+      get "/logs", Controller, :logs
+    end
+  end
+
   scope "/", BreeWeb do
     pipe_through :browser
 

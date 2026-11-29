@@ -1,0 +1,361 @@
+<!doctype html>
+<!-- PROOF OF CONCEPT, to be deleted with lib/bree_web/poc/ and the POC block in the router. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bree POC</title>
+<style>
+  :root { --bg:#fff; --fg:#111; --dim:#777; --line:#ddd; --hl:#f4f4f4; --ok:#0a7d2c; --bad:#c0261c; --warn:#a96a00; --acc:#1f5fbf; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#ddd; --dim:#888; --line:#333; --hl:#1c1c1c; --ok:#4cc36d; --bad:#ff6b5e; --warn:#e0a640; --acc:#6aa0ff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--bg); color:var(--fg); }
+  a { color:var(--acc); cursor:pointer; text-decoration:none; }
+  button, select, input, textarea { font:inherit; color:inherit; background:var(--hl); border:1px solid var(--line); padding:2px 6px; }
+  button { cursor:pointer; }
+  #poc { background:#b00020; color:#fff; padding:3px 8px; font-weight:bold; }
+  #bar { display:flex; gap:10px; align-items:center; padding:4px 8px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  #wrap { display:flex; height:calc(100vh - 52px); }
+  #side { width:340px; min-width:260px; border-right:1px solid var(--line); overflow:auto; }
+  #main { flex:1; overflow:auto; padding:6px 10px; }
+  @media (max-width: 800px) { #wrap { display:block; height:auto; } #side { width:auto; border-right:0; border-bottom:1px solid var(--line); max-height:45vh; } }
+  h3 { margin:8px 6px 2px; font-size:12px; display:flex; justify-content:space-between; color:var(--dim); text-transform:uppercase; }
+  .row { padding:2px 6px; border-bottom:1px solid var(--hl); cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row:hover, .row.sel { background:var(--hl); }
+  .dim { color:var(--dim); } .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+  table { border-collapse:collapse; } td, th { border:1px solid var(--line); padding:1px 5px; text-align:left; vertical-align:top; }
+  pre { white-space:pre-wrap; word-break:break-word; margin:2px 0; }
+  .kv td:first-child { color:var(--dim); }
+  .ev { border-left:3px solid var(--line); padding:1px 6px; margin:3px 0; }
+  .ev.prompt { border-color:var(--acc); } .ev.agent { border-color:var(--ok); } .ev.tool { border-color:var(--warn); } .ev.think { border-color:var(--line); color:var(--dim); } .ev.err { border-color:var(--bad); }
+  .composer { display:flex; gap:4px; margin:6px 0; } .composer textarea { flex:1; min-height:40px; }
+  details > summary { cursor:pointer; color:var(--dim); }
+  .tabs a { margin-right:8px; } .tabs a.on { font-weight:bold; text-decoration:underline; }
+  .log { display:grid; grid-template-columns: 90px 110px 1fr; gap:0 8px; } .log div { overflow-wrap:anywhere; }
+</style>
+</head>
+<body>
+<div id="poc">PROOF OF CONCEPT, to be deleted: core/lib/bree_web/poc/, core/priv/poc/ and the POC block in core's router.</div>
+<div id="bar">
+  <b>Bree</b>
+  <span id="who" class="dim">…</span>
+  <label>org <select id="org"></select></label>
+  <span id="runtime"></span>
+  <span class="tabs" id="tabs"></span>
+  <span id="status" class="dim"></span>
+</div>
+<div id="wrap"><div id="side"></div><div id="main"></div></div>
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const ago = (t) => { if (!t) return ""; const s = (Date.now() - new Date(t)) / 1000; return s < 60 ? `${s | 0}s` : s < 3600 ? `${(s / 60) | 0}m` : s < 86400 ? `${(s / 3600) | 0}h` : `${(s / 86400) | 0}d`; };
+const tm = (t) => (t ? new Date(t).toLocaleTimeString() : "");
+const cls = (s) => (["ready", "done", "idle", "completed", "succeeded"].includes(s) ? "ok" : ["failed", "error", "cancelled"].includes(s) ? "bad" : ["building", "warming", "running", "working", "pending", "queued"].includes(s) ? "warn" : "");
+const st = (s) => `<span class="${cls(s)}">${esc(s)}</span>`;
+const short = (id) => (id ? String(id).slice(-8) : "");
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+
+let token = null, admin = false, org = null, me = null;
+let view = { kind: null, id: null }, gen = 0;
+
+async function getToken() {
+  const r = await fetch("/poc/token", { credentials: "same-origin" });
+  if (r.status === 401) { $("#main").innerHTML = `<p>Not signed in. <a href="/signin">Sign in</a>, then come back to <a href="/poc">/poc</a>.</p>`; throw new Error("signed out"); }
+  const j = await r.json(); token = j.access_token; admin = j.admin;
+}
+
+async function api(path, opts = {}) {
+  for (let i = 0; i < 2; i++) {
+    const r = await fetch("/api/v0" + path, { ...opts, headers: { authorization: "Bearer " + token, "bree-org": org || "", "content-type": "application/json", ...(opts.headers || {}) } });
+    if (r.status === 401 && i === 0) { await getToken(); continue; }
+    const text = await r.text();
+    let body; try { body = JSON.parse(text); } catch { body = text; }
+    if (!r.ok) throw new Error(`${r.status} ${path}: ${body && body.message ? body.message : text.slice(0, 300)}`);
+    return body;
+  }
+}
+
+// Reads an NDJSON response as it arrives, calling fn for each object.
+async function ndjson(url, fn, signal) {
+  const r = await fetch(url, { signal, headers: { authorization: "Bearer " + token, "bree-org": org } });
+  if (r.status === 401) { await getToken(); return; }
+  if (!r.ok) throw new Error(`${r.status} ${url}`);
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (line.trim()) fn(JSON.parse(line)); }
+  }
+  if (buf.trim()) fn(JSON.parse(buf));
+}
+
+function status(msg, bad) { $("#status").innerHTML = msg ? `<span class="${bad ? "bad" : "dim"}">${esc(msg)}</span>` : ""; }
+async function guard(p) { try { return await p; } catch (e) { status(e.message, true); throw e; } }
+
+// ---------- side lists ----------
+let repos = [];
+const expanded = {};
+const cap = (key, items, n) => (expanded[key] ? items : items.slice(0, n));
+const more = (key, items, n) => (items.length > n && !expanded[key] ? `<div class="row dim" onclick="expanded['${key}']=true;refreshSide()">… ${items.length - n} more</div>` : "");
+async function refreshSide() {
+  const [convs, tasks, rs] = await Promise.all([api("/conversations"), api("/tasks"), api("/git/repositories")]);
+  repos = rs.repositories;
+  const builds = (await Promise.all(repos.map((r) => api("/git/repositories/builds?repository=" + encodeURIComponent(r.path)).then((b) => b.builds.map((x) => ({ ...x, repo: r.path })))))).flat()
+    .sort((a, b) => b.inserted_at.localeCompare(a.inserted_at));
+  const sel = (k, id) => (view.kind === k && view.id === id ? " sel" : "");
+  $("#side").innerHTML = `
+    <h3>Conversations <a onclick="newConversation()">+ new</a></h3>
+    ${cap("c", convs.conversations, 12).map((c) => `<div class="row${sel("conv", c.id)}" onclick="show('conv','${c.id}')">${esc(c.title || "(untitled)")} <span class="dim">${ago(c.created_at)}</span></div>`).join("")}${more("c", convs.conversations, 12)}
+    <h3>Tasks</h3>
+    ${cap("t", tasks.tasks, 15).map((t) => `<div class="row${sel("task", t.task_id)}" onclick="show('task','${t.task_id}')">${st(t.status)} ${esc(t.title)} <span class="dim">${esc(t.repository)}${t.environment ? ":" + esc(t.environment) : ""} ${ago(t.last_activity_at)}</span></div>`).join("")}${more("t", tasks.tasks, 15)}
+    <h3>Builds <a onclick="show('newbuild')">+ build</a></h3>
+    ${cap("b", builds, 20).map((b) => `<div class="row${sel("build", b.id)}" onclick="show('build','${b.id}')">${st(b.status)} ${esc(b.environment)} <span class="dim">${esc(b.repo)} ${esc((b.ref || "workspace").replace("refs/heads/", ""))} ${esc((b.commit || "").slice(0, 7))} ${ago(b.inserted_at)}</span></div>`).join("")}${more("b", builds, 20)}
+    <h3>Other</h3>
+    <div class="row" onclick="show('org')">organization, members, models, build settings, tool caches</div>
+    ${admin ? `<div class="row" onclick="show('logs')">logs (LogsQL, every component)</div>` : ""}`;
+}
+
+async function newConversation() {
+  const c = await guard(api("/conversations", { method: "POST", body: JSON.stringify({ title: "poc " + new Date().toISOString().slice(0, 19) }) }));
+  await refreshSide(); show("conv", c.id ?? c.conversation?.id);
+}
+
+// ---------- transcript from agent events ----------
+const showNoise = () => !!($("#noise") && $("#noise").checked);
+function transcript(events) {
+  const out = []; const byMsg = {}; const tools = {};
+  const add = (cls, html) => { const it = { cls, html }; out.push(it); return it; };
+  for (const e of events) {
+    const ev = e.event || {};
+    if (e.type !== "acp") { if (showNoise()) add("think", `<span class="dim">${tm(e.at)} ${esc(e.type)} ${esc(JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => !["at", "seq", "type"].includes(k)))))}</span>`); continue; }
+    const m = ev.message || {};
+    if (m.method === "session/prompt") {
+      const text = (m.params?.prompt || []).map((p) => p.text ?? (p.resource ? `[${p.resource.uri}]` : JSON.stringify(p))).join("\n");
+      add("prompt", `<span class="dim">${tm(e.at)} → prompt</span><pre>${esc(text)}</pre>`); continue;
+    }
+    if (m.method === "session/update") {
+      const u = m.params?.update || {};
+      const k = u.sessionUpdate;
+      if (k === "agent_message_chunk" || k === "agent_thought_chunk" || k === "user_message_chunk") {
+        const key = k + (u.messageId || "") + (out.length && out[out.length - 1].k === k ? "" : out.length);
+        const last = out[out.length - 1];
+        const text = u.content?.text ?? "";
+        if (last && last.k === k && last.mid === (u.messageId || last.mid)) { last.text += text; last.html = render(last); }
+        else { const it = add(k === "agent_message_chunk" ? "agent" : k === "user_message_chunk" ? "prompt" : "think", ""); it.k = k; it.mid = u.messageId; it.text = text; it.at = e.at; it.html = render(it); byMsg[key] = it; }
+        continue;
+      }
+      if (k === "tool_call" || k === "tool_call_update") {
+        let it = tools[u.toolCallId];
+        if (!it) { it = add("tool", ""); it.tool = { id: u.toolCallId, at: e.at, out: "" }; tools[u.toolCallId] = it; }
+        const t = it.tool;
+        if (u.title) t.title = u.title; if (u.kind) t.kind = u.kind; if (u.status) t.status = u.status; if (u.rawInput) t.input = u.rawInput;
+        for (const c of [].concat(u.content || [])) { const txt = c.content?.text ?? c.text ?? (c.type === "terminal" ? "" : JSON.stringify(c)); if (txt) t.out += txt + "\n"; }
+        if (u.rawOutput) t.out += (typeof u.rawOutput === "string" ? u.rawOutput : JSON.stringify(u.rawOutput)) + "\n";
+        it.html = `<span class="dim">${tm(t.at)}</span> tool ${st(t.status || "pending")} <b>${esc(t.title || t.kind || t.id)}</b>` +
+          (t.input ? `<details><summary>input</summary><pre>${esc(JSON.stringify(t.input, null, 1))}</pre></details>` : "") +
+          (t.out ? `<details><summary>output (${t.out.length} chars)</summary><pre>${esc(t.out.slice(-20000))}</pre></details>` : "");
+        continue;
+      }
+      if (k === "plan") { add("think", `plan<pre>${esc((u.entries || []).map((x) => `[${x.status}] ${x.content}`).join("\n"))}</pre>`); continue; }
+      if (k === "available_commands_update" || k === "current_mode_update" || k === "config_option_update" || k === "session_info_update" || k === "usage_update") continue;
+      if (showNoise()) add("think", `<span class="dim">${tm(e.at)} ${esc(k)}</span>`); continue;
+    }
+    if (m.result && m.result.stopReason) { add("think", `<span class="dim">${tm(e.at)} ■ ${esc(m.result.stopReason)}</span>`); continue; }
+    if (m.error) { add("err", `${tm(e.at)} error <pre>${esc(JSON.stringify(m.error))}</pre>`); continue; }
+  }
+  return out.map((it) => `<div class="ev ${it.cls}">${it.html}</div>`).join("");
+  function render(it) { const label = it.k === "agent_message_chunk" ? "agent" : it.k === "user_message_chunk" ? "user" : "thinking"; return `<span class="dim">${tm(it.at)} ${label}</span><pre>${esc(it.text)}</pre>`; }
+}
+
+// Follows an agent's events, re-rendering the transcript as they arrive.
+function follow(path, el, rawEl, my) {
+  const events = []; let after = 0; const ctl = new AbortController();
+  const draw = () => {
+    if (my !== gen) return;
+    const atBottom = $("#main").scrollTop + $("#main").clientHeight >= $("#main").scrollHeight - 40;
+    el.innerHTML = transcript(events) || `<span class="dim">no events yet</span>`;
+    if (rawEl && rawEl.open) rawEl.querySelector("pre").textContent = events.map((e) => JSON.stringify(e)).join("\n");
+    if (atBottom) $("#main").scrollTop = $("#main").scrollHeight;
+  };
+  let timer = null;
+  const schedule = () => { if (!timer) timer = setTimeout(() => { timer = null; draw(); }, 150); };
+  if (rawEl) rawEl.addEventListener("toggle", draw);
+  const noise = $("#noise"); if (noise) noise.onchange = draw;
+  (async () => {
+    while (my === gen) {
+      try {
+        await ndjson(`/api/v0${path}?after=${after}&wait=25`, (e) => { events.push(e); after = Math.max(after, e.seq); schedule(); }, ctl.signal);
+        draw();
+      } catch (e) { if (my !== gen) return; status(e.message, true); await new Promise((r) => setTimeout(r, 3000)); }
+    }
+  })();
+  return () => ctl.abort();
+}
+
+let stop = null;
+async function show(kind, id) {
+  gen++; if (stop) { stop(); stop = null; }
+  view = { kind, id }; status("");
+  refreshSide().catch(() => {});
+  const main = $("#main"); main.innerHTML = `<span class="dim">loading…</span>`;
+  const my = gen;
+  try { await views[kind](main, id, my); } catch (e) { main.innerHTML = `<pre class="bad">${esc(e.message)}</pre>`; }
+  history.replaceState(null, "", `#${kind}${id ? "/" + id : ""}`);
+}
+
+const kv = (o) => `<table class="kv">${Object.entries(o).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${typeof v === "string" && v.startsWith("<") ? v : esc(typeof v === "object" ? JSON.stringify(v) : v)}</td></tr>`).join("")}</table>`;
+
+const views = {
+  async conv(main, id, my) {
+    const header = (c) => { const fa = c.front_agent || {}; return `<b>${esc(c.title)}</b> <span class="dim">${esc(c.id)}</span>
+      ${kv({ "front agent": fa.id ? `<span>${st(fa.status)} ${esc(fa.harness)} seq ${fa.last_seq} ${fa.error ? `<span class="bad">${esc(fa.error)}</span>` : ""}</span>` : "none yet", tasks: `<span>${(c.tasks || []).map((t) => `<a onclick="show('task','${t.id}')">${esc(t.title)}</a> ${st(t.status)}`).join(" · ") || "none"}</span>` })}`; };
+    const c = await api("/conversations/" + id);
+    const tick = setInterval(async () => { if (my !== gen) return clearInterval(tick); try { $("#hdr").innerHTML = header(await api("/conversations/" + id)); } catch {} }, 5000);
+    main.innerHTML = `<div id="hdr">${header(c)}</div>
+      <label class="dim"><input type="checkbox" id="noise"> show lifecycle events</label>
+      <div id="tx"></div>
+      <div class="composer"><textarea id="say" placeholder="Talk to Bree (Ctrl+Enter sends)"></textarea><button id="send">send</button></div>
+      <details id="raw"><summary>raw events</summary><pre></pre></details>`;
+    const send = async () => { const body = $("#say").value.trim(); if (!body) return; $("#say").value = ""; await guard(api(`/conversations/${id}/messages`, { method: "POST", body: JSON.stringify({ body }) })); status("sent"); };
+    $("#send").onclick = send; $("#say").onkeydown = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); };
+    stop = follow(`/conversations/${id}/events`, $("#tx"), $("#raw"), my);
+  },
+
+  async task(main, id, my) {
+    const t = await api("/tasks/" + id);
+    let env = null; try { env = await api(`/tasks/${id}/environment`); } catch (e) { env = { error: e.message }; }
+    const fields = { ...t }; delete fields.messages;
+    main.innerHTML = `<b>${esc(t.title)}</b> ${st(t.status)} <span class="dim">${esc(t.id)}</span>
+      <button onclick="taskAction('${id}','stop')">stop</button> <button onclick="taskAction('${id}','cancel')">cancel</button>
+      ${kv(Object.fromEntries(Object.entries(fields).filter(([k]) => !["id", "title", "status"].includes(k)).map(([k, v]) => [k, k === "build" && v && v.id ? `<span><a onclick="show('build','${v.id}')">${esc(v.status)} ${esc(v.environment)} ${short(v.id)}</a> <span class="dim">${esc(v.source)} ${esc(v.ref || "")} ${esc((v.commit || "").slice(0, 7))}</span></span>` : k === "build_id" && v ? `<a onclick="show('build','${v}')">${esc(v)}</a>` : k === "conversation_id" && v ? `<a onclick="show('conv','${v}')">${esc(v)}</a>` : v])))}
+      <details><summary>environment (what the agent sees)</summary><pre>${esc(JSON.stringify(env, null, 1))}</pre></details>
+      <details><summary>messages (${(t.messages || []).length})</summary>${(t.messages || []).map((m) => `<div class="ev ${m.source === "human" ? "prompt" : "agent"}"><span class="dim">${tm(m.sent_at)} ${esc(m.from)} via ${esc(m.via)} ${st(m.status)}</span><pre>${esc(m.body)}</pre></div>`).join("")}</details>
+      <label class="dim"><input type="checkbox" id="noise"> show lifecycle events</label>
+      <div id="tx"></div>
+      <div class="composer"><textarea id="say" placeholder="Steer the task directly (Ctrl+Enter sends)"></textarea><button id="send">send</button></div>
+      <details id="raw"><summary>raw events</summary><pre></pre></details>`;
+    const send = async () => { const body = $("#say").value.trim(); if (!body) return; $("#say").value = ""; await guard(api(`/tasks/${id}/messages`, { method: "POST", body: JSON.stringify({ body }) })); status("sent"); };
+    $("#send").onclick = send; $("#say").onkeydown = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); };
+    stop = follow(`/tasks/${id}/events`, $("#tx"), $("#raw"), my);
+  },
+
+  async build(main, id, my) {
+    const { build: b } = await api("/builds/" + id);
+    const steps = Object.entries(b.steps || {});
+    main.innerHTML = `<b>build ${esc(b.environment)}</b> ${st(b.status)} <span class="dim">${esc(b.id)}</span>
+      ${["building", "warming"].includes(b.status) ? `<button onclick="cancelBuild('${id}')">cancel</button>` : ""}
+      <button onclick="rebuild('${id}', false)">rebuild</button> <button onclick="rebuild('${id}', true)">rebuild --no-cache</button>
+      ${b.error ? `<pre class="bad">${esc(b.error)}</pre>` : ""}
+      ${kv(Object.fromEntries(Object.entries(b).filter(([k]) => !["steps", "error", "id", "status", "environment"].includes(k))))}
+      <table><tr><th>step</th><th>status</th><th>seconds</th><th>detail</th></tr>${steps.map(([n, s]) => `<tr><td>${esc(n)}</td><td>${st(s.status)}</td><td>${s.seconds ? s.seconds.toFixed(1) : ""}</td><td>${esc(s.error || "")}</td></tr>`).join("")}</table>
+      <h3>live events</h3><div id="live" class="dim" style="max-height:60vh;overflow:auto">${["ready", "failed"].includes(b.status) ? "finished" : "following…"}</div>
+      <h3>logs ${admin ? "" : "(instance admins only)"}<span><label><input type="checkbox" id="onlyout"> step output only</label> <a id="relog">reload</a></span></h3><div id="logs"></div>`;
+    if (!["ready", "failed"].includes(b.status)) {
+      const ctl = new AbortController(); stop = () => ctl.abort();
+      const lines = [];
+      ndjson(`/api/v0/builds/${id}/events`, (e) => { if (my !== gen) return; lines.push(e); const el = $("#live"); const bottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
+        el.innerHTML = lines.slice(-1500).map(liveLine).join("");
+        if (bottom) el.scrollTop = el.scrollHeight; }, ctl.signal)
+        .then(() => my === gen && show("build", id)).catch(() => {});
+    }
+    const loadLogs = () => admin && logsInto($("#logs"), `build_id:${id} ${$("#onlyout").checked ? '"step output"' : ""} | sort by (_time)`, 3000, ["build_id", "org_id", "environment", "tree"]);
+    $("#relog").onclick = loadLogs; $("#onlyout").onchange = loadLogs; loadLogs();
+  },
+
+  async newbuild(main) {
+    main.innerHTML = `<b>start a build</b><br><br>
+      <label>repository <select id="nb-repo">${repos.map((r) => `<option>${esc(r.path)}</option>`).join("")}</select></label>
+      <label>ref <input id="nb-ref" placeholder="default branch"></label>
+      <label>environment <input id="nb-env" placeholder="the only one"></label><br><br>
+      <label><input type="checkbox" id="nb-nc"> no cache</label> <label>rerun <input id="nb-rr" placeholder="step,step"></label>
+      <button id="nb-go">build</button>`;
+    $("#nb-go").onclick = async () => {
+      const body = { repository: $("#nb-repo").value, ref: $("#nb-ref").value || null, environment: $("#nb-env").value || null, no_cache: $("#nb-nc").checked, rerun: $("#nb-rr").value ? $("#nb-rr").value.split(",").map((s) => s.trim()) : undefined };
+      const r = await guard(api("/git/repositories/builds", { method: "POST", body: JSON.stringify(body) }));
+      show("build", (r.build || r).id);
+    };
+  },
+
+  async org(main) {
+    const [o, members, models, settings, caches] = await Promise.all([api("/org"), api("/members"), api("/models"), api("/build-settings"), api("/tool-caches").catch((e) => ({ error: e.message }))]);
+    main.innerHTML = `<b>${esc(o.organization.name)}</b> <span class="dim">${esc(o.organization.slug)} ${esc(o.organization.id)}</span>
+      <button onclick="api('/org/runtime/retry',{method:'POST'}).then(()=>show('org'))">retry runtime</button>
+      <h3>runtime</h3>${kv(o.runtime || {})}
+      <h3>models</h3><pre>${esc(JSON.stringify(models, null, 1))}</pre>
+      <h3>members</h3><pre>${esc(JSON.stringify(members, null, 1))}</pre>
+      <h3>build settings</h3><pre>${esc(JSON.stringify(settings, null, 1))}</pre>
+      <h3>tool caches</h3><pre>${esc(JSON.stringify(caches, null, 1))}</pre>
+      <h3>you</h3><pre>${esc(JSON.stringify(me, null, 1))}</pre>`;
+  },
+
+  async logs(main) {
+    main.innerHTML = `<b>logs</b> <span class="dim">LogsQL over every component (core, builder, executors, Substrate). Examples: <code>service:bree-core error</code>, <code>"step runs" _time:1h</code>, <code>k8s.namespace.name:bree-system error</code></span>
+      <div class="composer"><input id="lq" style="flex:1" value="${esc(store.get("poc.lq") || "_time:15m error")}"><input id="ll" size="5" value="300"><button id="lgo">query</button></div><div id="lout"></div>`;
+    const go = () => { store.set("poc.lq", $("#lq").value); logsInto($("#lout"), $("#lq").value, +$("#ll").value || 300); };
+    $("#lgo").onclick = go; $("#lq").onkeydown = (e) => e.key === "Enter" && go(); go();
+  },
+};
+
+async function logsInto(el, q, limit, hide = []) {
+  el.innerHTML = `<span class="dim">querying…</span>`;
+  const r = await fetch(`/poc/logs?q=${encodeURIComponent(q)}&limit=${limit}`);
+  const text = await r.text();
+  if (!r.ok) { el.innerHTML = `<pre class="bad">${esc(text)}</pre>`; return; }
+  const rows = text.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return { _msg: l }; } });
+  if (!rows.length) { el.innerHTML = `<span class="dim">nothing</span>`; return; }
+  const src = (r) => r.service || r.component || r["k8s.container.name"] || r["k8s.pod.name"] || "";
+  const skip = new Set(["_time", "_msg", "_stream", "_stream_id", "time", "level", "msg", "service", "component", "k8s.pod.name", "k8s.container.name", "k8s.namespace.name", "k8s.pod.uid", "k8s.node.name", "log.iostream", "log.file.path", "logtag", "k8s.container.restart_count", "k8s.deployment.name", "k8s.statefulset.name", "k8s.replicaset.name", "scope.name", "scope.version", "severity_number", "severity_text", "log.file.name", ...hide]);
+  el.innerHTML = `<div class="log">${rows.map((r) => {
+    const lvl = (r.level || "").toLowerCase(); const c = /error/.test(lvl) || r.error ? "bad" : /warn/.test(lvl) ? "warn" : "";
+    const body = r.line !== undefined ? `[${r.step}] ${r.line}` : r.why !== undefined ? `[${r.step}] runs because ${r.why}` : r._msg;
+    const own = r.line !== undefined ? ["line", "step"] : r.why !== undefined ? ["why", "step"] : [];
+    const extra = Object.entries(r).filter(([k, v]) => !skip.has(k) && !own.includes(k) && v !== "" && v !== null).map(([k, v]) => `${k}=${String(v).length > 300 ? String(v).slice(0, 300) + "…" : v}`).join(" ");
+    return `<div class="dim">${esc(tm(r._time))}</div><div class="dim">${esc(src(r))}</div><div class="${c}">${esc(body)} <span class="dim">${esc(extra)}</span></div>`;
+  }).join("")}</div>`;
+}
+
+function liveLine(x) {
+  const t = `<span class="dim">${tm(x.at)}</span> `;
+  if (x.event === "log") return `<div>${t}<span class="dim">[${esc(x.step)}]</span> ${esc(x.line)}</div>`;
+  if (x.event === "step") return `<div>${t}<b>${esc(x.step)}</b> ${st(x.status)}${x.seconds ? ` ${x.seconds.toFixed(1)}s` : ""}${x.error ? ` <span class="bad">${esc(x.error)}</span>` : ""}</div>`;
+  const rest = Object.fromEntries(Object.entries(x).filter(([k]) => !["event", "at", "seq", "build"].includes(k)));
+  return `<div>${t}<b>${esc(x.event)}</b> ${Object.keys(rest).length ? esc(JSON.stringify(rest)) : ""}</div>`;
+}
+
+async function taskAction(id, action) { await guard(api(`/tasks/${id}/${action}`, { method: "POST" })); show("task", id); }
+async function cancelBuild(id) { await guard(api(`/builds/${id}`, { method: "DELETE" })); show("build", id); }
+async function rebuild(id, noCache) {
+  const { build: b } = await api("/builds/" + id);
+  const repo = repos.find((r) => r.id === b.repository_id);
+  const r = await guard(api("/git/repositories/builds", { method: "POST", body: JSON.stringify({ repository: repo.path, ref: b.ref, environment: b.environment, no_cache: noCache }) }));
+  show("build", (r.build || r).id);
+}
+
+async function boot() {
+  await getToken();
+  me = await api("/me");
+  $("#who").textContent = `${me.user.name}${admin ? " (instance admin)" : ""}`;
+  const slugs = me.memberships.map((m) => m.slug);
+  org = slugs.includes(store.get("poc.org")) ? store.get("poc.org") : slugs[0];
+  $("#org").innerHTML = slugs.map((s) => `<option ${s === org ? "selected" : ""}>${esc(s)}</option>`).join("");
+  $("#org").onchange = () => { org = $("#org").value; store.set("poc.org", org); boot2(); };
+  boot2();
+}
+async function boot2() {
+  if (!org) { $("#main").innerHTML = "You aren't a member of any organization."; return; }
+  const o = await api("/org");
+  $("#runtime").innerHTML = `runtime ${st(o.runtime?.status || "none")} ${o.ready ? "" : '<span class="warn">not ready</span>'}`;
+  await refreshSide();
+  const [kind, id] = location.hash.slice(1).split("/");
+  if (kind && views[kind]) show(kind, id); else $("#main").innerHTML = `<span class="dim">Pick a conversation, task or build. Conversations are how you talk to Bree.</span>`;
+}
+window.addEventListener("hashchange", () => { const [k, id] = location.hash.slice(1).split("/"); if (views[k] && (k !== view.kind || id !== view.id)) show(k, id); });
+setInterval(() => { if (token && org && !document.hidden) refreshSide().catch(() => {}); }, 8000);
+boot().catch((e) => status(e.message, true));
+</script>
+</body>
+</html>
