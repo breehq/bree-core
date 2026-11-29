@@ -7,15 +7,37 @@ defmodule BreeWeb.Webhooks do
   use Plug.Router
   require Logger
   alias Bree.{GitProvider, GitWebhooks}
+  alias Bree.Slack.{Events, Interactions}
 
   @max_body 25 * 1024 * 1024
+  @max_slack_body 1024 * 1024
 
   plug :match
   plug :dispatch
 
+  # Slack wants an answer within 3 seconds: messages are recorded, then handled.
+  post "/webhooks/slack/events" do
+    slack(conn, fn body ->
+      case Events.receive(body) do
+        :ok -> send_resp(conn, 200, "")
+        {:challenge, c} -> conn |> put_resp_content_type("text/plain") |> send_resp(200, c)
+        {:error, :malformed} -> send_resp(conn, 400, "")
+      end
+    end)
+  end
+
+  post "/webhooks/slack/interactions" do
+    slack(conn, fn body ->
+      case Interactions.receive(body) do
+        :ok -> send_resp(conn, 200, "")
+        {:error, :malformed} -> send_resp(conn, 400, "")
+      end
+    end)
+  end
+
   post "/webhooks/:provider" do
     with {:ok, provider} <- known(provider),
-         {:ok, body, conn} <- read(conn),
+         {:ok, body, conn} <- read(conn, @max_body),
          {:ok, delivery} <- provider.verify_webhook(conn.req_headers, body) do
       case GitWebhooks.receive(provider, delivery, body) do
         :accepted -> send_resp(conn, 202, "")
@@ -34,6 +56,20 @@ defmodule BreeWeb.Webhooks do
     send_resp(conn, 404, "")
   end
 
+  defp slack(conn, handle) do
+    conn = Plug.Conn.put_private(conn, :provider, "slack")
+
+    with {:ok, body, conn} <- read(conn, @max_slack_body),
+         :ok <- Events.verify(conn.req_headers, body) do
+      handle.(body)
+    else
+      {:error, :too_large, conn} -> refuse(conn, 413, :too_large)
+      {:error, :not_configured} -> refuse(conn, 503, :not_configured)
+      {:error, :malformed} -> send_resp(conn, 400, "")
+      {:error, reason} -> refuse(conn, 401, reason)
+    end
+  end
+
   defp known(id) do
     case GitProvider.get(id) do
       nil -> :not_found
@@ -41,8 +77,8 @@ defmodule BreeWeb.Webhooks do
     end
   end
 
-  defp read(conn) do
-    case Plug.Conn.read_body(conn, length: @max_body, read_length: 1_000_000) do
+  defp read(conn, max) do
+    case Plug.Conn.read_body(conn, length: max, read_length: 1_000_000) do
       {:ok, body, conn} -> {:ok, body, conn}
       {:more, _, conn} -> {:error, :too_large, conn}
       {:error, _} -> {:error, :malformed}
@@ -50,7 +86,10 @@ defmodule BreeWeb.Webhooks do
   end
 
   defp refuse(conn, status, reason) do
-    Logger.warning("webhook refused: #{reason}", provider: conn.path_params["provider"])
+    Logger.warning("webhook refused: #{reason}",
+      provider: conn.path_params["provider"] || conn.private[:provider]
+    )
+
     send_resp(conn, status, "")
   end
 end

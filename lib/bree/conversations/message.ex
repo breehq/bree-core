@@ -7,7 +7,9 @@ defmodule Bree.Conversations.Message do
 
   A message is sent to the agent as soon as it can be (ADR 0020): `queued`,
   then `sent`, then `inserted` once the agent took it in, into `run_id`.
-  `failed` and `cancelled` messages never reached the agent.
+  `failed` and `cancelled` messages never reached the agent. A message that
+  wasn't `addressed` to the agent was said where it listens, such as a Slack
+  thread it follows.
   """
   use Bree.Schema
 
@@ -25,6 +27,7 @@ defmodule Bree.Conversations.Message do
     field :acp_message_id, :string
     field :error, :string
     field :sent_at, :utc_datetime_usec
+    field :addressed, :boolean, default: true
     timestamps(updated_at: false)
   end
 

@@ -299,7 +299,7 @@ defmodule Bree.Agents.Server do
       method: "session/prompt",
       params: %{
         sessionId: state.agent.acp_session_id,
-        prompt: Instructions.frame(message.body, principal.name, message.source),
+        prompt: Instructions.frame(message, principal.name),
         idempotencyKey: message.id
       }
     }
@@ -455,6 +455,7 @@ defmodule Bree.Agents.Server do
     run = Agents.end_run!(run, status: status, stop_reason: stop_reason, error: error)
     Logger.info("run #{status} (#{stop_reason || error})", run_id: run.id)
     Bree.Tasks.run_ended(state.agent, run)
+    Bree.Slack.Threads.run_ended(state.agent, run)
     after_run(%{state | run: nil, restarted: false}, run)
   end
 

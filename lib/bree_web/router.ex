@@ -44,12 +44,15 @@ defmodule BreeWeb.Router do
 
     get "/orgs", OrgController, :index
     post "/orgs", OrgController, :create
+    post "/slack/app", SlackController, :create_app
   end
 
   scope "/api/v0", BreeWeb.Api do
     pipe_through [:api, :api_auth, :org]
 
     get "/org", CurrentOrgController, :show
+    get "/slack", SlackController, :show
+    delete "/slack/connections/:team_id", SlackController, :disconnect
     get "/git/connections", GitController, :connections
     post "/git/connections/:provider", GitController, :connect
     get "/git/repositories", GitController, :repositories
@@ -134,6 +137,10 @@ defmodule BreeWeb.Router do
     post "/signout", SignInController, :delete
     get "/link/:provider", GitLinkController, :start
     get "/link/:provider/callback", GitLinkController, :callback
+    get "/slack/install", SlackController, :install
+    get "/slack/installed", SlackController, :installed
+    get "/slack/link", SlackController, :link
+    get "/slack/linked", SlackController, :linked
     get "/git/:provider/app/new", GitAppController, :new
     get "/git/:provider/app/created", GitAppController, :created
     get "/auth/dev/form", SignInController, :dev_form

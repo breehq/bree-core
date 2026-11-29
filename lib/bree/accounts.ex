@@ -8,6 +8,8 @@ defmodule Bree.Accounts do
   def get_organization_by_slug(slug),
     do: Repo.system(fn -> Repo.get_by(Organization, slug: slug) end)
 
+  def get_organization(id), do: Repo.system(fn -> Repo.get(Organization, id) end)
+
   @doc "A free handle in the organization based on `base`. `bree` is Bree's own."
   def unique_handle(org_id, base) do
     base =

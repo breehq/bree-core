@@ -95,4 +95,43 @@ defmodule BreeWeb.WebhooksTest do
       assert conn.status == 404, "#{method} #{path} answered #{conn.status}"
     end
   end
+
+  describe "Slack" do
+    defp slack(path, body, headers) do
+      conn = conn(:post, path, body)
+      conn = Enum.reduce(headers, conn, fn {k, v}, c -> put_req_header(c, k, v) end)
+      BreeWeb.Webhooks.call(conn, BreeWeb.Webhooks.init([]))
+    end
+
+    defp slack_headers(body, secret \\ "slack-secret") do
+      ts = Integer.to_string(System.os_time(:second))
+      mac = :crypto.mac(:hmac, :sha256, secret, "v0:#{ts}:" <> body)
+
+      [
+        {"x-slack-request-timestamp", ts},
+        {"x-slack-signature", "v0=" <> Base.encode16(mac, case: :lower)}
+      ]
+    end
+
+    @challenge ~s({"type":"url_verification","challenge":"abc"})
+
+    test "is refused until the app exists, then only signed requests get in" do
+      assert slack("/webhooks/slack/events", @challenge, slack_headers(@challenge)).status == 503
+
+      InstanceSecrets.put("slack.signing_secret", "slack-secret", nil)
+
+      conn = slack("/webhooks/slack/events", @challenge, slack_headers(@challenge))
+      assert {conn.status, conn.resp_body} == {200, "abc"}
+
+      assert slack("/webhooks/slack/events", @challenge, slack_headers(@challenge, "wrong")).status ==
+               401
+
+      assert slack("/webhooks/slack/events", @challenge, []).status == 401
+
+      assert slack("/webhooks/slack/interactions", "payload=x", slack_headers("payload=x")).status ==
+               400
+
+      assert slack("/webhooks/slack/other", @challenge, slack_headers(@challenge)).status == 404
+    end
+  end
 end

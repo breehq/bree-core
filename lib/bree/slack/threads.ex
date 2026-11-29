@@ -1,0 +1,242 @@
+defmodule Bree.Slack.Threads do
+  @moduledoc """
+  Slack threads as conversations (ADR 0024). A thread becomes a conversation
+  when someone mentions Bree in it, or writes to her in a DM or group DM. From
+  then on she follows it: every message in it reaches the front agent, marked
+  as not addressed to her unless it mentions her or is in a DM.
+
+  Messages are recorded when they arrive and handled by the thread's
+  `Bree.Slack.ThreadServer`, which also posts the front agent's replies and
+  the status of the thread's tasks. Chatter in threads Bree isn't in is never
+  recorded.
+  """
+  import Ecto.Query
+  require Logger
+
+  alias Bree.{Agents, Repo}
+  alias Bree.Agents.Agent
+  alias Bree.Conversations.Message, as: ConversationMessage
+  alias Bree.Slack.{Connection, Message, Thread, ThreadServer}
+
+  @routable_subtypes [nil, "file_share", "thread_broadcast"]
+
+  @doc "A message event from a connected workspace, in its organization's scope."
+  def receive(%Connection{} = connection, %{"subtype" => "message_changed"} = event) do
+    message = event["message"] || %{}
+    previous = event["previous_message"] || %{}
+
+    # An edit that adds a mention of Bree is a new mention; other edits change nothing.
+    if mentions?(message["text"], connection) and not mentions?(previous["text"], connection) do
+      message
+      |> Map.merge(%{"channel" => event["channel"], "channel_type" => event["channel_type"]})
+      |> Map.delete("subtype")
+      |> then(&receive(connection, &1))
+    end
+
+    :ok
+  end
+
+  def receive(%Connection{} = connection, %{"subtype" => "message_deleted"} = event),
+    do: deleted(connection, event["channel"], event["deleted_ts"])
+
+  def receive(%Connection{} = connection, event) do
+    cond do
+      is_nil(event["user"]) or event["bot_id"] != nil or event["user"] == connection.bot_user_id ->
+        :ok
+
+      event["subtype"] not in @routable_subtypes ->
+        :ok
+
+      event["user_team"] != nil and event["user_team"] != connection.team_id ->
+        Logger.info("slack message from another workspace in a shared channel ignored",
+          channel: event["channel"]
+        )
+
+        :ok
+
+      true ->
+        record(connection, event)
+    end
+  end
+
+  defp record(connection, event) do
+    key = event["thread_ts"] || event["ts"]
+    channel = event["channel"]
+    thread = get(connection, channel, key)
+
+    if thread || mentions?(event["text"], connection) || direct?(event) do
+      now = DateTime.utc_now()
+
+      {count, rows} =
+        Repo.insert_all(
+          Message,
+          [
+            %{
+              id: UUIDv7.generate(),
+              org_id: connection.org_id,
+              connection_id: connection.id,
+              channel: channel,
+              ts: event["ts"],
+              thread_ts: key,
+              slack_user: event["user"],
+              status: "received",
+              event: event,
+              attempts: 0,
+              inserted_at: now,
+              updated_at: now
+            }
+          ],
+          on_conflict: :nothing,
+          conflict_target: [:connection_id, :channel, :ts],
+          returning: true
+        )
+
+      case {count, rows} do
+        {1, [row]} ->
+          Logger.info("slack message received",
+            channel: channel,
+            thread_ts: key,
+            slack_message: row.id
+          )
+
+          ThreadServer.inbound(connection, row)
+
+        _ ->
+          :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp deleted(connection, channel, ts) do
+    case Repo.get_by(Message, connection_id: connection.id, channel: channel, ts: ts) do
+      %Message{message_id: id} = row when is_binary(id) ->
+        Repo.update_all(from(m in ConversationMessage, where: m.id == ^id),
+          set: [body: "(deleted in Slack)"]
+        )
+
+        row |> Ecto.Changeset.change(status: "deleted", event: nil) |> Repo.update!()
+
+        Logger.info("slack message deleted; its text is gone from the conversation",
+          channel: channel
+        )
+
+      %Message{} = row ->
+        row |> Ecto.Changeset.change(status: "deleted", event: nil) |> Repo.update!()
+
+      nil ->
+        :ok
+    end
+
+    :ok
+  end
+
+  def get(connection, channel, thread_ts),
+    do: Repo.get_by(Thread, connection_id: connection.id, channel: channel, thread_ts: thread_ts)
+
+  def for_conversation(conversation_id),
+    do: Repo.get_by(Thread, conversation_id: conversation_id)
+
+  @doc "Whether the text mentions the workspace's Bree."
+  def mentions?(text, %Connection{bot_user_id: bot}) when is_binary(text),
+    do: String.contains?(text, "<@" <> bot <> ">") or String.contains?(text, "<@" <> bot <> "|")
+
+  def mentions?(_text, _connection), do: false
+
+  @doc "Whether the event is in a DM or group DM with Bree, where every message is for her."
+  def direct?(event), do: channel_type(event) in ["im", "mpim"]
+
+  def channel_type(%{"channel_type" => type}) when is_binary(type), do: type
+  def channel_type(%{"channel" => "D" <> _}), do: "im"
+  def channel_type(_), do: "channel"
+
+  ## Hooks from the rest of the core
+
+  @doc "A front agent's run ended: its reply goes to the conversation's thread, if it has one."
+  def run_ended(%Agent{kind: "front", conversation_id: id}, run) when is_binary(id) do
+    with %Thread{} = thread <- for_conversation(id),
+         do: ThreadServer.notify(thread, {:run_ended, run.id})
+
+    :ok
+  end
+
+  def run_ended(_agent, _run), do: :ok
+
+  @doc "A task changed: its status message in the conversation's thread follows."
+  def task_changed(%{conversation_id: id} = task) when is_binary(id) do
+    with %Thread{} = thread <- for_conversation(id),
+         do: ThreadServer.notify(thread, {:task, task.id})
+
+    :ok
+  end
+
+  def task_changed(_task), do: :ok
+
+  @doc "Messages still waiting to be handled, for the sweeper."
+  def stalled(older_than_s) do
+    cutoff = DateTime.add(DateTime.utc_now(), -older_than_s)
+
+    Repo.system(fn ->
+      Repo.all(
+        from m in Message,
+          join: c in Connection,
+          on: c.id == m.connection_id,
+          where: m.status == "received" and m.updated_at < ^cutoff and c.status == "active",
+          order_by: m.inserted_at,
+          limit: 200,
+          select: {c, m}
+      )
+    end)
+  end
+
+  @doc "The front agent of a thread's conversation."
+  def front_agent(%Thread{conversation_id: id}),
+    do: Repo.one!(from a in Agent, where: a.conversation_id == ^id and a.kind == "front")
+
+  @doc "The front agent's reply in a run: its messages' text, in order, a blank line apart."
+  def reply_text(run_id), do: run_id |> reply_acc() |> elem(0) |> joined()
+
+  @doc false
+  def reply_acc(run_id) do
+    Repo.all(
+      from e in Agents.Event,
+        where: e.run_id == ^run_id and e.type == "acp",
+        order_by: e.seq,
+        select: {e.seq, e.payload}
+    )
+    |> Enum.reduce({{[], %{}}, -1}, fn {seq, payload}, {acc, _} ->
+      {add_chunk(acc, Agents.update_of(payload)), seq}
+    end)
+  end
+
+  @doc false
+  def add_chunk(
+        {order, texts},
+        %{"sessionUpdate" => "agent_message_chunk", "messageId" => id} = u
+      ) do
+    t = text(u["content"])
+
+    {if(Map.has_key?(texts, id), do: order, else: [id | order]),
+     Map.update(texts, id, t, &(&1 <> t))}
+  end
+
+  def add_chunk({order, texts}, %{"sessionUpdate" => "agent_message", "messageId" => id} = u) do
+    t = u["content"] |> List.wrap() |> Enum.map_join(&text/1)
+    {if(Map.has_key?(texts, id), do: order, else: [id | order]), Map.put(texts, id, t)}
+  end
+
+  def add_chunk(acc, _update), do: acc
+
+  @doc false
+  def joined({order, texts}) do
+    order
+    |> Enum.reverse()
+    |> Enum.map(&String.trim(texts[&1]))
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n\n")
+  end
+
+  defp text(%{"type" => "text", "text" => t}), do: t
+  defp text(_), do: ""
+end

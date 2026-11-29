@@ -57,10 +57,13 @@ defmodule BreeWeb.SignInController do
              {:error, "The sign-in link is stale. Try again."},
          {:ok, info} <- provider.identity(params, callback_url(conn, id)),
          {:ok, user, _} <- People.sign_in(info, setup_code_id: setup_code_id(conn)) do
+      next = next_page(conn)
+
       conn
       |> configure_session(renew: true)
+      |> delete_session(:return_to)
       |> put_session(:user_id, user.id)
-      |> redirect(to: if(get_session(conn, :user_code), do: "/device", else: "/signin/done"))
+      |> redirect(to: next)
     else
       nil ->
         not_found(conn)
@@ -81,6 +84,20 @@ defmodule BreeWeb.SignInController do
       {:error, message} when is_binary(message) ->
         refuse(conn, "Sign-in failed", message)
     end
+  end
+
+  # Where a page that needed sign-in sent the browser, else where a device code waits.
+  defp next_page(conn) do
+    cond do
+      get_session(conn, :user_code) -> "/device"
+      path = get_session(conn, :return_to) -> path
+      true -> "/signin/done"
+    end
+  end
+
+  @doc "Sends the browser to sign in, and back to `path` (on this server) afterwards."
+  def sign_in_then(conn, "/" <> rest = path) when binary_part(rest, 0, 1) != "/" do
+    conn |> put_session(:return_to, path) |> redirect(to: "/signin")
   end
 
   def done(conn, _params) do

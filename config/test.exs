@@ -77,3 +77,6 @@ config :bree, Bree.Runtimes,
 
 config :bree, Bree.GitProviders.GitHub,
   req_options: [plug: {Req.Test, Bree.GitProviders.GitHub.App}]
+
+config :bree, Bree.Slack.API, req_options: [plug: {Req.Test, Bree.Slack.API}]
+config :bree, Bree.Slack.Sweeper, enabled: false

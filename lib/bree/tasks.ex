@@ -96,6 +96,7 @@ defmodule Bree.Tasks do
     {:ok, _} =
       Agents.send_message(agent!(task), principal, task.intent, source, conversation: origin)
 
+    Bree.Slack.Threads.task_changed(task)
     {:ok, task}
   end
 
@@ -260,9 +261,13 @@ defmodule Bree.Tasks do
 
   @doc "Records the pull request a task opened for its branch."
   def pull_request_opened(%Task{} = task, %{number: number, url: url}, head) do
+    task =
+      task
+      |> Ecto.Changeset.change(branch: head, pull_request: number, pull_request_url: url)
+      |> Repo.update!()
+
+    Bree.Slack.Threads.task_changed(task)
     task
-    |> Ecto.Changeset.change(branch: head, pull_request: number, pull_request_url: url)
-    |> Repo.update!()
   end
 
   def get(org_id, id) do
@@ -569,6 +574,7 @@ defmodule Bree.Tasks do
   defp set_status(task, status, result \\ nil) do
     changes = if result, do: [status: status, result: result], else: [status: status]
     task = task |> Ecto.Changeset.change(changes) |> Repo.update!()
+    Bree.Slack.Threads.task_changed(task)
 
     if task.conversation_id,
       do:
