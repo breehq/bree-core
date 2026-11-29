@@ -72,7 +72,8 @@ defmodule Bree.Agents.Server do
        restarted: false,
        follower: nil,
        idle: nil,
-       unreachable_since: nil
+       unreachable_since: nil,
+       failed_at: nil
      }, {:continue, :boot}}
   end
 
@@ -201,7 +202,11 @@ defmodule Bree.Agents.Server do
       data: %{error: message}
     )
 
-    %{state | agent: Agents.update_agent!(agent, status: "failed", last_error: message)}
+    %{
+      state
+      | agent: Agents.update_agent!(agent, status: "failed", last_error: message),
+        failed_at: now_ms()
+    }
   end
 
   # A task's workspace starts from a clone of its repository, made once per workspace.
@@ -263,17 +268,18 @@ defmodule Bree.Agents.Server do
 
   ## Messages
 
+  # A new message retries setting up a failed sandbox, at most once per interval.
   defp deliver(%{agent: %{status: "failed"} = agent} = state) do
-    for message <- Agents.queued_messages(agent.id) do
-      message
-      |> Agents.update_message!(
-        status: "failed",
-        error: "the agent's sandbox could not be set up: #{agent.last_error}"
-      )
-      |> then(&Bree.Tasks.message_failed(agent, &1))
-    end
+    queued = Agents.queued_messages(agent.id)
 
-    settle(state)
+    if queued != [] and retry_provision?(state) do
+      %{state | agent: Agents.update_agent!(agent, status: "pending")}
+      |> provision()
+      |> follow()
+      |> deliver()
+    else
+      fail_queued(state, queued)
+    end
   end
 
   defp deliver(%{agent: %{status: "ready"}} = state) do
@@ -289,6 +295,22 @@ defmodule Bree.Agents.Server do
   end
 
   defp deliver(state), do: state
+
+  defp fail_queued(%{agent: agent} = state, queued) do
+    for message <- queued do
+      message
+      |> Agents.update_message!(
+        status: "failed",
+        error: "the agent's sandbox could not be set up: #{agent.last_error}"
+      )
+      |> message_failed(agent)
+    end
+
+    settle(state)
+  end
+
+  defp retry_provision?(%{failed_at: nil}), do: true
+  defp retry_provision?(%{failed_at: at}), do: now_ms() - at >= provision_retry_after_ms()
 
   defp send_message(message, state) do
     principal = Repo.get!(Principal, message.principal_id)
@@ -329,8 +351,14 @@ defmodule Bree.Agents.Server do
   end
 
   defp failed(message, error, state) do
-    message = Agents.update_message!(message, status: "failed", error: error)
-    Bree.Tasks.message_failed(state.agent, message)
+    message
+    |> Agents.update_message!(status: "failed", error: error)
+    |> message_failed(state.agent)
+  end
+
+  defp message_failed(message, agent) do
+    Bree.Tasks.message_failed(agent, message)
+    Bree.Slack.Threads.message_failed(agent, message)
   end
 
   # Commits are by the person the agent acts for, at the task's repository's provider; without one, git refuses to commit.
@@ -680,6 +708,9 @@ defmodule Bree.Agents.Server do
 
   defp provision_retry_ms,
     do: Application.get_env(:bree, __MODULE__, [])[:provision_retry_ms] || 5_000
+
+  defp provision_retry_after_ms,
+    do: Application.get_env(:bree, __MODULE__, [])[:provision_retry_after_ms] || 30_000
 
   defp target(%{org: org, agent: agent}), do: {org.atespace, agent.actor_name}
 

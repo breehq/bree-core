@@ -238,6 +238,39 @@ defmodule Bree.SlackTest do
     assert Repo.aggregate(Message, :count) == 2
   end
 
+  test "a message that never reaches the agent gets a reply saying why, once", _ctx do
+    stub(Bree.SubstrateMock, :create_actor, fn _, _, _ ->
+      {:error, Bree.Substrate.Error.new(:unauthenticated, "invalid bearer token")}
+    end)
+
+    Events.receive(event(mention("UADA", "400.1", "what repos do I have?")))
+
+    assert_receive {:slack, "reactions.add", %{"timestamp" => "400.1"}}, 5_000
+
+    assert reply() =~
+             "problem on my side: the agent's sandbox could not be set up: invalid bearer token"
+
+    assert_receive {:slack, "reactions.remove", %{"timestamp" => "400.1"}}, 5_000
+    assert [%Post{kind: "failure", status: "posted"}] = Repo.all(Post)
+
+    # Once the cause is fixed, the next mention sets the sandbox up again.
+    config = Application.get_env(:bree, Bree.Agents.Server)
+
+    Application.put_env(
+      :bree,
+      Bree.Agents.Server,
+      Keyword.put(config, :provision_retry_after_ms, 0)
+    )
+
+    on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, config) end)
+    stub(Bree.SubstrateMock, :create_actor, fn _, name, _ -> {:ok, %{name: name}} end)
+
+    stub_slack(%{"conversations.replies" => %{ok: true, messages: []}})
+    Events.receive(event(mention("UADA", "400.2", "try again?", %{"thread_ts" => "400.1"})))
+    assert reply() =~ "try again?"
+    settle()
+  end
+
   test "each mention catches up on the thread since Bree last took a message in", _ctx do
     thread = [
       %{"user" => "UBOB", "ts" => "400.1", "text" => "the build is red again"},

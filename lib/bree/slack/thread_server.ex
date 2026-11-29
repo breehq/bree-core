@@ -99,6 +99,9 @@ defmodule Bree.Slack.ThreadServer do
 
   def handle_cast({:task, task_id}, state), do: {:noreply, state |> task(task_id) |> quiet()}
 
+  def handle_cast({:message_failed, id}, state),
+    do: {:noreply, state |> message_failed(id) |> quiet()}
+
   @impl true
   def handle_info({:event, %{run_id: run_id, seq: seq, payload: payload}}, state)
       when is_binary(run_id) do
@@ -629,6 +632,34 @@ defmodule Bree.Slack.ThreadServer do
 
   defp posted?(run_id),
     do: Repo.exists?(from p in Post, where: p.kind == "reply" and p.subject_id == ^run_id)
+
+  defp message_failed(state, id) do
+    message = Repo.get!(Conversations.Message, id)
+
+    unless Repo.exists?(from p in Post, where: p.kind == "failure" and p.subject_id == ^id) do
+      text = "I couldn't take that in because of a problem on my side: #{message.error}"
+
+      case slack(state, "chat.postMessage", %{
+             channel: state.channel,
+             thread_ts: state.thread_ts,
+             markdown_text: text,
+             unfurl_links: false
+           }) do
+        {:ok, %{"ts" => ts}} ->
+          record_post(state, "failure", id, ts, "posted")
+
+        {:error, e} ->
+          Logger.error("posting a failure to slack failed: #{inspect(e)}", message_id: id)
+          record_post(state, "failure", id, nil, "failed")
+      end
+
+      for row <- Repo.all(from m in Message, where: m.message_id == ^id) do
+        slack(state, "reactions.remove", %{channel: row.channel, timestamp: row.ts, name: "eyes"})
+      end
+    end
+
+    state
+  end
 
   # Bree has answered (or chosen not to): the messages the run took in lose their 👀.
   defp unreact(state, run_id) do

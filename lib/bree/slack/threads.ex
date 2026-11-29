@@ -161,6 +161,16 @@ defmodule Bree.Slack.Threads do
 
   def run_ended(_agent, _run), do: :ok
 
+  @doc "A message never reached the front agent: the thread hears why."
+  def message_failed(%Agent{kind: "front", conversation_id: id}, message) when is_binary(id) do
+    with %Thread{} = thread <- for_conversation(id),
+         do: ThreadServer.notify(thread, {:message_failed, message.id})
+
+    :ok
+  end
+
+  def message_failed(_agent, _message), do: :ok
+
   @doc "A task changed: its status message in the conversation's thread follows."
   def task_changed(%{conversation_id: id} = task) when is_binary(id) do
     with %Thread{} = thread <- for_conversation(id),

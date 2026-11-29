@@ -1,7 +1,8 @@
 defmodule Bree.Slack.Post do
   @moduledoc """
   Something Bree posts to a thread, once: a front agent run's reply
-  (`kind: "reply"`, subject: the run) or a task's status message
+  (`kind: "reply"`, subject: the run), why a message never reached
+  the agent (`kind: "failure"`, subject: the message), or a task's status message
   (`kind: "task"`, subject: the task, edited as it changes).
   """
   use Bree.Schema
