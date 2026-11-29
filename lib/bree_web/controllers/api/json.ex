@@ -99,7 +99,8 @@ defmodule BreeWeb.Api.JSON do
         :warm_tag,
         :error,
         :inserted_at,
-        :finished_at
+        :finished_at,
+        :options
       ])
 
   def render(%Bree.Git.Connection{} = c),

@@ -68,6 +68,117 @@ defmodule Bree.SecretsTest do
     end)
   end
 
+  describe "an organization's own secrets (ADR 0025)" do
+    test "owners set them; each value is a new version; a grant alone keeps it", %{acme: a} do
+      Repo.with_org(a.org.id, fn ->
+        assert {:error, :not_an_owner} = Secrets.set(a.member, "npm", "tok", nil)
+        assert {:error, :reserved} = Secrets.set(a.owner, "anthropic", "x", nil)
+        assert {:error, :invalid_name} = Secrets.set(a.owner, "Bad Name", "x", nil)
+
+        assert {:error, :no_value} =
+                 Secrets.set(a.owner, "npm", nil, %{"mount" => true}, grant: true)
+
+        assert {:ok, %{version: 1, grant: nil}} = Secrets.set(a.owner, "npm", "tok-1", nil)
+        assert {:ok, %{version: 2}} = Secrets.set(a.owner, "npm", "tok-2", nil)
+
+        grant = %{
+          "egress" => %{
+            "hosts" => ["NPM.pkg.github.com"],
+            "header" => "Authorization",
+            "prefix" => "Bearer "
+          },
+          "refs" => "any"
+        }
+
+        assert {:ok, %{version: 2, grant: g}} =
+                 Secrets.set(a.owner, "npm", nil, grant, grant: true)
+
+        assert g == %{
+                 "egress" => %{
+                   "hosts" => ["npm.pkg.github.com"],
+                   "header" => "Authorization",
+                   "prefix" => "Bearer "
+                 },
+                 "refs" => "any"
+               }
+
+        assert {:ok, %{version: 3, grant: ^g}} = Secrets.set(a.owner, "npm", "tok-3", nil)
+        assert {:ok, "tok-3", _} = Secrets.reveal(a.org.id, "npm")
+        assert ["npm"] = Enum.map(Secrets.own(a.owner), & &1.name)
+
+        actions =
+          Repo.all(
+            from e in Bree.Audit.Event,
+              where: e.action in ["secret.set", "secret.granted"],
+              select: e.action
+          )
+
+        assert Enum.frequencies(actions) == %{"secret.set" => 3, "secret.granted" => 1}
+        refute Enum.any?(Repo.all(Bree.Audit.Event), &(inspect(&1.data) =~ "tok-"))
+      end)
+    end
+
+    test "grants are checked", %{acme: a} do
+      Repo.with_org(a.org.id, fn ->
+        bad = [
+          {%{"mount" => true, "refs" => "any"}, "only to trusted builds"},
+          {%{"egress" => %{"hosts" => ["*"], "header" => "X-Token"}}, "invalid entry"},
+          {%{"egress" => %{"hosts" => ["10.0.0.1"], "header" => "X-Token"}}, "invalid entry"},
+          {%{"egress" => %{"hosts" => ["a.example.com"], "header" => "Host"}}, "can't be Host"},
+          {%{"egress" => %{"hosts" => ["a.example.com"], "header" => "X", "username" => "u"}},
+           "not both"},
+          {%{"egress" => %{"hosts" => ["a.example.com"]}}, "not both"},
+          {%{"images" => %{"registries" => ["ghcr.io"]}}, "username is required"},
+          {%{"repositories" => ["acme/nope"]}, "acme/nope"},
+          {%{"sudo" => true}, "unknown grant field sudo"}
+        ]
+
+        for {grant, message} <- bad do
+          result = Secrets.set(a.owner, "s", "v", grant, grant: true)
+
+          case result do
+            {:error, {:invalid_grant, m}} -> assert m =~ message
+            {:error, {:unknown_repository, p}} -> assert p =~ message
+          end
+        end
+
+        assert {:error, {:invalid_grant, "a secret sent at egress must be text on one line"}} =
+                 Secrets.set(
+                   a.owner,
+                   "s",
+                   "two\nlines",
+                   %{"egress" => %{"hosts" => ["a.example.com"], "header" => "X-Token"}},
+                   grant: true
+                 )
+
+        assert Secrets.own(a.owner) == []
+      end)
+    end
+
+    test "grants say which builds get a secret", %{acme: a} do
+      alias Bree.Secrets.Grant
+
+      {:ok, mount} = Grant.normalize(%{"mount" => true, "repositories" => ["acme/api"]})
+      assert Grant.allows?(mount, :mount, "acme/api", true)
+      refute Grant.allows?(mount, :mount, "acme/api", false)
+      refute Grant.allows?(mount, :mount, "acme/web", true)
+      refute Grant.allows?(mount, :egress, "acme/api", true)
+
+      {:ok, egress} =
+        Grant.normalize(%{
+          "egress" => %{"hosts" => ["*.example.com"], "username" => "ci"},
+          "refs" => "any"
+        })
+
+      assert Grant.allows?(egress, :egress, "acme/web", false)
+      refute Grant.allows?(egress, :mount, "acme/web", true)
+      assert {"Authorization", "Basic " <> b} = Grant.header(egress["egress"], "pw")
+      assert Base.decode64!(b) == "ci:pw"
+      refute Grant.allows?(nil, :mount, "acme/api", true)
+      _ = a
+    end
+  end
+
   describe "resolving credentials for bree-egress" do
     setup %{acme: a} do
       agent =

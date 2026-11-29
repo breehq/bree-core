@@ -95,6 +95,7 @@ defmodule Bree.Builds do
     %{}
     |> then(&if(opts[:no_cache], do: Map.put(&1, "no_cache", true), else: &1))
     |> then(&if(opts[:rerun] not in [nil, []], do: Map.put(&1, "rerun", opts[:rerun]), else: &1))
+    |> then(&if(opts[:secrets], do: Map.put(&1, "secrets", opts[:secrets]), else: &1))
   end
 
   @doc """
@@ -271,11 +272,13 @@ defmodule Bree.Builds do
           }
         )
 
-        if build.options != %{} do
+        forced = Map.take(build.options, ["no_cache", "rerun"])
+
+        if forced != %{} do
           Audit.record!(org.id, "build.forced",
             principal_id: principal.id,
             subject: build,
-            data: build.options
+            data: forced
           )
         end
 
@@ -412,6 +415,60 @@ defmodule Bree.Builds do
     end
 
     :ok
+  end
+
+  @doc """
+  Builds again what a finished build built, with `names` released to it
+  whether or not it's trusted (ADR 0025). For an owner, who can manage the
+  secrets; the new build has the same task, tree and commit.
+  """
+  def approve(%Scope{org: org, principal: %{role: "owner"} = principal}, id, names)
+      when is_list(names) and names != [] do
+    with %Build{} = build <- get(org.id, id) || {:error, :not_found},
+         true <- build.status in ["ready", "failed"] || {:error, :not_finished},
+         :ok <- known_secrets(org.id, names),
+         %Repository{} = repo <-
+           Repo.with_org(org.id, fn -> Repo.get(Repository, build.repository_id) end) ||
+             {:error, :not_found} do
+      names = names |> Enum.uniq() |> Enum.sort()
+      task = build.task_id && %{id: build.task_id}
+
+      source = %{
+        tree: build.tree,
+        ref: build.ref,
+        commit: build.commit,
+        digests: %{build.environment => build.digest}
+      }
+
+      approved =
+        create(org, principal, repo, build.environment, source,
+          task: task,
+          secrets: names
+        )
+
+      Repo.with_org(org.id, fn ->
+        Audit.record!(org.id, "build.secrets_approved",
+          principal_id: principal.id,
+          subject: approved,
+          data: %{secrets: names, from: build.id}
+        )
+      end)
+
+      {:ok, approved}
+    end
+  end
+
+  def approve(%Scope{principal: %{role: "owner"}}, _id, _names), do: {:error, :no_secrets}
+  def approve(_scope, _id, _names), do: {:error, :not_an_owner}
+
+  defp known_secrets(org_id, names) do
+    known =
+      Repo.with_org(org_id, fn -> MapSet.new(Bree.Secrets.own_for_org(org_id), & &1.name) end)
+
+    case Enum.reject(names, &MapSet.member?(known, &1)) do
+      [] -> :ok
+      [name | _] -> {:error, {:unknown_secret, name}}
+    end
   end
 
   @doc "Stops a running build: for an owner, or whoever started it."

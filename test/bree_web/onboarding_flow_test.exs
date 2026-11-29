@@ -115,6 +115,30 @@ defmodule BreeWeb.OnboardingFlowTest do
 
     assert json_response(bad, 422)["error"] == "invalid"
 
+    secret =
+      build_conn()
+      |> api(token, "acme")
+      |> put("/api/v0/secrets/seed-key", %{
+        value_base64: Base.encode64("hunter2-seed"),
+        grant: %{mount: true}
+      })
+      |> json_response(200)
+
+    assert %{
+             "result" => "set",
+             "secret" => %{"name" => "seed-key", "version" => 1, "grant" => %{"mount" => true}}
+           } =
+             secret
+
+    listed = build_conn() |> api(token, "acme") |> get("/api/v0/secrets") |> json_response(200)
+    assert [%{"name" => "seed-key", "version" => 1}] = listed["secrets"]
+    refute Jason.encode!(listed) =~ "hunter2"
+
+    reserved =
+      build_conn() |> api(token, "acme") |> put("/api/v0/secrets/anthropic", %{value: "x"})
+
+    assert json_response(reserved, 422)["message"] =~ "bree models"
+
     org = build_conn() |> api(token, "acme") |> get("/api/v0/org") |> json_response(200)
     assert org["runtime"]["status"] == "provisioning"
     assert [%{"provider" => "anthropic"}] = org["models"]

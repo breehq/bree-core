@@ -190,6 +190,119 @@ defmodule Bree.BuildsTest do
     assert forced.principal_id == ctx.owner.principal.id
   end
 
+  describe "secrets (ADR 0025)" do
+    setup ctx do
+      Bree.Repo.with_org(ctx.org.id, fn ->
+        {:ok, _} =
+          Bree.Secrets.set(ctx.owner, "seed-key", "s3cret", %{"mount" => true}, grant: true)
+
+        {:ok, _} =
+          Bree.Secrets.set(
+            ctx.owner,
+            "npm",
+            "tok",
+            %{
+              "egress" => %{
+                "hosts" => ["npm.example.com"],
+                "header" => "Authorization",
+                "prefix" => "Bearer "
+              },
+              "refs" => "any"
+            },
+            grant: true
+          )
+
+        {:ok, _} =
+          Bree.Secrets.set(
+            ctx.owner,
+            "elsewhere",
+            "no",
+            %{"mount" => true, "repositories" => ["acme/api"]},
+            grant: true
+          )
+
+        {:ok, _} = Bree.Secrets.set(ctx.owner, "unused", "x", nil)
+      end)
+
+      :ok
+    end
+
+    defp requested(test) do
+      expect(Bree.BuilderMock, :build, fn _org, request, _fun ->
+        send(test, {:request, request})
+        {:ok, %{"event" => "failed", "message" => "stop here"}}
+      end)
+    end
+
+    test "a default-branch build gets the secrets its grants allow", ctx do
+      requested(self())
+      {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+      await(build)
+
+      assert_received {:request, %{trusted: true, secrets: secrets}}
+      assert secrets.versions == %{"elsewhere" => 1, "seed-key" => 1}
+
+      assert Enum.sort_by(secrets.mounts, & &1.name) == [
+               %{name: "elsewhere", version: 1, value: Base.encode64("no")},
+               %{name: "seed-key", version: 1, value: Base.encode64("s3cret")}
+             ]
+
+      assert secrets.credentials == [
+               %{
+                 name: "npm",
+                 version: 1,
+                 hosts: ["npm.example.com"],
+                 header: "Authorization",
+                 value: "Bearer tok",
+                 secret: "tok"
+               }
+             ]
+
+      released =
+        Bree.Repo.with_org(ctx.org.id, fn ->
+          Bree.Repo.one(from e in Bree.Audit.Event, where: e.action == "build.secrets_released")
+        end)
+
+      assert released.principal_id == ctx.owner.principal.id
+      assert released.data["mounts"] == ["elsewhere@1", "seed-key@1"]
+      refute inspect(released.data) =~ "s3cret"
+    end
+
+    test "another branch's build gets no mounted secret until an owner approves it", ctx do
+      stub(Bree.BuilderMock, :fetch_git, fn _, _, _, _ ->
+        {:ok,
+         %{
+           tree: @tree,
+           commit: String.duplicate("c", 40),
+           ref: "refs/heads/feature",
+           environments: ["demo"],
+           digests: %{"demo" => "d-demo"}
+         }}
+      end)
+
+      requested(self())
+      {:ok, build} = Builds.start(ctx.owner, "acme/api", "feature", "demo", follow: true)
+      build = await(build)
+
+      assert_received {:request, %{trusted: false, secrets: secrets}}
+      assert secrets.versions == %{"elsewhere" => 1, "seed-key" => 1}
+      assert secrets.mounts == []
+      assert [%{name: "npm"}] = secrets.credentials
+
+      assert {:error, :not_an_owner} = Builds.approve(ctx.member, build.id, ["seed-key"])
+      assert {:error, {:unknown_secret, "nope"}} = Builds.approve(ctx.owner, build.id, ["nope"])
+
+      requested(self())
+      {:ok, approved} = Builds.approve(ctx.owner, build.id, ["seed-key"])
+      Builds.subscribe(approved.id)
+      approved = await(approved)
+
+      assert approved.options == %{"secrets" => ["seed-key"]}
+      assert approved.ref == "refs/heads/feature"
+      assert_received {:request, %{trusted: false, secrets: %{mounts: [%{name: "seed-key"}]}}}
+    end
+  end
+
   test "only owners evict tool caches, and evictions are audited", ctx do
     expect(Bree.BuilderMock, :evict_tool_cache, fn org_id, "npm" ->
       assert org_id == ctx.org.id

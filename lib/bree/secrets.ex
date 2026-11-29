@@ -6,11 +6,14 @@ defmodule Bree.Secrets do
   """
   import Ecto.Query
   alias Bree.{Audit, Repo, Scope}
-  alias Bree.Secrets.{Cipher, Keyring, OrgKey, Secret}
+  alias Bree.Secrets.{Cipher, Grant, Keyring, OrgKey, Secret}
 
   @name ~r/^[a-z0-9][a-z0-9._-]{0,62}$/
 
-  @doc "Sets the secret `name` to `value`, replacing any earlier value."
+  # A secret the organization sets for builds (ADR 0025), as opposed to a model credential.
+  @kind "secret"
+
+  @doc "Sets the secret `name` to `value`, replacing any earlier value and counting a new version."
   def put(%Scope{org: org, principal: principal}, name, kind, value)
       when is_binary(value) and value != "" do
     if name =~ @name do
@@ -29,11 +32,23 @@ defmodule Bree.Secrets do
               kind: kind,
               ciphertext: sealed,
               set_by_id: principal.id,
+              version: 1,
               inserted_at: now,
               updated_at: now
             }
           ],
-          on_conflict: {:replace, [:kind, :ciphertext, :set_by_id, :updated_at]},
+          on_conflict:
+            from(s in Secret,
+              update: [
+                set: [
+                  kind: ^kind,
+                  ciphertext: ^sealed,
+                  set_by_id: ^principal.id,
+                  updated_at: ^now
+                ],
+                inc: [version: 1]
+              ]
+            ),
           conflict_target: [:org_id, :name],
           returning: true
         )
@@ -41,7 +56,7 @@ defmodule Bree.Secrets do
       Audit.record!(org.id, "secret.set",
         principal_id: principal.id,
         subject: secret,
-        data: %{name: name, kind: kind}
+        data: %{name: name, kind: kind, version: secret.version}
       )
 
       {:ok, secret}
@@ -51,6 +66,134 @@ defmodule Bree.Secrets do
   end
 
   def put(_scope, _name, _kind, _value), do: {:error, :empty}
+
+  @doc """
+  Sets one of the organization's own secrets, for an owner: its value, its
+  grant, or both (ADR 0025). A new secret needs a value. Model credentials'
+  names are taken.
+  """
+  def set(scope, name, value, grant, opts \\ [])
+
+  def set(
+        %Scope{org: org, principal: %{role: "owner"} = principal} = scope,
+        name,
+        value,
+        grant,
+        opts
+      ) do
+    with :ok <- own_name(org.id, name),
+         {:ok, grant} <- grant(opts[:grant], grant),
+         :ok <- grant_repositories(org.id, grant) do
+      Repo.transact(fn ->
+        existing = get(org.id, name)
+
+        result =
+          cond do
+            is_binary(value) -> put(scope, name, @kind, value)
+            existing -> {:ok, existing}
+            true -> {:error, :no_value}
+          end
+
+        with {:ok, secret} <- result,
+             :ok <- egress_value(secret, value, grant) do
+          put_grant(secret, grant, principal)
+        end
+      end)
+    end
+  end
+
+  def set(_scope, _name, _value, _grant, _opts), do: {:error, :not_an_owner}
+
+  @doc "Deletes one of the organization's own secrets, for an owner."
+  def remove(%Scope{org: org, principal: %{role: "owner"}} = scope, name) do
+    case get(org.id, name) do
+      %Secret{kind: @kind} -> delete(scope, name)
+      _ -> {:error, :not_found}
+    end
+  end
+
+  def remove(_scope, _name), do: {:error, :not_an_owner}
+
+  @doc "The organization's own secrets, without their values."
+  def own(%Scope{} = scope), do: scope |> list() |> Enum.filter(&(&1.kind == @kind))
+
+  @doc "One of the organization's own secrets, without its value."
+  def own(%Scope{org: org}, name) do
+    case get(org.id, name) do
+      %Secret{kind: @kind} = s -> {:ok, s}
+      _ -> {:error, :not_found}
+    end
+  end
+
+  @doc "The organization's own secrets, for the system: no scope, and with their grants."
+  def own_for_org(org_id),
+    do:
+      Repo.all(from s in Secret, where: s.org_id == ^org_id and s.kind == @kind, order_by: s.name)
+
+  defp own_name(org_id, name) do
+    cond do
+      not is_binary(name) or not (name =~ @name) -> {:error, :invalid_name}
+      name in Bree.Models.providers() -> {:error, :reserved}
+      match?(%Secret{kind: k} when k != @kind, get(org_id, name)) -> {:error, :reserved}
+      true -> :ok
+    end
+  end
+
+  defp grant(true, grant) do
+    case Grant.normalize(grant) do
+      {:ok, g} -> {:ok, g}
+      {:error, message} -> {:error, {:invalid_grant, message}}
+    end
+  end
+
+  defp grant(_, _), do: {:ok, :keep}
+
+  defp grant_repositories(_org_id, :keep), do: :ok
+  defp grant_repositories(_org_id, nil), do: :ok
+
+  defp grant_repositories(org_id, grant) do
+    case Enum.reject(
+           grant["repositories"] || [],
+           &match?({:ok, _}, Bree.Git.get_repository(org_id, &1))
+         ) do
+      [] -> :ok
+      [path | _] -> {:error, {:unknown_repository, path}}
+    end
+  end
+
+  # A value sent in a header has to be one line of text.
+  defp egress_value(secret, value, grant) do
+    grant = if grant == :keep, do: secret.grant, else: grant
+
+    with %{"egress" => _} <- grant || %{},
+         value when is_binary(value) <- value || reveal_value(secret),
+         problem when is_binary(problem) <- Grant.header_problem(value) do
+      {:error, {:invalid_grant, problem}}
+    else
+      _ -> :ok
+    end
+  end
+
+  defp reveal_value(secret) do
+    case reveal(secret.org_id, secret.name) do
+      {:ok, value, _} -> value
+      _ -> nil
+    end
+  end
+
+  defp put_grant(secret, :keep, _principal), do: {:ok, secret}
+
+  defp put_grant(secret, grant, principal) do
+    secret = secret |> Ecto.Changeset.change(grant: grant) |> Repo.update!()
+
+    Audit.record!(secret.org_id, "secret.granted",
+      principal_id: principal.id,
+      subject: secret,
+      data: %{name: secret.name, grant: grant}
+    )
+
+    {:ok, secret}
+  end
 
   def delete(%Scope{org: org, principal: principal}, name) do
     case Repo.get_by(Secret, org_id: org.id, name: name) do

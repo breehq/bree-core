@@ -10,6 +10,9 @@ defmodule Bree.Secrets.Secret do
     field :kind, :string
     field :ciphertext, :binary, redact: true
     field :set_by_id, :binary_id
+    # Counts the values it has had; a build step's key covers it (ADR 0025).
+    field :version, :integer, default: 1
+    field :grant, :map
     timestamps()
   end
 end

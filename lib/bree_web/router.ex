@@ -63,6 +63,7 @@ defmodule BreeWeb.Router do
     get "/builds/:id", BuildController, :show
     get "/builds/:id/events", BuildController, :events
     delete "/builds/:id", BuildController, :delete
+    post "/builds/:id/approve", BuildController, :approve
     get "/build-settings", BuildSettingsController, :show
     patch "/build-settings", BuildSettingsController, :update
     get "/tool-caches", ToolCacheController, :index
@@ -73,6 +74,10 @@ defmodule BreeWeb.Router do
     get "/models", ModelController, :index
     put "/models/:provider", ModelController, :put
     delete "/models/:provider", ModelController, :delete
+    get "/secrets", SecretController, :index
+    get "/secrets/:name", SecretController, :show
+    put "/secrets/:name", SecretController, :put
+    delete "/secrets/:name", SecretController, :delete
     get "/invitations", InvitationController, :index
     post "/invitations", InvitationController, :create
     delete "/invitations/:id", InvitationController, :delete

@@ -12,6 +12,7 @@ defmodule BreeWeb.Api.BuildController do
   alias BreeWeb.Api.{Errors, JSON}
 
   plug :require_scope, "write" when action in [:create, :delete]
+  plug :require_scope, "setup" when action in [:approve]
 
   @follow_ms 45 * 60_000
 
@@ -62,6 +63,41 @@ defmodule BreeWeb.Api.BuildController do
 
   def create(conn, _params),
     do: Errors.send_error(conn, 400, "invalid", "repository is required: owner/name")
+
+  @doc "Builds a finished build again with secrets released to it (ADR 0025)."
+  def approve(conn, %{"id" => id} = params) do
+    names = Enum.filter(List.wrap(params["secrets"]), &is_binary/1)
+
+    case Builds.approve(conn.assigns.scope, id, names) do
+      {:ok, build} ->
+        conn |> put_status(202) |> json(%{build: JSON.render(build)})
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(
+          conn,
+          403,
+          "forbidden",
+          "only an owner of this organization can approve secrets for a build"
+        )
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no build #{id}")
+
+      {:error, :not_finished} ->
+        Errors.send_error(
+          conn,
+          409,
+          "running",
+          "the build is still running; approve it once it has finished"
+        )
+
+      {:error, :no_secrets} ->
+        Errors.send_error(conn, 400, "invalid", "name the secrets to approve")
+
+      {:error, {:unknown_secret, name}} ->
+        Errors.send_error(conn, 404, "not_found", "no secret #{name}")
+    end
+  end
 
   def index(conn, %{"repository" => path}) when is_binary(path) do
     org_id = conn.assigns.scope.org.id

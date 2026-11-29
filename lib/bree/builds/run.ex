@@ -14,7 +14,7 @@ defmodule Bree.Builds.Run do
   require Logger
   alias Bree.{Builder, Builds, Runner, Substrate}
 
-  @builder_audits ~w(build.step_egress build.tool_cache_written)
+  @builder_audits ~w(build.step_egress build.tool_cache_written build.secrets_mounted)
   alias Bree.Builds.{Build, Template}
   alias Bree.Runtimes.Spec
 
@@ -126,23 +126,23 @@ defmodule Bree.Builds.Run do
     end
   end
 
-  # Only builds of the default branch write tool caches (ADR 0023).
-  defp trusted?(%Build{task_id: nil, ref: "refs/heads/" <> branch, repository_id: id})
-       when is_binary(id) do
-    case Bree.Repo.get(Bree.Git.Repository, id) do
-      %{default_branch: ^branch} -> true
-      _ -> false
-    end
-  end
+  # Builds of the default branch that no task started write tool caches
+  # (ADR 0023) and receive mounted secrets (ADR 0025).
+  defp trusted?(%Build{task_id: nil, ref: "refs/heads/" <> branch}, %{default_branch: branch}),
+    do: true
 
-  defp trusted?(_build), do: false
+  defp trusted?(_build, _repo), do: false
 
   defp image(org, build) do
+    repo = Bree.Repo.get(Bree.Git.Repository, build.repository_id)
+    trusted = repo != nil and trusted?(build, repo)
+
     request = %{
       environment: build.environment,
       tree: build.tree,
       build: build.id,
-      trusted: trusted?(build),
+      trusted: trusted,
+      secrets: Bree.Builds.Secrets.for_build(build, repo && repo.path, trusted),
       no_cache: build.options["no_cache"] == true,
       rerun: build.options["rerun"] || [],
       executor_idle_seconds: executor_idle(build.org_id)
