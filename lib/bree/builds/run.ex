@@ -1,6 +1,6 @@
 defmodule Bree.Builds.Run do
   @moduledoc """
-  Runs one build (ADR 0016):
+  Runs one build (ADRs 0016, 0023):
 
     1. bree-builder builds the image from the tree and reports its runtime;
     2. the image becomes a template, named by the build's key, and Substrate
@@ -89,17 +89,33 @@ defmodule Bree.Builds.Run do
          {:ok, spec} <- base_spec(build) do
       key = key(build, spec)
       build = Builds.update!(build, key: key)
+      warm_once(org, build, spec, key)
+    end
+  end
 
-      case Builds.ready_with_key(org.id, key) do
-        %Build{template: template, warm_tag: tag} ->
-          emit(build, %{event: "reused", template: template, warm_tag: tag})
-          {:ok, Builds.mark_ready(build, template: template, warm_tag: tag)}
+  # Builds of one key share a template and warm sandbox: one warms, the
+  # others wait for it and reuse what it made.
+  defp warm_once(org, build, spec, key) do
+    case Builds.ready_with_key(org.id, key) do
+      %Build{template: template, warm_tag: tag} ->
+        emit(build, %{event: "reused", template: template, warm_tag: tag})
+        {:ok, Builds.mark_ready(build, template: template, warm_tag: tag)}
 
-        nil ->
-          build = Builds.update!(build, status: "warming")
-          emit(build, %{event: "warming"})
-          warm(org, build, spec, key)
-      end
+      nil ->
+        case Registry.register(Bree.Builds.Warming, {org.id, key}, build.id) do
+          {:ok, _} ->
+            build = Builds.update!(build, status: "warming")
+            emit(build, %{event: "warming"})
+            warm(org, build, spec, key)
+
+          {:error, {:already_registered, other}} ->
+            Logger.info("waiting for another build of the same image and runtime to warm")
+            ref = Process.monitor(other)
+
+            receive do
+              {:DOWN, ^ref, :process, _, _} -> warm_once(org, build, spec, key)
+            end
+        end
     end
   end
 

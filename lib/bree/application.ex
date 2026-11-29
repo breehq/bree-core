@@ -15,7 +15,6 @@ defmodule Bree.Application do
         Bree.Repo.Postgres,
         Bree.Repo.Guard,
         Bree.Auth.SetupCodes,
-        {DNSCluster, query: Application.get_env(:bree, :dns_cluster_query) || :ignore},
         {Phoenix.PubSub, name: Bree.PubSub},
         Bree.Substrate,
         Bree.ActorAuth,
@@ -23,6 +22,7 @@ defmodule Bree.Application do
         Bree.Agents.Supervisor,
         {Task.Supervisor, name: Bree.Builds.Supervisor},
         {Registry, keys: :unique, name: Bree.Builds.Runs},
+        {Registry, keys: :unique, name: Bree.Builds.Warming},
         {Task, &Bree.Builds.resume_interrupted/0},
         BreeWeb.Endpoint
       ] ++ webhook_listener()

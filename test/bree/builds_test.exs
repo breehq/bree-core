@@ -3,7 +3,7 @@ defmodule Bree.BuildsTest do
 
   import Mox
   import Ecto.Query
-  alias Bree.{Accounts, Builds, Fixtures, Scope}
+  alias Bree.{Builds, Fixtures, Scope}
   alias Bree.Builds.Build
 
   setup :set_mox_global
@@ -27,7 +27,7 @@ defmodule Bree.BuildsTest do
     Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, {:shared, self()})
 
     {:ok, org} =
-      Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "bree-acme"})
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "bree-acme"})
 
     {_, owner} = Fixtures.member!(org, "ada", "owner")
     {_, member} = Fixtures.member!(org, "bob", "member")
@@ -40,7 +40,8 @@ defmodule Bree.BuildsTest do
          tree: @tree,
          commit: String.duplicate("c", 40),
          ref: "refs/heads/main",
-         environments: ["demo", "web"]
+         environments: ["demo", "web"],
+         digests: %{"demo" => "d-demo", "web" => "d-web"}
        }}
     end)
 
@@ -222,6 +223,7 @@ defmodule Bree.BuildsTest do
           environment: "demo",
           principal_id: ctx.owner.principal.id,
           tree: @tree,
+          digest: "d-demo",
           ref: "refs/heads/main",
           commit: String.duplicate("c", 40),
           status: "building"
@@ -361,6 +363,37 @@ defmodule Bree.BuildsTest do
 
     assert {second.status, second.template, second.warm_tag} ==
              {"ready", first.template, first.warm_tag}
+  end
+
+  test "two builds of one image and runtime at once warm it once", ctx do
+    test = self()
+    built("img@sha256:5")
+    built("img@sha256:5")
+    substrate_ok()
+    expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+    expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
+
+    expect(Bree.RunnerMock, :exec, fn _, _ ->
+      send(test, {:warming, self()})
+
+      receive do
+        :go -> {:ok, %{"exit_code" => 0}}
+      end
+    end)
+
+    {:ok, first} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert_receive {:warming, warmer}, 2_000
+    {:ok, second} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    second_id = second.id
+    refute_receive {:build_event, ^second_id, %{event: "warming"}}, 300
+
+    send(warmer, :go)
+    first = await(first)
+    assert_receive {:build_event, ^second_id, %{event: "reused"}}, 2_000
+    second = await(second)
+
+    assert {first.status, second.status, second.template, second.warm_tag} ==
+             {"ready", "ready", first.template, first.warm_tag}
   end
 
   test "a failing warm command fails the build with its output", ctx do
