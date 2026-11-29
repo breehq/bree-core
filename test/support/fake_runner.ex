@@ -2,7 +2,8 @@ defmodule Bree.FakeRunner do
   @moduledoc """
   An in-memory runner for tests, speaking protocol v1 with a scripted ACP v2
   agent. A prompt is answered with a `messageId`; while idle it starts a run
-  that replies `echo: <text>` and goes idle. A prompt containing `hold` keeps
+  that replies `echo: <text>` and goes idle, in two messages for one containing
+  `two parts`. A prompt containing `hold` keeps
   the run going until another prompt arrives, which steers it and ends it.
   `session/cancel` ends a held run as cancelled. The log streams by `seq`.
   """
@@ -204,6 +205,9 @@ defmodule Bree.FakeRunner do
           String.contains?(text, "hold") ->
             set_held(actor, text)
             append(actor, [answer, running])
+
+          String.contains?(text, "two parts") ->
+            append(actor, [answer, running, chunk("Part one."), chunk("Part two."), idle()])
 
           String.contains?(text, "permission") ->
             set_held(actor, text)

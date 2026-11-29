@@ -101,6 +101,44 @@ defmodule Bree.EnvironmentsTest do
   defp tool(ctx, agent), do: %Context{agent: agent, org: ctx.org, principal: ctx.ada}
   defp target(ctx, actor), do: {ctx.org.atespace, actor}
 
+  test "a ready build tells the agent to move into it, and what a cached step means" do
+    ready = %Build{
+      id: "b1",
+      environment: "demo",
+      status: "ready",
+      steps: %{
+        "tools" => %{"status" => "cached"},
+        "app" => %{"status" => "done", "seconds" => 1.2}
+      }
+    }
+
+    text = Bree.Workspaces.build_outcome(ready)
+    assert text =~ "Steps: app done in 1s, tools cached."
+    assert text =~ "A changed step never comes from the cache."
+    assert text =~ "Move into it now with move_to_environment"
+    refute Bree.Workspaces.build_outcome(%{ready | steps: %{}}) =~ "cached step"
+  end
+
+  test "a run that ends to wait for its build or move isn't reported", ctx do
+    {task, agent} = start_task(ctx)
+    run = %Bree.Agents.Run{id: UUIDv7.generate(), status: "completed"}
+
+    Agents.update_agent!(agent, pending_move: %{"build_id" => ctx.next.id})
+    Tasks.run_ended(agent, run)
+    assert Repo.reload(task).status == "working"
+
+    Agents.update_agent!(Repo.reload(agent), pending_move: nil)
+    building = Repo.insert!(%{ctx.next | id: nil, status: "building", task_id: task.id})
+    Tasks.run_ended(agent, run)
+    assert Repo.reload(task).status == "working"
+
+    building |> Ecto.Changeset.change(status: "ready") |> Repo.update!()
+    Tasks.run_ended(agent, run)
+
+    assert Repo.reload(task).status == "idle"
+    stop_servers()
+  end
+
   test "a task starts from the build of its digest", ctx do
     {task, agent} = start_task(ctx)
     assert task.build_id == ctx.current.id

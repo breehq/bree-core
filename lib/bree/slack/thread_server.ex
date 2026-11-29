@@ -524,7 +524,7 @@ defmodule Bree.Slack.ThreadServer do
     if posted?(run_id) do
       state
     else
-      final = Threads.reply_text(run_id)
+      final = Agents.run_text(run_id)
       state = state |> follow() |> deliver(run, final)
       unreact(state, run_id)
       %{state | runs: Map.delete(state.runs, run_id), stream: nil}

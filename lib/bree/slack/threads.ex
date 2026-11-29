@@ -192,9 +192,6 @@ defmodule Bree.Slack.Threads do
   def front_agent(%Thread{conversation_id: id}),
     do: Repo.one!(from a in Agent, where: a.conversation_id == ^id and a.kind == "front")
 
-  @doc "The front agent's reply in a run: its messages' text, in order, a blank line apart."
-  def reply_text(run_id), do: run_id |> reply_acc() |> elem(0) |> joined()
-
   @doc false
   def reply_acc(run_id) do
     Repo.all(

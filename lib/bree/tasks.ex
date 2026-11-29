@@ -8,6 +8,7 @@ defmodule Bree.Tasks do
   """
 
   import Ecto.Query
+  require Logger
   alias Bree.{Agents, Audit, Builds, Git, Repo}
   alias Bree.Git.Repository
   alias Bree.Accounts.Principal
@@ -459,6 +460,26 @@ defmodule Bree.Tasks do
   @doc false
   def run_ended(%Agent{kind: "task"} = agent, %Run{} = run) do
     task = Repo.get_by!(Task, agent_id: agent.id)
+
+    if run.status == "completed" and waiting?(task, agent) do
+      Logger.info("the task waits for its build or move; the core resumes it", task_id: task.id)
+    else
+      report(task, run)
+    end
+  end
+
+  def run_ended(_agent, _run), do: :ok
+
+  # A run that ends to wait for the core: it resumes the agent when the build is done or the move made.
+  defp waiting?(task, agent) do
+    Repo.get!(Agent, agent.id).pending_move != nil or
+      Repo.exists?(
+        from b in Bree.Builds.Build,
+          where: b.task_id == ^task.id and b.status in ["building", "warming"]
+      )
+  end
+
+  defp report(task, run) do
     output = run.id |> Agents.run_text() |> tail(@relay_text_limit)
 
     task =
@@ -480,8 +501,6 @@ defmodule Bree.Tasks do
     #{if output == "", do: "(none)", else: output}
     """)
   end
-
-  def run_ended(_agent, _run), do: :ok
 
   @doc "Records the build a task's agent moved into (ADR 0022)."
   def moved(%Agent{kind: "task"} = agent, build) do

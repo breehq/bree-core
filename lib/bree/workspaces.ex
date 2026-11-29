@@ -14,7 +14,6 @@ defmodule Bree.Workspaces do
   alias Bree.Tasks.Task
 
   @definitions ".bree/environments"
-  @output_limit 4_000
   @wake_deadline_ms 120_000
 
   @doc "The sandbox an agent runs in."
@@ -138,7 +137,7 @@ defmodule Bree.Workspaces do
     """
     The #{b.environment} environment you built from your workspace is ready: build #{b.id}.
     #{steps(b)}
-    Try a command in it with run_in_environment, or move into it with move_to_environment.
+    Move into it now with move_to_environment, and check your change there.
     """
   end
 
@@ -151,71 +150,21 @@ defmodule Bree.Workspaces do
   end
 
   defp steps(%Build{steps: steps}) when map_size(steps) > 0 do
+    cached? = Enum.any?(steps, fn {_, s} -> s["status"] == "cached" end)
+
     "Steps: " <>
       Enum.map_join(Enum.sort(steps), ", ", fn {name, s} ->
         "#{name} #{s["status"]}" <> if(s["seconds"], do: " in #{round(s["seconds"])}s", else: "")
-      end) <> "."
+      end) <>
+      "." <>
+      if(cached?,
+        do:
+          " A cached step's result is reused from an identical run of it, with the same command and inputs, in this build or another one, such as the build a push starts. A changed step never comes from the cache.",
+        else: ""
+      )
   end
 
   defp steps(_build), do: ""
-
-  @doc """
-  Runs `command` in a throwaway sandbox of a ready build, holding a copy of the
-  workspace (its repository, tracked files and `carry`). The outcome reaches
-  the agent as a message from the core.
-  """
-  def trial(%Task{} = task, %Principal{} = principal, build_id, command, carry, timeout_s) do
-    agent = Bree.Tasks.agent!(task)
-
-    with {:ok, build, source} <- ready_build(task, build_id) do
-      org = Repo.get!(Organization, task.org_id)
-      actor = "x-" <> suffix()
-
-      Audit.record!(org.id, "environment.trial",
-        principal_id: principal.id,
-        agent_id: agent.id,
-        subject: build,
-        data: %{command: command, carry: carry, actor: actor}
-      )
-
-      background(org.id, fn ->
-        result = run_trial(agent, org, source, actor, command, carry, timeout_s)
-        Agents.send_message(agent, principal, trial_outcome(build, command, result), "core")
-      end)
-
-      {:ok, build}
-    end
-  end
-
-  defp run_trial(agent, org, source, actor, command, carry, timeout_s) do
-    Logger.metadata(org_id: org.id, agent_id: agent.id, actor: actor)
-    t = {org.atespace, actor}
-
-    try do
-      with :ok <- create_actor(org.atespace, actor, source),
-           {:ok, _} <- substrate(Substrate.put_egress_policy(org.atespace, actor, [])),
-           {:ok, _} <-
-             runner(
-               wake(fn ->
-                 Runner.copy_files(target(agent), t, %{repository: "whole", paths: carry})
-               end)
-             ) do
-        runner(Runner.exec(t, %{command: command, timeout_s: timeout_s}))
-      end
-    after
-      Substrate.delete_actor(org.atespace, actor)
-    end
-  end
-
-  defp trial_outcome(build, command, {:ok, r}) do
-    """
-    `#{command}` in a sandbox of build #{build.id} (#{build.environment}) exited #{r["exit_code"] || "abnormally"}#{if r["timed_out"], do: " (timed out)", else: ""} after #{round(r["seconds"] || 0)}s. Output:
-    #{tail(r["output"] || "")}
-    """
-  end
-
-  defp trial_outcome(build, command, {:error, message}),
-    do: "`#{command}` couldn't run in a sandbox of build #{build.id}: #{message}"
 
   @doc """
   Records that the agent moves into a new sandbox of a ready build when its
@@ -376,9 +325,4 @@ defmodule Bree.Workspaces do
 
   defp substrate({:ok, r}), do: {:ok, r}
   defp substrate({:error, %{message: m}}), do: {:error, "Substrate: #{m}"}
-
-  defp suffix, do: :crypto.strong_rand_bytes(8) |> Base.encode32(case: :lower, padding: false)
-
-  defp tail(text) when byte_size(text) <= @output_limit, do: text
-  defp tail(text), do: "…" <> binary_part(text, byte_size(text) - @output_limit, @output_limit)
 end

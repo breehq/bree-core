@@ -35,7 +35,6 @@ config :bree, Bree.Tools,
     Bree.Tools.Git.OpenPullRequest,
     Bree.Tools.Environments.ValidateEnvironment,
     Bree.Tools.Environments.BuildEnvironment,
-    Bree.Tools.Environments.RunInEnvironment,
     Bree.Tools.Environments.EnvironmentInfo,
     Bree.Tools.Environments.MoveToEnvironment
   ]

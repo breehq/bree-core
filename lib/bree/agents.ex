@@ -265,7 +265,7 @@ defmodule Bree.Agents do
 
   def update_of(_), do: nil
 
-  @doc "The agent's text output in a run, in order."
+  @doc "The agent's text output in a run: its messages in order, a blank line apart."
   def run_text(run_id) do
     Repo.all(
       from e in Event,
@@ -287,7 +287,13 @@ defmodule Bree.Agents do
           {order, texts}
       end
     end)
-    |> then(fn {order, texts} -> order |> Enum.reverse() |> Enum.map_join(&texts[&1]) end)
+    |> then(fn {order, texts} ->
+      order
+      |> Enum.reverse()
+      |> Enum.map(&String.trim(texts[&1]))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n\n")
+    end)
   end
 
   defp text(%{"type" => "text", "text" => t}), do: t

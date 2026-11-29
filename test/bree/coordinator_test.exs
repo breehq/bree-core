@@ -479,6 +479,14 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
+  test "a run's text keeps its messages apart", ctx do
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, message} = Conversations.say(ctx.scope, conv, "answer in two parts")
+    run = assert_run(message, "completed")
+    assert Agents.run_text(run.id) == "Part one.\n\nPart two."
+    stop_servers()
+  end
+
   test "the core answers the harness's permission requests from policy", ctx do
     {:ok, conv} = Conversations.create(ctx.scope)
     {:ok, message} = Conversations.say(ctx.scope, conv, "permission please")
