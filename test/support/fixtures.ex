@@ -5,6 +5,20 @@ defmodule Bree.Fixtures do
   alias Bree.Auth.Sessions
   alias Bree.People.{User, UserEmail}
 
+  @doc "An organization, created directly."
+  def create_organization(attrs) do
+    Repo.system(fn ->
+      %Bree.Accounts.Organization{}
+      |> Bree.Accounts.Organization.changeset(attrs)
+      |> Repo.insert()
+    end)
+  end
+
+  @doc "A principal of `org` without a user, such as an agent's."
+  def create_principal(%Bree.Accounts.Organization{id: org_id}, attrs) do
+    %Principal{org_id: org_id} |> Principal.changeset(attrs) |> Repo.insert()
+  end
+
   @doc "A user who is a member of `org` as `handle`. Returns `{user, principal}`."
   def member!(org, handle, role \\ "member") do
     Repo.system(fn ->

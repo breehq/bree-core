@@ -1,13 +1,13 @@
 defmodule Bree.GitIdentityTest do
   use Bree.DataCase, async: true
 
-  alias Bree.{Accounts, Fixtures, GitIdentity, Repo}
+  alias Bree.{Fixtures, GitIdentity, Repo}
   alias Bree.Accounts.Principal
   alias Bree.People.Identity
 
   setup do
     {:ok, org} =
-      Accounts.create_organization(%{name: "Gitco", slug: "gitco", atespace: "bree-gitco"})
+      Bree.Fixtures.create_organization(%{name: "Gitco", slug: "gitco", atespace: "bree-gitco"})
 
     %{org: org}
   end

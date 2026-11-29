@@ -1,8 +1,8 @@
 defmodule Bree.Runtimes do
   @moduledoc """
-  Organizations' front runtimes on Substrate (ADRs 0012, 0014): the atespace and
-  the template front agents start from. Task agents start from their task's
-  environment (`Bree.Environments`) instead.
+  Organizations' runtimes on Substrate (ADR 0012): the atespace, and the
+  template front agents, and tasks in a repository without definitions, start
+  from. Other tasks start from their environment's build (ADR 0019).
   """
   import Ecto.Query
   alias Bree.Repo

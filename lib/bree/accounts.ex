@@ -5,19 +5,8 @@ defmodule Bree.Accounts do
   alias Bree.Repo
   alias Bree.Accounts.{Organization, Principal}
 
-  def create_organization(attrs) do
-    Repo.system(fn -> %Organization{} |> Organization.changeset(attrs) |> Repo.insert() end)
-  end
-
   def get_organization_by_slug(slug),
     do: Repo.system(fn -> Repo.get_by(Organization, slug: slug) end)
-
-  def create_principal(%Organization{id: org_id}, attrs) do
-    %Principal{org_id: org_id} |> Principal.changeset(attrs) |> Repo.insert()
-  end
-
-  def get_principal_by_handle(%Organization{id: org_id}, handle),
-    do: Repo.get_by(Principal, org_id: org_id, handle: handle)
 
   @doc "A free handle in the organization based on `base`. `bree` is Bree's own."
   def unique_handle(org_id, base) do

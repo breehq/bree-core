@@ -2,17 +2,17 @@ defmodule BreeWeb.CredentialEndpointTest do
   use BreeWeb.ConnCase, async: true
 
   import Mox
-  alias Bree.{Accounts, Agents, Models, Repo, Scope}
+  alias Bree.{Agents, Models, Repo, Scope}
 
   setup :verify_on_exit!
 
   setup do
     {:ok, org} =
-      Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "bree-acme"})
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "bree-acme"})
 
     agent =
       Repo.with_org(org.id, fn ->
-        {:ok, p} = Accounts.create_principal(org, %{kind: "human", handle: "o", name: "O"})
+        {:ok, p} = Bree.Fixtures.create_principal(org, %{kind: "human", handle: "o", name: "O"})
         p = p |> Ecto.Changeset.change(role: "owner") |> Repo.update!()
         {:ok, _} = Models.set(Scope.new(org, p), "anthropic", "sk-ant-oat01-live")
         conv = Repo.insert!(%Bree.Conversations.Conversation{org_id: org.id, created_by_id: p.id})

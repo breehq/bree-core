@@ -58,8 +58,7 @@ defmodule BreeWeb.MCPControllerTest do
     %{
       org: org,
       front: agent.("front", "front-1", "ready"),
-      task: task_agent.("task-1", "ready"),
-      deleted: task_agent.("task-2", "deleted")
+      task: task_agent.("task-1", "ready")
     }
   end
 
@@ -86,9 +85,8 @@ defmodule BreeWeb.MCPControllerTest do
                json_response(conn, 401)
     end
 
-    test "rejects an actor with no agent, or a deleted one", %{conn: conn} = ctx do
+    test "rejects an actor with no agent", %{conn: conn} = ctx do
       assert conn |> rpc(ctx, "nobody", "ping") |> json_response(401)
-      assert conn |> rpc(ctx, "task-2", "ping") |> json_response(401)
     end
 
     test "rejects an actor in another atespace", %{conn: conn} = ctx do

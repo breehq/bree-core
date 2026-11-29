@@ -1,22 +1,15 @@
 import Config
 
-# Force using SSL in production. This also sets the "strict-security-transport" header,
-# known as HSTS. If you have a health check endpoint, you may want to exclude it below.
-# Note `:force_ssl` is required to be set at compile-time.
+# HTTPS only, set at compile time.
 config :bree, BreeWeb.Endpoint,
   force_ssl: [
     rewrite_on: [:x_forwarded_proto],
     exclude: [
-      # paths: ["/health"],
       hosts: ["localhost", "127.0.0.1"]
     ]
   ]
 
-# Do not print debug messages in production
 config :logger, level: :info
 
 # JSON lines on stdout, collected in the cluster (ADR 0015).
 config :logger, :default_handler, formatter: {Bree.LogFormatter, %{}}
-
-# Runtime production configuration, including reading
-# of environment variables, is done on config/runtime.exs.

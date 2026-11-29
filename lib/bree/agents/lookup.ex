@@ -19,8 +19,7 @@ defmodule Bree.Agents.Lookup do
           on: o.id == a.org_id,
           where:
             o.atespace == ^atespace and
-              (a.actor_name == ^actor_name or a.next_actor == ^actor_name) and
-              a.status != "deleted",
+              (a.actor_name == ^actor_name or a.next_actor == ^actor_name),
           select: {a, o}
       )
     end)

@@ -27,5 +27,5 @@ defmodule Bree.Agents.Agent do
   end
 
   def kinds, do: ~w(front task)
-  def statuses, do: ~w(pending ready failed deleted)
+  def statuses, do: ~w(pending ready failed)
 end

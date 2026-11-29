@@ -2,7 +2,7 @@ defmodule Bree.EnvironmentsTest do
   use Bree.DataCase, async: false
 
   import Mox
-  alias Bree.{Accounts, Agents, Builds, FakeRunner, Repo, Scope, Tasks}
+  alias Bree.{Agents, Builds, FakeRunner, Repo, Scope, Tasks}
   alias Bree.Builds.Build
   alias Bree.Conversations.Message
   alias Bree.Tools.Context
@@ -41,7 +41,9 @@ defmodule Bree.EnvironmentsTest do
       send(test, {:deleted, name}) && {:ok, %{}}
     end)
 
-    {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+    {:ok, org} =
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+
     {ada_user, ada} = Bree.Fixtures.member!(org, "ada", "owner")
     repo = Bree.Fixtures.github!(org, ada)
     Bree.Fixtures.link_github!(ada_user, "ada")
@@ -228,7 +230,7 @@ defmodule Bree.EnvironmentsTest do
 
   test "validate_environment checks the workspace's definitions", ctx do
     {_task, agent} = start_task(ctx)
-    text = "version: 0\n"
+    text = "version: 1\n"
 
     FakeRunner.put_workspace(target(ctx, agent.actor_name), %{
       ".bree/environments/demo.yml" => text,
@@ -265,6 +267,7 @@ defmodule Bree.EnvironmentsTest do
           principal_id: ctx.ada.id,
           task_id: task.id,
           tree: String.duplicate("e", 64),
+          digest: "d-demo",
           commit: String.duplicate("c", 40),
           status: "building"
         })

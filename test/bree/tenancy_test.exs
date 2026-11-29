@@ -1,16 +1,17 @@
 defmodule Bree.TenancyTest do
   use Bree.DataCase, async: true
 
-  alias Bree.{Accounts, Repo}
+  alias Bree.{Repo}
   alias Bree.Accounts.Principal
   alias Bree.Conversations.Conversation
   alias Bree.Repo.ScopeError
 
   setup do
-    {:ok, acme} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+    {:ok, acme} =
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
 
     {:ok, other} =
-      Accounts.create_organization(%{name: "Other", slug: "other", atespace: "other"})
+      Bree.Fixtures.create_organization(%{name: "Other", slug: "other", atespace: "other"})
 
     ada = Repo.with_org(acme.id, fn -> human!(acme, "ada") end)
     eve = Repo.with_org(other.id, fn -> human!(other, "eve") end)
@@ -18,7 +19,7 @@ defmodule Bree.TenancyTest do
   end
 
   defp human!(org, handle) do
-    {:ok, p} = Accounts.create_principal(org, %{kind: "human", handle: handle, name: handle})
+    {:ok, p} = Bree.Fixtures.create_principal(org, %{kind: "human", handle: handle, name: handle})
     p
   end
 
@@ -73,7 +74,11 @@ defmodule Bree.TenancyTest do
   test "a constraint error comes back as an error, not a crash", ctx do
     assert {:error, %Ecto.Changeset{}} =
              Repo.with_org(ctx.acme.id, fn ->
-               Accounts.create_principal(ctx.acme, %{kind: "human", handle: "ada", name: "Ada"})
+               Bree.Fixtures.create_principal(ctx.acme, %{
+                 kind: "human",
+                 handle: "ada",
+                 name: "Ada"
+               })
              end)
   end
 

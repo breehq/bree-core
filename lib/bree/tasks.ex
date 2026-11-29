@@ -508,7 +508,7 @@ defmodule Bree.Tasks do
           same_as_workspace:
             cond do
               is_nil(task.environment) -> fetched.environments == []
-              is_nil(build) or is_nil(build.digest) or is_nil(digest) -> nil
+              is_nil(build) or is_nil(digest) -> nil
               true -> digest == build.digest
             end
         }

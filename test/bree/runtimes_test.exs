@@ -2,7 +2,7 @@ defmodule Bree.RuntimesTest do
   use Bree.DataCase, async: false
 
   import Mox
-  alias Bree.{Accounts, Repo, Runtimes}
+  alias Bree.{Repo, Runtimes}
   alias Bree.Runtimes.{Provisioner, Runtime, Spec}
 
   setup :set_mox_global
@@ -11,7 +11,7 @@ defmodule Bree.RuntimesTest do
     Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, {:shared, self()})
 
     {:ok, org} =
-      Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "bree-acme"})
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "bree-acme"})
 
     {:ok, spec} = Spec.current()
     %{org: org, spec: spec}

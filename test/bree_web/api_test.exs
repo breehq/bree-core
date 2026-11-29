@@ -2,7 +2,7 @@ defmodule BreeWeb.ApiTest do
   use BreeWeb.ConnCase, async: false
 
   import Mox
-  alias Bree.{Accounts, Fixtures}
+  alias Bree.{Fixtures}
 
   setup :set_mox_global
 
@@ -13,11 +13,13 @@ defmodule BreeWeb.ApiTest do
     stub(Bree.SubstrateMock, :suspend_actor, fn _, _, _ -> {:ok, %{}} end)
     stub(Bree.RunnerMock, :put_session, fn _, _ -> {:ok, %{}} end)
 
-    {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+    {:ok, org} =
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+
     {ada, _} = Fixtures.member!(org, "ada", "owner")
 
     {:ok, other} =
-      Accounts.create_organization(%{name: "Other", slug: "other", atespace: "other"})
+      Bree.Fixtures.create_organization(%{name: "Other", slug: "other", atespace: "other"})
 
     {eve, _} = Fixtures.member!(other, "eve", "owner")
 

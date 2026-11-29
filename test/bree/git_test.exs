@@ -4,7 +4,6 @@ defmodule Bree.GitTest do
   import Mox
 
   alias Bree.{
-    Accounts,
     Builds,
     Fixtures,
     Git,
@@ -27,7 +26,11 @@ defmodule Bree.GitTest do
     Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, {:shared, self()})
 
     {:ok, org} =
-      Accounts.create_organization(%{name: "Gitorg", slug: "gitorg", atespace: "bree-gitorg"})
+      Bree.Fixtures.create_organization(%{
+        name: "Gitorg",
+        slug: "gitorg",
+        atespace: "bree-gitorg"
+      })
 
     {ada, owner} = Fixtures.member!(org, "ada", "owner")
     {bob, member} = Fixtures.member!(org, "bob", "member")
@@ -166,7 +169,7 @@ defmodule Bree.GitTest do
       {:ok, _} = Git.connect(owner, "github", "7")
 
       {:ok, other} =
-        Accounts.create_organization(%{
+        Bree.Fixtures.create_organization(%{
           name: "Other",
           slug: "otherorg",
           atespace: "bree-otherorg"
@@ -231,7 +234,15 @@ defmodule Bree.GitTest do
                                               "trunk",
                                               cred ->
         assert cred == %{username: "x-access-token", token: "ghs_read"}
-        {:ok, %{tree: tree, commit: "abc123", ref: "refs/heads/trunk", environments: ["demo"]}}
+
+        {:ok,
+         %{
+           tree: tree,
+           commit: "abc123",
+           ref: "refs/heads/trunk",
+           environments: ["demo"],
+           digests: %{"demo" => "d-demo"}
+         }}
       end)
 
       stub(Bree.BuilderMock, :build, fn _, _, _ ->

@@ -1,10 +1,3 @@
-# This file is responsible for configuring your application
-# and its dependencies with the aid of the Config module.
-#
-# This configuration file is loaded before any dependency and
-# is restricted to this project.
-
-# General application configuration
 import Config
 
 config :bree,
@@ -13,7 +6,6 @@ config :bree,
 
 config :bree, Bree.Repo.Postgres, priv: "priv/repo"
 
-# Configure the endpoint
 config :bree, BreeWeb.Endpoint,
   url: [host: "localhost"],
   adapter: Bandit.PhoenixAdapter,
@@ -21,8 +13,7 @@ config :bree, BreeWeb.Endpoint,
     formats: [json: BreeWeb.ErrorJSON],
     layout: false
   ],
-  pubsub_server: Bree.PubSub,
-  live_view: [signing_salt: "k0+rYn7Y"]
+  pubsub_server: Bree.PubSub
 
 config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC
 
@@ -49,14 +40,10 @@ config :bree, Bree.Tools,
     Bree.Tools.Environments.MoveToEnvironment
   ]
 
-# Configure Elixir's Logger
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
   metadata: [:request_id]
 
-# Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason
 
-# Import environment specific config. This must remain at the bottom
-# of this file so it overrides the configuration defined above.
 import_config "#{config_env()}.exs"

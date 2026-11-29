@@ -1,7 +1,7 @@
 defmodule Bree.Agents.Sweeper do
   @moduledoc """
-  Starts a server for every agent that has queued or running turns and none
-  running: after the core restarts, and for a kick that raced a stopping server.
+  Starts a server for every agent with messages queued or sent, or a run
+  running, and no server: after the core restarts, and for a kick that raced a stopping server.
   """
   use GenServer
 

@@ -2,7 +2,7 @@ defmodule Bree.CoordinatorTest do
   use Bree.DataCase, async: false
 
   import Mox
-  alias Bree.{Accounts, Agents, Conversations, Repo, Scope, Tasks}
+  alias Bree.{Agents, Conversations, Repo, Scope, Tasks}
   alias Bree.Agents.{Agent, Run}
   alias Bree.Conversations.Message
   alias Bree.Tools.Tasks.{StartTask, TaskEvents, TaskStatus}
@@ -29,7 +29,9 @@ defmodule Bree.CoordinatorTest do
       {:ok, %{}}
     end)
 
-    {:ok, org} = Accounts.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+    {:ok, org} =
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+
     {ada_user, ada} = Bree.Fixtures.member!(org, "ada", "owner")
     {_bob_user, bob} = Bree.Fixtures.member!(org, "bob")
     repo = Bree.Fixtures.github!(org, ada)

@@ -1,17 +1,20 @@
 defmodule Bree.SecretsTest do
   use Bree.DataCase, async: true
 
-  alias Bree.{Accounts, Agents, Credentials, Models, Repo, Scope, Secrets}
+  alias Bree.{Agents, Credentials, Models, Repo, Scope, Secrets}
   alias Bree.Secrets.Secret
 
   defp org(slug) do
     {:ok, org} =
-      Accounts.create_organization(%{name: slug, slug: slug, atespace: "bree-" <> slug})
+      Bree.Fixtures.create_organization(%{name: slug, slug: slug, atespace: "bree-" <> slug})
 
     Repo.with_org(org.id, fn ->
-      {:ok, owner} = Accounts.create_principal(org, %{kind: "human", handle: "o", name: "O"})
+      {:ok, owner} = Bree.Fixtures.create_principal(org, %{kind: "human", handle: "o", name: "O"})
       owner = owner |> Ecto.Changeset.change(role: "owner") |> Repo.update!()
-      {:ok, member} = Accounts.create_principal(org, %{kind: "human", handle: "m", name: "M"})
+
+      {:ok, member} =
+        Bree.Fixtures.create_principal(org, %{kind: "human", handle: "m", name: "M"})
+
       member = member |> Ecto.Changeset.change(role: "member") |> Repo.update!()
       %{org: org, owner: Scope.new(org, owner), member: Scope.new(org, member)}
     end)

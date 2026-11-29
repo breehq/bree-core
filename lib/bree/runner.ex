@@ -20,7 +20,7 @@ defmodule Bree.Runner do
   @callback start_services(target, map()) :: {:ok, map()} | error
   @doc "Runs a command in the workspace: `%{command, env, timeout_s}`."
   @callback exec(target, map()) :: {:ok, map()} | error
-  @doc "A gzipped tar of workspace files: `%{paths, tracked, git}` (ADR 0022)."
+  @doc "A gzipped tar of workspace files: `%{paths, tracked, repository}` (ADR 0022)."
   @callback archive_files(target, map()) :: {:ok, binary} | error
   @doc "Streams workspace files (`archive_files`'s body) from one sandbox into another's workspace."
   @callback copy_files(from :: target, to :: target, map()) :: {:ok, map()} | error
