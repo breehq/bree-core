@@ -46,14 +46,7 @@ defmodule Bree.Conversations do
   end
 
   @doc "A person's message to the conversation, for its front agent."
-  def say(
-        %Scope{principal: principal},
-        %Conversation{front_agent: %Agent{} = front},
-        body,
-        opts \\ []
-      ) do
-    Agents.send_message(front, principal, body, "human",
-      addressed: Keyword.get(opts, :addressed, true)
-    )
+  def say(%Scope{principal: principal}, %Conversation{front_agent: %Agent{} = front}, body) do
+    Agents.send_message(front, principal, body, "human")
   end
 end

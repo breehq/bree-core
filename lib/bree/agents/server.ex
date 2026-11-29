@@ -299,7 +299,7 @@ defmodule Bree.Agents.Server do
       method: "session/prompt",
       params: %{
         sessionId: state.agent.acp_session_id,
-        prompt: Instructions.frame(message, principal.name),
+        prompt: Instructions.frame(message.body, principal.name, message.source),
         idempotencyKey: message.id
       }
     }

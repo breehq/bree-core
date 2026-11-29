@@ -199,7 +199,7 @@ defmodule Bree.SlackTest do
              Repo.with_org(other.id, fn -> Slack.install(Scope.new(other, carol), "code", "x") end)
   end
 
-  test "a mention starts a conversation; Bree follows the thread and replies in it", ctx do
+  test "a mention starts a conversation in its thread, and only mentions reach Bree", _ctx do
     first = mention("UADA", "100.1", "what's up?")
 
     # Slack sends a channel mention as two events; it's taken in once.
@@ -219,46 +219,78 @@ defmodule Bree.SlackTest do
     assert %{channel: "C1", thread_ts: "100.1", channel_type: "channel"} = thread
     assert [%Post{kind: "reply", status: "posted"}] = Repo.all(Post)
 
-    # In the thread, a message to someone else still reaches her, marked as such.
+    # Nothing else is recorded or reaches her, in her thread or anywhere else.
     Events.receive(event(said("UADA", "100.2", "Bob, can you look?", "100.1")))
-    assert_receive {:slack, "reactions.add", %{"timestamp" => "100.2"}}, 5_000
-    assert reply() == "echo: From Ada, in the thread, not addressed to you:\n\nBob, can you look?"
-
-    # Chatter in a thread she isn't in is never recorded.
     Events.receive(event(said("UADA", "200.1", "lunch?", nil)))
-    Events.receive(event(said("UADA", "200.2", "sure", "200.1")))
     refute_receive {:slack, "reactions.add", _}, 300
+    assert Repo.aggregate(Message, :count) == 1
+    settle()
+
+    # In a DM with her alone every message is for her; a group DM needs a mention.
+    dm = %{"channel" => "D1", "channel_type" => "im"}
+    Events.receive(event(Map.merge(said("UADA", "300.1", "hello", nil), dm)))
+    assert reply() == "echo: From Ada:\n\nhello"
+    settle()
+
+    group = %{"channel" => "G1", "channel_type" => "mpim"}
+    Events.receive(event(Map.merge(said("UADA", "300.2", "hello all", nil), group)))
+    refute_receive {:slack, "reactions.add", %{"timestamp" => "300.2"}}, 300
     assert Repo.aggregate(Message, :count) == 2
-    settle()
   end
 
-  test "a front agent's NO_REPLY posts nothing", _ctx do
-    Events.receive(event(mention("UADA", "300.1", "stay quiet")))
-    assert_receive {:slack, "reactions.add", _}, 5_000
-    assert_receive {:slack, "reactions.remove", _}, 5_000
-    refute_received {:slack, "chat.postMessage", _}
-    refute_received {:slack, "chat.startStream", _}
-    assert [%Post{kind: "reply", status: "silent", ts: nil}] = Repo.all(Post)
-    settle()
-  end
+  test "each mention catches up on the thread since Bree last took a message in", _ctx do
+    thread = [
+      %{"user" => "UBOB", "ts" => "400.1", "text" => "the build is red again"},
+      %{"user" => "UADA", "ts" => "400.2", "text" => "<@#{@bot}> can you check?"},
+      %{"user" => @bot, "ts" => "400.3", "text" => "On it."},
+      %{"user" => "UBOB", "ts" => "400.4", "text" => "it's the flaky test"},
+      %{"bot_id" => "B9", "username" => "CI", "ts" => "400.5", "text" => "build #12 passed"},
+      %{"user" => "UADA", "ts" => "400.6", "text" => "<@#{@bot}> still red?"}
+    ]
 
-  test "a mention partway through a thread brings what was said before", _ctx do
-    stub_slack(%{
-      "conversations.replies" => %{
-        ok: true,
-        messages: [
-          %{"user" => "UBOB", "ts" => "400.1", "text" => "the build is red again"},
-          %{"user" => "UADA", "ts" => "400.2", "text" => "<@#{@bot}> can you check?"}
-        ]
-      }
-    })
+    stub_slack(%{"conversations.replies" => %{ok: true, messages: thread}})
 
     Events.receive(event(mention("UADA", "400.2", "can you check?", %{"thread_ts" => "400.1"})))
+
+    assert_receive {:slack, "conversations.replies", %{"ts" => "400.1", "latest" => "400.2"} = p},
+                   5_000
+
+    refute Map.has_key?(p, "oldest")
+    first = reply()
+    assert first =~ "what was said in this Slack thread before this message"
+    assert first =~ "**Ada L:** the build is red again"
+    assert first =~ "---\n\nAda:\n\n@Bree can you check?"
+    assert %Thread{thread_ts: "400.1", seen_ts: "400.2"} = Repo.one!(Thread)
+    settle()
+
+    Events.receive(event(mention("UADA", "400.6", "still red?", %{"thread_ts" => "400.1"})))
+
+    assert_receive {:slack, "conversations.replies", %{"oldest" => "400.2", "latest" => "400.6"}},
+                   5_000
+
+    second = reply()
+    assert second =~ "since you last read it"
+    assert second =~ "it's the flaky test"
+    assert second =~ "**CI (an app):** build #12 passed"
+    refute second =~ "the build is red again"
+    refute second =~ "On it."
+    assert %Thread{seen_ts: "400.6"} = Repo.one!(Thread)
+    settle()
+  end
+
+  test "a long thread's catch-up keeps the latest messages and says what it left out", _ctx do
+    chatter =
+      for i <- 1..250,
+          do: %{"user" => "UBOB", "ts" => "800.#{1000 + i}", "text" => "message #{i}"}
+
+    mention = %{"user" => "UADA", "ts" => "800.2000", "text" => "<@#{@bot}> summary?"}
+    stub_slack(%{"conversations.replies" => %{ok: true, messages: chatter ++ [mention]}})
+
+    Events.receive(event(mention("UADA", "800.2000", "summary?", %{"thread_ts" => "800.1001"})))
     text = reply()
-    assert text =~ "Earlier in this Slack thread, before you were mentioned"
-    assert text =~ "Ada L: the build is red again"
-    assert text =~ "@Bree can you check?"
-    assert %Thread{thread_ts: "400.1"} = Repo.one!(Thread)
+    assert text =~ "(50 earlier messages aren't shown.)"
+    assert text =~ "message 250"
+    refute text =~ "message 50\n"
     settle()
   end
 

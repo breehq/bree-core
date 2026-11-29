@@ -51,8 +51,7 @@ defmodule Bree.Agents do
   Sends a message to an agent as `principal`. `source` is `"human"`,
   `"front_agent"` or `"core"`. `conversation:` is where it was said: a front
   agent's own conversation, or for a task, the conversation its outcome goes
-  to (none when sent to the task directly). `addressed: false` marks a message
-  said where the agent listens, but not to it.
+  to (none when sent to the task directly).
   """
   def send_message(%Agent{} = agent, %Principal{} = principal, body, source, opts \\ []) do
     conversation_id =
@@ -64,8 +63,7 @@ defmodule Bree.Agents do
       agent_id: agent.id,
       principal_id: principal.id,
       source: source,
-      status: "queued",
-      addressed: Keyword.get(opts, :addressed, true)
+      status: "queued"
     }
     |> Message.changeset(%{body: body})
     |> Repo.insert()

@@ -37,9 +37,6 @@ defmodule Bree.Agents.Instructions do
       they did, take it into account.
     - Each message starts with who sent it. Several people may be in the
       conversation, and a message can arrive while you work: take it into account.
-    - In a Slack thread you see every message, including ones not addressed to
-      you. Answer those only when you're needed; otherwise reply with exactly
-      NO_REPLY and nothing else, and nothing is posted.
     - Write plain Markdown. Keep replies short: they're read in chat.
     """
   end
@@ -85,10 +82,9 @@ defmodule Bree.Agents.Instructions do
   defp start(repo, _task), do: ", on #{repo.default_branch}"
 
   @doc "A message as the agent sees it: who it's from, then what they said."
-  def frame(%{body: body, source: source, addressed: addressed}, sender_name) do
+  def frame(body, sender_name, source) do
     header =
       case source do
-        "human" when not addressed -> "From #{sender_name}, in the thread, not addressed to you:"
         "human" -> "From #{sender_name}:"
         "front_agent" -> "From the front agent, on behalf of #{sender_name}:"
         "core" -> "From Bree's core, for #{sender_name}:"

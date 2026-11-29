@@ -1,14 +1,13 @@
 defmodule Bree.Slack.Threads do
   @moduledoc """
-  Slack threads as conversations (ADR 0024). A thread becomes a conversation
-  when someone mentions Bree in it, or writes to her in a DM or group DM. From
-  then on she follows it: every message in it reaches the front agent, marked
-  as not addressed to her unless it mentions her or is in a DM.
+  Slack threads as conversations (ADR 0024). Bree takes in a message only
+  when it mentions her, or when it's in a DM with her. Its thread is the
+  conversation, and each mention catches up on what was said in the thread
+  since she last took a message in.
 
-  Messages are recorded when they arrive and handled by the thread's
+  Those messages are recorded when they arrive and handled by the thread's
   `Bree.Slack.ThreadServer`, which also posts the front agent's replies and
-  the status of the thread's tasks. Chatter in threads Bree isn't in is never
-  recorded.
+  the status of the thread's tasks. Every other message is dropped unrecorded.
   """
   import Ecto.Query
   require Logger
@@ -62,9 +61,8 @@ defmodule Bree.Slack.Threads do
   defp record(connection, event) do
     key = event["thread_ts"] || event["ts"]
     channel = event["channel"]
-    thread = get(connection, channel, key)
 
-    if thread || mentions?(event["text"], connection) || direct?(event) do
+    if mentions?(event["text"], connection) or direct?(event) do
       now = DateTime.utc_now()
 
       {count, rows} =
@@ -144,8 +142,8 @@ defmodule Bree.Slack.Threads do
 
   def mentions?(_text, _connection), do: false
 
-  @doc "Whether the event is in a DM or group DM with Bree, where every message is for her."
-  def direct?(event), do: channel_type(event) in ["im", "mpim"]
+  @doc "Whether the event is in a DM with Bree alone, where every message is for her."
+  def direct?(event), do: channel_type(event) == "im"
 
   def channel_type(%{"channel_type" => type}) when is_binary(type), do: type
   def channel_type(%{"channel" => "D" <> _}), do: "im"
