@@ -1,7 +1,8 @@
 defmodule BreeWeb.Api.SecretController do
   @moduledoc """
-  The organization's own secrets and what may use them (ADR 0025). Values go
-  in; they never come back out.
+  The organization's secrets and what may use them (ADR 0025), model
+  credentials included: `anthropic` and `openai` are those providers'. Values
+  go in; they never come back out.
   """
   use BreeWeb, :controller
 
@@ -58,8 +59,10 @@ defmodule BreeWeb.Api.SecretController do
   defp secret(s),
     do: %{
       name: s.name,
+      kind: s.kind,
       version: s.version,
       grant: s.grant,
+      model: if(Secrets.model?(s), do: %{harness: Bree.Models.harness(s.name)}),
       set_by: s.set_by_id,
       updated_at: s.updated_at
     }
@@ -91,7 +94,20 @@ defmodule BreeWeb.Api.SecretController do
       )
 
   defp error(conn, :reserved, name),
-    do: Errors.send_error(conn, 422, "invalid", "#{name} is a model credential; use bree models")
+    do: Errors.send_error(conn, 422, "invalid", "#{name} is a model credential's name")
+
+  defp error(conn, :model_grant, name),
+    do:
+      Errors.send_error(
+        conn,
+        422,
+        "invalid",
+        "#{name} is a model credential: its agents use it, and its grant can't change"
+      )
+
+  defp error(conn, :unrecognized_credential, name),
+    do:
+      Errors.send_error(conn, 422, "invalid", "that doesn't look like a #{name} API key or token")
 
   defp error(conn, {:unknown_repository, path}, _),
     do: Errors.send_error(conn, 422, "invalid", "the grant names #{path}, which isn't connected")

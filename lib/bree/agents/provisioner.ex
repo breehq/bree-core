@@ -19,10 +19,40 @@ defmodule Bree.Agents.Provisioner do
   and the git gateway for task agents.
   """
   def plan(%Agent{} = agent) do
-    with {:ok, kind, model_rule} <- Bree.Models.access(agent.org_id, agent.harness) do
-      repo = repository(agent)
-      rules = [model_rule, tool_gateway_rule()] ++ if(repo, do: [git_gateway_rule()], else: [])
+    repo = repository(agent)
+
+    with {:ok, kind, rules} <- rules(agent, repo) do
       {:ok, rules, session(agent, kind, repo)}
+    end
+  end
+
+  @doc """
+  The agent's egress rules: the model API, the tool gateway, the git gateway
+  for task agents, and the hosts of secrets granted to agents (ADR 0025).
+  """
+  def rules(%Agent{} = agent, repo) do
+    with {:ok, kind, model_rule} <- Bree.Models.access(agent.org_id, agent.harness) do
+      {:ok, kind,
+       [model_rule, tool_gateway_rule()] ++
+         if(repo, do: [git_gateway_rule()], else: []) ++ secret_rules(agent, repo)}
+    end
+  end
+
+  defp secret_rules(agent, repo) do
+    path = repo && repo.path
+
+    for s <- Bree.Secrets.own_for_org(agent.org_id),
+        Bree.Secrets.Grant.allows_agent?(s.grant, path) do
+      egress = s.grant["egress"]
+
+      header =
+        %{
+          header: egress["header"],
+          credential_uri: Bree.Models.credential_uri(agent.org_id, s.name)
+        }
+        |> then(&if(egress["prefix"], do: Map.put(&1, :prefix, egress["prefix"]), else: &1))
+
+      %{https: %{hostnames: egress["hosts"], effects: %{replace_headers: [header]}}}
     end
   end
 

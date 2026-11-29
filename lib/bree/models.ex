@@ -1,7 +1,7 @@
 defmodule Bree.Models do
   @moduledoc """
-  How an organization pays for models (ADR 0012): a secret per provider whose
-  kind says what it is. From that kind come the agent's egress rule (which
+  How an organization pays for models (ADR 0012): a secret named after each
+  provider, set with `bree secrets set`, whose kind says what it is. From that kind come the agent's egress rule (which
   header the gateway fills) and the runner's `model_credential` (which variable
   the harness expects, as a placeholder).
   """
@@ -20,7 +20,13 @@ defmodule Bree.Models do
 
   def providers, do: Map.keys(@providers)
 
-  @doc "Sets the organization's credential for `provider`. Owners only. The kind is read from the credential's shape."
+  @doc "The model providers' API hosts, whose credentials only model secrets carry."
+  def hosts, do: Enum.map(@providers, fn {_, p} -> p.host end)
+
+  @doc "The harness whose agents use the provider's credential."
+  def harness(provider), do: get_in(@providers, [provider, :harness])
+
+  @doc "Sets the organization's credential for `provider`, through `Bree.Secrets.set/5`. The kind is read from the credential's shape."
   def set(%Scope{principal: %{role: "owner"}} = scope, provider, credential) do
     credential = String.trim(credential || "")
 
@@ -31,12 +37,6 @@ defmodule Bree.Models do
   end
 
   def set(_scope, _provider, _credential), do: {:error, :not_an_owner}
-
-  def remove(%Scope{principal: %{role: "owner"}} = scope, provider) do
-    with {:ok, _} <- provider(provider), do: Secrets.delete(scope, provider)
-  end
-
-  def remove(_scope, _provider), do: {:error, :not_an_owner}
 
   @doc "The organization's model credentials: provider, kind, and when and by whom they were set."
   def list(%Scope{} = scope),
@@ -60,7 +60,7 @@ defmodule Bree.Models do
     case Secrets.get(org_id, provider) do
       nil ->
         {:error,
-         "the organization has no #{provider} credential; an owner can add one with: bree models set #{provider}"}
+         "the organization has no #{provider} credential; an owner can add one with: bree secrets set #{provider}"}
 
       %{kind: kind} ->
         %{header: header, prefix: prefix} = Map.fetch!(@kinds, kind)

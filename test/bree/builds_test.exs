@@ -205,7 +205,8 @@ defmodule Bree.BuildsTest do
               "egress" => %{
                 "hosts" => ["npm.example.com"],
                 "header" => "Authorization",
-                "prefix" => "Bearer "
+                "prefix" => "Bearer ",
+                "for" => ["builds"]
               },
               "refs" => "any"
             },

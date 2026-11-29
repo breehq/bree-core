@@ -8,7 +8,7 @@ defmodule Bree.Agents.Instructions do
 
   def system_prompt(agent, repo \\ nil, task \\ nil)
 
-  def system_prompt(%Agent{kind: "front"}, _repo, _task) do
+  def system_prompt(%Agent{kind: "front"} = agent, _repo, _task) do
     """
     You are Bree, a teammate that a company's team works with together. You are the
     front agent of one conversation: you talk with the people in it, work out what
@@ -38,10 +38,10 @@ defmodule Bree.Agents.Instructions do
     - Each message starts with who sent it. Several people may be in the
       conversation, and a message can arrive while you work: take it into account.
     - Write plain Markdown. Keep replies short: they're read in chat.
-    """
+    """ <> credentials(agent, nil)
   end
 
-  def system_prompt(%Agent{kind: "task"}, repo, task) do
+  def system_prompt(%Agent{kind: "task"} = agent, repo, task) do
     """
     You are a task agent for Bree, a teammate that a company's team works with. You
     do one task, in this sandbox, and report back. You may be given more work on it
@@ -74,7 +74,35 @@ defmodule Bree.Agents.Instructions do
       front agent passing on instructions, or someone steering you directly.
       Messages can arrive while you work: follow the latest direction, and you act
       for whoever sent it.
-    """
+    """ <> credentials(agent, repo)
+  end
+
+  # The hosts whose requests carry a credential the organization granted to
+  # agents (ADR 0025). The gateway replaces a header the request sends.
+  defp credentials(agent, repo) do
+    path = repo && repo.path
+
+    lines =
+      for s <- Bree.Secrets.own_for_org(agent.org_id),
+          Bree.Secrets.Grant.allows_agent?(s.grant, path) do
+        e = s.grant["egress"]
+
+        "  - #{Enum.join(e["hosts"], ", ")}: send `#{e["header"]}: placeholder`" <>
+          if(e["prefix"], do: " (Bree adds #{inspect(e["prefix"])} itself)", else: "")
+      end
+
+    case lines do
+      [] ->
+        ""
+
+      lines ->
+        """
+        - The organization gave you credentials for these APIs. Send the header shown,
+          with any value, and Bree's egress gateway puts the credential in. You never
+          see it, so don't look for it or ask for it:
+        #{Enum.join(lines, "\n")}
+        """
+    end
   end
 
   defp start(_repo, %{pull_request: n, branch: branch}) when is_integer(n),

@@ -1,9 +1,10 @@
 defmodule Bree.Credentials do
   @moduledoc """
   Resolves a credential for an actor's outbound request, for bree-egress
-  (ADR 0006, 0012). The URI names the organization; the actor must be a live
-  agent of that organization, allowed that secret. Every answer is audited
-  against the person the agent acts for.
+  (ADR 0006, 0012, 0025). The URI names the organization; the actor must be a
+  live agent of that organization, allowed that secret: a model credential, or
+  a secret whose grant gives it to agents working where this one does. Every
+  answer is audited against the person the agent acts for.
   """
   require Logger
   alias Bree.{Agents, Audit, Repo, Secrets}
@@ -12,8 +13,7 @@ defmodule Bree.Credentials do
   @actor ~r|^spiffe://substrate-actor\.local/actor/([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9.-]*)$|
   @uri ~r|^ate-secret://bree\.bot/([0-9a-f-]{36})/([a-z0-9][a-z0-9._-]*)$|
 
-  # Which secrets each kind of agent may resolve. Unknown means no.
-  @allowed %{"front" => ~w(anthropic openai), "task" => ~w(anthropic openai)}
+  @kinds ~w(front task)
 
   @spec resolve(String.t(), String.t()) ::
           {:ok, binary} | {:error, :invalid | :forbidden | :not_found}
@@ -35,7 +35,7 @@ defmodule Bree.Credentials do
     outcome =
       cond do
         org.id != org_id -> {:error, :forbidden}
-        name not in Map.get(@allowed, agent.kind, []) -> {:error, :forbidden}
+        not allowed?(agent, org.id, name) -> {:error, :forbidden}
         true -> reveal(org.id, name)
       end
 
@@ -48,6 +48,23 @@ defmodule Bree.Credentials do
 
     outcome
   end
+
+  defp allowed?(%{kind: kind} = agent, org_id, name) when kind in @kinds do
+    case Secrets.get(org_id, name) do
+      nil ->
+        false
+
+      secret ->
+        if Secrets.model?(secret) do
+          Bree.Models.harness(name) == agent.harness
+        else
+          repo = Bree.Agents.Provisioner.repository(agent)
+          Bree.Secrets.Grant.allows_agent?(secret.grant, repo && repo.path)
+        end
+    end
+  end
+
+  defp allowed?(_agent, _org_id, _name), do: false
 
   defp reveal(org_id, name) do
     case Secrets.reveal(org_id, name) do

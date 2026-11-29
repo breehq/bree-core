@@ -14,7 +14,7 @@ defmodule BreeWeb.CredentialEndpointTest do
       Repo.with_org(org.id, fn ->
         {:ok, p} = Bree.Fixtures.create_principal(org, %{kind: "human", handle: "o", name: "O"})
         p = p |> Ecto.Changeset.change(role: "owner") |> Repo.update!()
-        {:ok, _} = Models.set(Scope.new(org, p), "anthropic", "sk-ant-oat01-live")
+        {:ok, _} = Bree.Secrets.set(Scope.new(org, p), "anthropic", "sk-ant-oat01-live", nil)
         conv = Repo.insert!(%Bree.Conversations.Conversation{org_id: org.id, created_by_id: p.id})
         Agents.create_agent!(org, conv.id, "front")
       end)

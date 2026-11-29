@@ -418,7 +418,7 @@ defmodule Bree.CoordinatorTest do
     {:ok, _} = Bree.Secrets.delete(ctx.scope, "anthropic")
     {:ok, conv} = Conversations.create(ctx.scope)
     {:ok, message} = Conversations.say(ctx.scope, conv, "hello")
-    assert assert_message(message, "failed").error =~ "bree models set anthropic"
+    assert assert_message(message, "failed").error =~ "bree secrets set anthropic"
     stop_servers()
   end
 

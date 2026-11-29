@@ -168,13 +168,16 @@ defmodule Bree.EnvironmentsTest do
              })
 
     {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
-    wait_until(fn -> Repo.reload(agent).actor_name != old end)
+    # The agent's actor and the task's build are written one after the other.
+    wait_until(fn ->
+      Repo.reload(agent).actor_name != old and Repo.reload(task).build_id == ctx.next.id
+    end)
+
     agent = Repo.reload(agent)
     new = agent.actor_name
     assert_receive {:forked, ^new, "env-next", "warm-env-next"}, 1_000
     assert agent.previous_actor == old
     assert agent.pending_move == nil
-    assert Repo.reload(task).build_id == ctx.next.id
 
     assert FakeRunner.imported(target(ctx, new))
     assert FakeRunner.files(target(ctx, new))

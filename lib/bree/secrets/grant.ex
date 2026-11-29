@@ -3,14 +3,17 @@ defmodule Bree.Secrets.Grant do
   What may use an organization's secret, and how (ADR 0025). A secret with no
   grant is used by nothing.
 
-    * `egress`: hosts whose requests from build steps carry it, as a header
-      (`header`, optional `prefix`) or as basic auth (`username`).
+    * `egress`: hosts whose requests carry it, as a header (`header`,
+      optional `prefix`) or as basic auth (`username`), `for` build steps,
+      agents or both. Agents' egress gateway sends headers only.
     * `mount`: build steps may receive it as a file.
     * `images`: `registries` the builder pulls service images from with it,
       as basic auth with `username`.
-    * `repositories`: the repositories whose builds may use it; all when empty.
-    * `refs`: `trusted` (default-branch builds no task started) or `any`.
-      A mounted secret goes only to trusted builds.
+    * `repositories`: the repositories whose builds and task agents may use
+      it; all when empty. A front agent works in no repository, so it gets
+      only secrets without this limit.
+    * `refs`: which builds may use it: `trusted` (default-branch builds no
+      task started) or `any`. A mounted secret goes only to trusted builds.
   """
 
   @host ~r/^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
@@ -54,8 +57,21 @@ defmodule Bree.Secrets.Grant do
       (trusted or (use != :mount and grant["refs"] == "any"))
   end
 
+  @doc "Whether an agent working in `repo` (its path, or nil) may use the secret at egress."
+  def allows_agent?(nil, _repo), do: false
+
+  def allows_agent?(grant, repo),
+    do: "agents" in (get_in(grant, ["egress", "for"]) || []) and repo_allowed?(grant, repo)
+
+  @doc "The hosts an agents' grant names."
+  def agent_hosts(%{"egress" => %{"for" => for_, "hosts" => hosts}}) do
+    if "agents" in for_, do: hosts, else: []
+  end
+
+  def agent_hosts(_), do: []
+
   defp used?(grant, :mount), do: grant["mount"] == true
-  defp used?(grant, :egress), do: is_map(grant["egress"])
+  defp used?(grant, :egress), do: "builds" in (get_in(grant, ["egress", "for"]) || [])
   defp used?(grant, :images), do: is_map(grant["images"])
 
   defp repo_allowed?(grant, repo) do
@@ -82,14 +98,23 @@ defmodule Bree.Secrets.Grant do
   defp egress(nil), do: {:ok, nil}
 
   defp egress(%{} = e) do
-    with :ok <- known_keys(e, ~w(hosts header prefix username)),
+    with :ok <- known_keys(e, ~w(hosts header prefix username for)),
          {:ok, hosts} <- strings(e["hosts"], "egress.hosts", &(&1 =~ @host)),
-         true <- hosts != [] || {:error, "egress.hosts names at least one host"} do
+         true <- hosts != [] || {:error, "egress.hosts names at least one host"},
+         {:ok, for_} <- strings(e["for"], "egress.for", &(&1 in ["builds", "agents"])),
+         true <- for_ != [] || {:error, "egress.for names builds, agents or both"} do
       case {e["header"], e["username"]} do
         {nil, user} when is_binary(user) and user != "" ->
-          if e["prefix"],
-            do: {:error, "egress.prefix goes with a header, not a username"},
-            else: {:ok, %{"hosts" => hosts, "username" => user}}
+          cond do
+            e["prefix"] ->
+              {:error, "egress.prefix goes with a header, not a username"}
+
+            "agents" in for_ ->
+              {:error, "agents' requests carry a header; give egress.header, not a username"}
+
+            true ->
+              {:ok, %{"hosts" => hosts, "username" => user, "for" => for_}}
+          end
 
         {header, nil} when is_binary(header) ->
           cond do
@@ -105,10 +130,10 @@ defmodule Bree.Secrets.Grant do
 
             true ->
               {:ok,
-               Map.reject(%{"hosts" => hosts, "header" => header, "prefix" => e["prefix"]}, fn {_,
-                                                                                                v} ->
-                 is_nil(v)
-               end)}
+               Map.reject(
+                 %{"hosts" => hosts, "header" => header, "prefix" => e["prefix"], "for" => for_},
+                 fn {_, v} -> is_nil(v) end
+               )}
           end
 
         _ ->

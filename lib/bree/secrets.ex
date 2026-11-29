@@ -68,72 +68,132 @@ defmodule Bree.Secrets do
   def put(_scope, _name, _kind, _value), do: {:error, :empty}
 
   @doc """
-  Sets one of the organization's own secrets, for an owner: its value, its
-  grant, or both (ADR 0025). A new secret needs a value. Model credentials'
-  names are taken.
+  Sets one of the organization's secrets, for an owner: its value, its grant,
+  or both (ADR 0025). A new secret needs a value. A model provider's name
+  (`anthropic`, `openai`) is that provider's credential: its kind comes from
+  its shape, and its use is fixed, by the agents of that harness.
   """
   def set(scope, name, value, grant, opts \\ [])
 
-  def set(
-        %Scope{org: org, principal: %{role: "owner"} = principal} = scope,
-        name,
-        value,
-        grant,
-        opts
-      ) do
-    with :ok <- own_name(org.id, name),
-         {:ok, grant} <- grant(opts[:grant], grant),
-         :ok <- grant_repositories(org.id, grant) do
-      Repo.transact(fn ->
-        existing = get(org.id, name)
-
-        result =
-          cond do
-            is_binary(value) -> put(scope, name, @kind, value)
-            existing -> {:ok, existing}
-            true -> {:error, :no_value}
-          end
-
-        with {:ok, secret} <- result,
-             :ok <- egress_value(secret, value, grant) do
-          put_grant(secret, grant, principal)
-        end
-      end)
-    end
+  def set(%Scope{principal: %{role: "owner"}} = scope, name, value, grant, opts) do
+    if name in Bree.Models.providers(),
+      do: set_model(scope, name, value, opts),
+      else: set_own(scope, name, value, grant, opts)
   end
 
   def set(_scope, _name, _value, _grant, _opts), do: {:error, :not_an_owner}
 
-  @doc "Deletes one of the organization's own secrets, for an owner."
+  defp set_model(scope, name, value, opts) do
+    cond do
+      opts[:grant] -> {:error, :model_grant}
+      is_binary(value) -> Bree.Models.set(scope, name, value)
+      true -> {:error, :no_value}
+    end
+  end
+
+  defp set_own(%Scope{org: org, principal: principal} = scope, name, value, grant, opts) do
+    with :ok <- own_name(org.id, name),
+         {:ok, grant} <- grant(opts[:grant], grant),
+         :ok <- grant_repositories(org.id, grant),
+         :ok <- agent_hosts_free(org.id, name, grant) do
+      result =
+        Repo.transact(fn ->
+          existing = get(org.id, name)
+
+          result =
+            cond do
+              is_binary(value) -> put(scope, name, @kind, value)
+              existing -> {:ok, existing}
+              true -> {:error, :no_value}
+            end
+
+          with {:ok, secret} <- result,
+               :ok <- egress_value(secret, value, grant),
+               {:ok, saved} <- put_grant(secret, grant, principal) do
+            {:ok, {saved, existing && existing.grant}}
+          end
+        end)
+
+      with {:ok, {saved, before}} <- result do
+        if Grant.agent_hosts(before) != [] or Grant.agent_hosts(saved.grant) != [],
+          do: refresh_agents(org.id)
+
+        {:ok, saved}
+      end
+    end
+  end
+
+  @doc "Deletes one of the organization's secrets, for an owner."
   def remove(%Scope{org: org, principal: %{role: "owner"}} = scope, name) do
     case get(org.id, name) do
-      %Secret{kind: @kind} -> delete(scope, name)
-      _ -> {:error, :not_found}
+      %Secret{} = secret ->
+        with {:ok, deleted} <- delete(scope, name) do
+          if Grant.agent_hosts(secret.grant) != [], do: refresh_agents(org.id)
+          {:ok, deleted}
+        end
+
+      nil ->
+        {:error, :not_found}
     end
   end
 
   def remove(_scope, _name), do: {:error, :not_an_owner}
 
-  @doc "The organization's own secrets, without their values."
-  def own(%Scope{} = scope), do: scope |> list() |> Enum.filter(&(&1.kind == @kind))
+  @doc "The organization's secrets, model credentials included, without their values."
+  def own(%Scope{} = scope), do: list(scope)
 
-  @doc "One of the organization's own secrets, without its value."
+  @doc "One of the organization's secrets, without its value."
   def own(%Scope{org: org}, name) do
     case get(org.id, name) do
-      %Secret{kind: @kind} = s -> {:ok, s}
-      _ -> {:error, :not_found}
+      %Secret{} = s -> {:ok, s}
+      nil -> {:error, :not_found}
     end
   end
 
-  @doc "The organization's own secrets, for the system: no scope, and with their grants."
+  @doc "The organization's own secrets (not model credentials), for the system: no scope, with their grants."
   def own_for_org(org_id),
     do:
       Repo.all(from s in Secret, where: s.org_id == ^org_id and s.kind == @kind, order_by: s.name)
 
+  @doc "Whether the secret is a model credential."
+  def model?(%Secret{kind: kind}), do: kind != @kind
+
+  # Agents' egress rules need hosts no other rule names.
+  defp agent_hosts_free(_org_id, _name, grant) when grant in [:keep, nil], do: :ok
+
+  defp agent_hosts_free(org_id, name, grant) do
+    hosts = Grant.agent_hosts(grant)
+    taken = Bree.Models.hosts()
+
+    others =
+      for s <- own_for_org(org_id),
+          s.name != name,
+          h <- Grant.agent_hosts(s.grant),
+          do: {h, s.name}
+
+    clash = Enum.find(others, fn {h, _} -> h in hosts end)
+
+    cond do
+      host = Enum.find(hosts, &(&1 in taken)) ->
+        {:error,
+         {:invalid_grant,
+          "#{host} is a model provider's host; set its credential as the secret named after the provider"}}
+
+      clash ->
+        {host, other} = clash
+        {:error, {:invalid_grant, "#{other} already gives agents a credential for #{host}"}}
+
+      true ->
+        :ok
+    end
+  end
+
+  # Running agents get the new rules; their gateway resolves values at each request.
+  defp refresh_agents(org_id), do: Bree.Agents.refresh_egress(org_id)
+
   defp own_name(org_id, name) do
     cond do
       not is_binary(name) or not (name =~ @name) -> {:error, :invalid_name}
-      name in Bree.Models.providers() -> {:error, :reserved}
       match?(%Secret{kind: k} when k != @kind, get(org_id, name)) -> {:error, :reserved}
       true -> :ok
     end

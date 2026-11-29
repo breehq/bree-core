@@ -47,15 +47,19 @@ defmodule Bree.SecretsTest do
 
   test "model credentials: owners only, kind from the credential's shape", %{acme: a} do
     Repo.with_org(a.org.id, fn ->
-      assert {:error, :not_an_owner} = Models.set(a.member, "anthropic", "sk-ant-oat01-x")
-      assert {:error, :unrecognized_credential} = Models.set(a.owner, "anthropic", "hunter2")
-      assert {:error, :unknown_provider} = Models.set(a.owner, "mistral", "sk-x")
+      assert {:error, :not_an_owner} = Secrets.set(a.member, "anthropic", "sk-ant-oat01-x", nil)
+
+      assert {:error, :unrecognized_credential} =
+               Secrets.set(a.owner, "anthropic", "hunter2", nil)
+
+      assert {:error, :model_grant} =
+               Secrets.set(a.owner, "anthropic", nil, %{"mount" => true}, grant: true)
 
       assert {:ok, %{kind: "anthropic_oauth_token"}} =
-               Models.set(a.owner, "anthropic", " sk-ant-oat01-x\n")
+               Secrets.set(a.owner, "anthropic", " sk-ant-oat01-x\n", nil)
 
-      assert {:ok, %{kind: "anthropic_api_key"}} =
-               Models.set(a.owner, "anthropic", "sk-ant-api03-y")
+      assert {:ok, %{kind: "anthropic_api_key", version: 2}} =
+               Secrets.set(a.owner, "anthropic", "sk-ant-api03-y", nil)
 
       assert [%{name: "anthropic", kind: "anthropic_api_key"}] = Models.list(a.owner)
 
@@ -72,7 +76,7 @@ defmodule Bree.SecretsTest do
     test "owners set them; each value is a new version; a grant alone keeps it", %{acme: a} do
       Repo.with_org(a.org.id, fn ->
         assert {:error, :not_an_owner} = Secrets.set(a.member, "npm", "tok", nil)
-        assert {:error, :reserved} = Secrets.set(a.owner, "anthropic", "x", nil)
+        assert {:error, :unrecognized_credential} = Secrets.set(a.owner, "anthropic", "x", nil)
         assert {:error, :invalid_name} = Secrets.set(a.owner, "Bad Name", "x", nil)
 
         assert {:error, :no_value} =
@@ -85,7 +89,8 @@ defmodule Bree.SecretsTest do
           "egress" => %{
             "hosts" => ["NPM.pkg.github.com"],
             "header" => "Authorization",
-            "prefix" => "Bearer "
+            "prefix" => "Bearer ",
+            "for" => ["builds"]
           },
           "refs" => "any"
         }
@@ -97,7 +102,8 @@ defmodule Bree.SecretsTest do
                  "egress" => %{
                    "hosts" => ["npm.pkg.github.com"],
                    "header" => "Authorization",
-                   "prefix" => "Bearer "
+                   "prefix" => "Bearer ",
+                   "for" => ["builds"]
                  },
                  "refs" => "any"
                }
@@ -122,12 +128,31 @@ defmodule Bree.SecretsTest do
       Repo.with_org(a.org.id, fn ->
         bad = [
           {%{"mount" => true, "refs" => "any"}, "only to trusted builds"},
-          {%{"egress" => %{"hosts" => ["*"], "header" => "X-Token"}}, "invalid entry"},
-          {%{"egress" => %{"hosts" => ["10.0.0.1"], "header" => "X-Token"}}, "invalid entry"},
-          {%{"egress" => %{"hosts" => ["a.example.com"], "header" => "Host"}}, "can't be Host"},
-          {%{"egress" => %{"hosts" => ["a.example.com"], "header" => "X", "username" => "u"}},
-           "not both"},
-          {%{"egress" => %{"hosts" => ["a.example.com"]}}, "not both"},
+          {%{"egress" => %{"hosts" => ["*"], "header" => "X-Token", "for" => ["builds"]}},
+           "invalid entry"},
+          {%{"egress" => %{"hosts" => ["10.0.0.1"], "header" => "X-Token", "for" => ["builds"]}},
+           "invalid entry"},
+          {%{
+             "egress" => %{"hosts" => ["a.example.com"], "header" => "Host", "for" => ["builds"]}
+           }, "can't be Host"},
+          {%{
+             "egress" => %{
+               "hosts" => ["a.example.com"],
+               "header" => "X",
+               "username" => "u",
+               "for" => ["builds"]
+             }
+           }, "not both"},
+          {%{"egress" => %{"hosts" => ["a.example.com"], "for" => ["builds"]}}, "not both"},
+          {%{"egress" => %{"hosts" => ["a.example.com"], "header" => "X"}},
+           "builds, agents or both"},
+          {%{"egress" => %{"hosts" => ["a.example.com"], "header" => "X", "for" => ["people"]}},
+           "invalid entry"},
+          {%{"egress" => %{"hosts" => ["a.example.com"], "username" => "u", "for" => ["agents"]}},
+           "carry a header"},
+          {%{
+             "egress" => %{"hosts" => ["api.anthropic.com"], "header" => "X", "for" => ["agents"]}
+           }, "model provider"},
           {%{"images" => %{"registries" => ["ghcr.io"]}}, "username is required"},
           {%{"repositories" => ["acme/nope"]}, "acme/nope"},
           {%{"sudo" => true}, "unknown grant field sudo"}
@@ -147,7 +172,13 @@ defmodule Bree.SecretsTest do
                    a.owner,
                    "s",
                    "two\nlines",
-                   %{"egress" => %{"hosts" => ["a.example.com"], "header" => "X-Token"}},
+                   %{
+                     "egress" => %{
+                       "hosts" => ["a.example.com"],
+                       "header" => "X-Token",
+                       "for" => ["builds"]
+                     }
+                   },
                    grant: true
                  )
 
@@ -166,7 +197,7 @@ defmodule Bree.SecretsTest do
 
       {:ok, egress} =
         Grant.normalize(%{
-          "egress" => %{"hosts" => ["*.example.com"], "username" => "ci"},
+          "egress" => %{"hosts" => ["*.example.com"], "username" => "ci", "for" => ["builds"]},
           "refs" => "any"
         })
 
@@ -183,7 +214,7 @@ defmodule Bree.SecretsTest do
     setup %{acme: a} do
       agent =
         Repo.with_org(a.org.id, fn ->
-          {:ok, _} = Models.set(a.owner, "anthropic", "sk-ant-api03-live")
+          {:ok, _} = Secrets.set(a.owner, "anthropic", "sk-ant-api03-live", nil)
 
           conv =
             Repo.insert!(%Bree.Conversations.Conversation{
@@ -211,7 +242,7 @@ defmodule Bree.SecretsTest do
       assert {:error, :forbidden} =
                Credentials.resolve(Models.credential_uri(a.org.id, "github"), actor)
 
-      assert {:error, :not_found} =
+      assert {:error, :forbidden} =
                Credentials.resolve(Models.credential_uri(a.org.id, "openai"), actor)
 
       stranger = "spiffe://substrate-actor.local/actor/bree-acme/t-nobody"

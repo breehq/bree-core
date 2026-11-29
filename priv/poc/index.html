@@ -115,7 +115,7 @@ async function refreshSide() {
     <h3>Builds <a onclick="show('newbuild')">+ build</a></h3>
     ${cap("b", builds, 20).map((b) => `<div class="row${sel("build", b.id)}" onclick="show('build','${b.id}')">${st(b.status)} ${esc(b.environment)} <span class="dim">${esc(b.repo)} ${esc((b.ref || "workspace").replace("refs/heads/", ""))} ${esc((b.commit || "").slice(0, 7))} ${ago(b.inserted_at)}</span></div>`).join("")}${more("b", builds, 20)}
     <h3>Other</h3>
-    <div class="row" onclick="show('org')">organization, members, models, build settings, tool caches</div>
+    <div class="row" onclick="show('org')">organization, members, secrets, build settings, tool caches</div>
     ${admin ? `<div class="row" onclick="show('logs')">logs (LogsQL, every component)</div>` : ""}`;
 }
 
@@ -281,11 +281,11 @@ const views = {
   },
 
   async org(main) {
-    const [o, members, models, settings, caches] = await Promise.all([api("/org"), api("/members"), api("/models"), api("/build-settings"), api("/tool-caches").catch((e) => ({ error: e.message }))]);
+    const [o, members, secrets, settings, caches] = await Promise.all([api("/org"), api("/members"), api("/secrets"), api("/build-settings"), api("/tool-caches").catch((e) => ({ error: e.message }))]);
     main.innerHTML = `<b>${esc(o.organization.name)}</b> <span class="dim">${esc(o.organization.slug)} ${esc(o.organization.id)}</span>
       <button onclick="api('/org/runtime/retry',{method:'POST'}).then(()=>show('org'))">retry runtime</button>
       <h3>runtime</h3>${kv(o.runtime || {})}
-      <h3>models</h3><pre>${esc(JSON.stringify(models, null, 1))}</pre>
+      <h3>secrets</h3><pre>${esc(JSON.stringify(secrets, null, 1))}</pre>
       <h3>members</h3><pre>${esc(JSON.stringify(members, null, 1))}</pre>
       <h3>build settings</h3><pre>${esc(JSON.stringify(settings, null, 1))}</pre>
       <h3>tool caches</h3><pre>${esc(JSON.stringify(caches, null, 1))}</pre>

@@ -6,6 +6,7 @@ defmodule Bree.Agents do
   """
 
   import Ecto.Query
+  require Logger
   alias Bree.{Audit, Repo}
   alias Bree.Accounts.{Organization, Principal}
   alias Bree.Agents.{Agent, Event, Run, Server}
@@ -316,5 +317,41 @@ defmodule Bree.Agents do
 
       Enum.uniq(Repo.all(messages) ++ Repo.all(runs))
     end)
+  end
+
+  @doc """
+  Writes the egress policy of each of the organization's agents that has a
+  sandbox again, after a grant to agents changed (ADR 0025). Their gateway
+  resolves values at each request, and the core checks the grant then too.
+  """
+  def refresh_egress(org_id) do
+    org = Repo.get!(Organization, org_id)
+
+    agents =
+      Repo.all(
+        from a in Agent,
+          where: a.org_id == ^org_id and not is_nil(a.actor_name) and a.status != "failed"
+      )
+
+    for agent <- agents do
+      result =
+        with {:ok, _kind, rules} <-
+               Bree.Agents.Provisioner.rules(agent, Bree.Agents.Provisioner.repository(agent)) do
+          Bree.Substrate.put_egress_policy(org.atespace, agent.actor_name, rules)
+        end
+
+      case result do
+        {:ok, _} ->
+          :ok
+
+        error ->
+          Logger.warning("couldn't update an agent's egress policy: #{inspect(error)}",
+            agent_id: agent.id,
+            org_id: org_id
+          )
+      end
+    end
+
+    :ok
   end
 end

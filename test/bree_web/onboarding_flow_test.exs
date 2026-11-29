@@ -104,14 +104,15 @@ defmodule BreeWeb.OnboardingFlowTest do
     set =
       build_conn()
       |> api(token, "acme")
-      |> put("/api/v0/models/anthropic", %{credential: "sk-ant-oat01-secret"})
+      |> put("/api/v0/secrets/anthropic", %{value: "sk-ant-oat01-secret"})
 
     body = json_response(set, 200)
-    assert body["model"]["kind"] == "anthropic_oauth_token"
+    assert body["secret"]["kind"] == "anthropic_oauth_token"
+    assert body["secret"]["model"] == %{"harness" => "claude-code"}
     refute Jason.encode!(body) =~ "sk-ant-oat01-secret"
 
     bad =
-      build_conn() |> api(token, "acme") |> put("/api/v0/models/anthropic", %{credential: "nope"})
+      build_conn() |> api(token, "acme") |> put("/api/v0/secrets/anthropic", %{value: "nope"})
 
     assert json_response(bad, 422)["error"] == "invalid"
 
@@ -131,13 +132,21 @@ defmodule BreeWeb.OnboardingFlowTest do
              secret
 
     listed = build_conn() |> api(token, "acme") |> get("/api/v0/secrets") |> json_response(200)
-    assert [%{"name" => "seed-key", "version" => 1}] = listed["secrets"]
+
+    assert [
+             %{"name" => "anthropic", "model" => %{}},
+             %{"name" => "seed-key", "version" => 1, "model" => nil}
+           ] =
+             listed["secrets"]
+
     refute Jason.encode!(listed) =~ "hunter2"
 
-    reserved =
-      build_conn() |> api(token, "acme") |> put("/api/v0/secrets/anthropic", %{value: "x"})
+    model_grant =
+      build_conn()
+      |> api(token, "acme")
+      |> put("/api/v0/secrets/anthropic", %{grant: %{mount: true}})
 
-    assert json_response(reserved, 422)["message"] =~ "bree models"
+    assert json_response(model_grant, 422)["message"] =~ "grant can't change"
 
     org = build_conn() |> api(token, "acme") |> get("/api/v0/org") |> json_response(200)
     assert org["runtime"]["status"] == "provisioning"
@@ -188,7 +197,7 @@ defmodule BreeWeb.OnboardingFlowTest do
     member_set =
       build_conn()
       |> api(bob_token, "acme")
-      |> put("/api/v0/models/anthropic", %{credential: "sk-ant-api03-x"})
+      |> put("/api/v0/secrets/anthropic", %{value: "sk-ant-api03-x"})
 
     assert json_response(member_set, 403)["error"] == "insufficient_scope"
 
