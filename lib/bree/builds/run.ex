@@ -82,6 +82,8 @@ defmodule Bree.Builds.Run do
         build = Builds.mark_failed(build, message)
         emit(build, %{event: "failed", message: message})
     end
+
+    Builds.follow_branch(Builds.get(build.org_id, build.id))
   end
 
   defp steps(org, build) do

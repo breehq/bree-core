@@ -72,6 +72,7 @@ defmodule Bree.Agents.Provisioner do
   `/workspace` becomes a clone whose origin is the git gateway. The gateway's
   placeholder header is replaced by the egress gateway with the actor's JWT.
   """
+  # The snapshot may hold an older commit's files: the checkout replaces them, and files that commit has since deleted go.
   def checkout_script(%Repository{} = repo, %Bree.Tasks.Task{ref: ref, commit: commit}) do
     gateway = String.trim_trailing(config()[:git_gateway_url], "/") <> "/"
     origin = gateway <> repo.host <> "/" <> repo.path <> ".git"
@@ -87,6 +88,7 @@ defmodule Bree.Agents.Provisioner do
     git remote add origin #{sh(origin)}
     git fetch -q --depth=50 origin #{sh(ref)}
     git checkout -q -f -B #{sh(branch)} #{sh(commit)}
+    git clean -q -f -d
     git branch -q --set-upstream-to=origin/#{sh(branch)} 2>/dev/null || true
     """
   end

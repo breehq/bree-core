@@ -224,6 +224,7 @@ defmodule Bree.Workspaces do
            :ok <- create_actor(org.atespace, actor, source),
            {:ok, _} <- substrate(Substrate.put_egress_policy(org.atespace, actor, rules)),
            {:ok, repository} <- copy_repository(old, new, carry),
+           :ok <- clean(new, carry),
            {:ok, _} <-
              runner(Runner.copy_session(old, new, agent.harness, config.cwd)),
            {:ok, info} <-
@@ -262,6 +263,24 @@ defmodule Bree.Workspaces do
         runner(error)
     end
   end
+
+  # The snapshot may hold files the task has since deleted (ADR 0026).
+  defp clean(new, carry) do
+    keep = Enum.map_join(carry, "", &" -e #{sh("/" <> &1)}")
+
+    case runner(
+           Runner.exec(new, %{
+             command: "cd /workspace && git clean -q -f -d#{keep}",
+             timeout_s: 120
+           })
+         ) do
+      {:ok, %{"exit_code" => 0}} -> :ok
+      {:ok, %{"output" => output}} -> {:error, "cleaning the workspace failed: #{output}"}
+      error -> error
+    end
+  end
+
+  defp sh(value), do: "'" <> String.replace(value, "'", "'\\''") <> "'"
 
   defp services(%Build{runtime: runtime}),
     do: runtime |> Kernel.||(%{}) |> Map.get("services", %{}) |> Map.keys() |> Enum.sort()

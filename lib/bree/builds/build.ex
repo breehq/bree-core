@@ -23,6 +23,9 @@ defmodule Bree.Builds.Build do
     field :ref, :string
     field :commit, :string
     field :digest, :string
+    field :contents, :string
+    # A push to its branch arrived while it built: the branch is followed when it ends.
+    field :behind, :boolean, default: false
     field :task_id, :binary_id
     # How it was asked for: "no_cache" reruns every step, "rerun" the steps named.
     field :options, :map, default: %{}

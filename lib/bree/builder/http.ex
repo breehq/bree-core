@@ -24,7 +24,8 @@ defmodule Bree.Builder.HTTP do
               commit: commit,
               ref: ref,
               environments: body["environments"] || [],
-              digests: body["digests"] || %{}
+              digests: body["digests"] || %{},
+              contents: body["contents"] || %{}
             }}
   end
 
@@ -41,7 +42,8 @@ defmodule Bree.Builder.HTTP do
             %{
               tree: tree,
               environments: body["environments"] || [],
-              digests: body["digests"] || %{}
+              digests: body["digests"] || %{},
+              contents: body["contents"] || %{}
             }}
   end
 

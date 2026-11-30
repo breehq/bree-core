@@ -409,6 +409,69 @@ defmodule Bree.EnvironmentsTest do
              })
   end
 
+  test "the default branch keeps each snapshot current, one refresh at a time", ctx do
+    Repo.insert!(%Bree.Accounts.Principal{
+      org_id: ctx.org.id,
+      kind: "bree",
+      handle: "bree",
+      name: "Bree"
+    })
+
+    {:ok, head} = Agent.start_link(fn -> {"1", "k1"} end)
+
+    stub(Bree.BuilderMock, :fetch_git, fn _org, _url, ref, _cred ->
+      {commit, contents} = Agent.get(head, & &1)
+
+      {:ok,
+       %{
+         tree: String.duplicate(commit, 64),
+         commit: String.duplicate(commit, 40),
+         ref: "refs/heads/" <> (ref || "main"),
+         environments: ["demo"],
+         digests: %{"demo" => "d-demo"},
+         contents: %{"demo" => contents}
+       }}
+    end)
+
+    test = self()
+
+    stub(Bree.BuilderMock, :build, fn _, _, _ ->
+      send(test, {:building, self()})
+      receive do: (:go -> :ok)
+      {:ok, %{"event" => "failed", "message" => "stop here"}}
+    end)
+
+    # Same digest, contents no build holds: the snapshot is refreshed.
+    assert {:ok, [first]} = Builds.on_push(ctx.repo, "main")
+    assert_receive {:building, runner}, 5_000
+
+    # Another push while it builds waits for it; other branches never refresh.
+    Agent.update(head, fn _ -> {"2", "k2"} end)
+    assert {:ok, []} = Builds.on_push(ctx.repo, "main")
+    assert {:ok, []} = Builds.on_push(ctx.repo, "feature")
+    assert Builds.get(ctx.org.id, first).behind
+
+    # Tasks start from the newest ready build of their digest, not the one building.
+    fetched = %{digests: %{"demo" => "d-demo"}}
+    assert Builds.for_task(ctx.org, ctx.ada, ctx.repo, "demo", fetched).id == ctx.current.id
+
+    # When it ends, the branch has moved on: the next refresh builds its head.
+    send(runner, :go)
+    assert_receive {:building, runner}, 5_000
+
+    second =
+      Repo.one!(from b in Build, where: b.contents == "k2" and b.status == "building")
+
+    assert second.commit == String.duplicate("2", 40)
+    send(runner, :go)
+    wait_until(fn -> Builds.get(ctx.org.id, second.id).status == "failed" end)
+    refute_receive {:building, _}, 200
+
+    # A push of contents a ready build holds builds nothing.
+    second |> Ecto.Changeset.change(status: "ready") |> Repo.update!()
+    assert {:ok, []} = Builds.on_push(ctx.repo, "main")
+  end
+
   defp stop_servers do
     for {_, pid, _, _} <- DynamicSupervisor.which_children(Bree.Agents.ServerSupervisor),
         do: DynamicSupervisor.terminate_child(Bree.Agents.ServerSupervisor, pid)

@@ -99,8 +99,10 @@ defmodule Bree.Builds do
   end
 
   @doc """
-  The build a task's workspace starts from: a build of the same environment
-  and digest that hasn't failed, or a new one (ADR 0022).
+  The build a task's workspace starts from: the newest ready build of the
+  same environment and digest, else one still building, else a new one
+  (ADR 0022, ADR 0026). The task's checkout brings an older snapshot's files
+  up to its commit.
   """
   def for_task(
         %Organization{} = org,
@@ -109,10 +111,11 @@ defmodule Bree.Builds do
         name,
         fetched
       ) do
-    existing =
-      latest(org.id, repo.id, name, digest_of(fetched, name), ["ready", "building", "warming"])
+    digest = digest_of(fetched, name)
 
-    existing || create(org, principal, repo, name, fetched, [])
+    latest(org.id, repo.id, name, digest, ["ready"]) ||
+      latest(org.id, repo.id, name, digest, ["building", "warming"]) ||
+      create(org, principal, repo, name, fetched, [])
   end
 
   @doc """
@@ -131,7 +134,14 @@ defmodule Bree.Builds do
         head,
         opts \\ []
       ) do
-    source = %{tree: stored.tree, ref: nil, commit: head, digests: stored.digests}
+    source = %{
+      tree: stored.tree,
+      ref: nil,
+      commit: head,
+      digests: stored.digests,
+      contents: stored[:contents] || %{}
+    }
+
     digest = digest_of(source, name)
     ready = if opts[:no_cache], do: nil, else: latest(org.id, repo.id, name, digest, ["ready"])
 
@@ -148,6 +158,7 @@ defmodule Bree.Builds do
               tree: stored.tree,
               commit: head,
               digest: digest,
+              contents: contents_of(source, name),
               status: "ready",
               steps: ready.steps,
               image: ready.image,
@@ -174,26 +185,91 @@ defmodule Bree.Builds do
 
   @doc """
   After a push to a branch, builds each environment it defines whose digest
-  has no build yet, as Bree, so tasks on it don't wait (ADR 0022).
+  has no build yet, as Bree, so tasks on it don't wait (ADR 0022). On the
+  default branch it also keeps each environment's snapshot current: a commit
+  whose contents no build holds is built too, one at a time, and the branch
+  is checked again when that build ends (ADR 0026).
   """
   def on_push(%Repository{} = repo, branch) do
+    with {:ok, fetched} <- Bree.Git.fetch(repo, branch) do
+      {:ok, build_pushed(repo, branch, fetched)}
+    end
+  end
+
+  @doc """
+  A build of the default branch ended after another push arrived: if the
+  branch has moved on to contents no build holds, the next refresh starts
+  (ADR 0026).
+  """
+  def follow_branch(%Build{behind: true, task_id: nil, ref: "refs/heads/" <> branch} = build) do
+    repo = Repo.with_org(build.org_id, fn -> Repo.get!(Repository, build.repository_id) end)
+
+    with true <- branch == repo.default_branch,
+         {:ok, fetched} <- Bree.Git.fetch(repo, branch),
+         true <- fetched.commit != build.commit do
+      ids = build_pushed(repo, branch, fetched)
+      if ids != [], do: Logger.info("following #{branch}: building #{length(ids)} environments")
+      :ok
+    else
+      false -> :ok
+      {:error, e} -> Logger.warning("following the default branch failed: #{inspect(e)}")
+    end
+  end
+
+  def follow_branch(_build), do: :ok
+
+  defp build_pushed(repo, branch, fetched) do
     org = Repo.get!(Organization, repo.org_id)
     bree = Repo.get_by!(Principal, org_id: org.id, kind: "bree")
+    default? = branch == repo.default_branch
 
-    with {:ok, fetched} <- Bree.Git.fetch(repo, branch) do
-      started =
-        for name <- fetched.environments,
-            latest(org.id, repo.id, name, digest_of(fetched, name), [
-              "ready",
-              "building",
-              "warming"
-            ]) ==
-              nil do
-          create(org, bree, repo, name, fetched, []).id
-        end
-
-      {:ok, started}
+    for name <- fetched.environments, build?(org, repo, name, fetched, default?) do
+      create(org, bree, repo, name, fetched, []).id
     end
+  end
+
+  @live ["ready", "building", "warming"]
+
+  defp build?(org, repo, name, fetched, default?) do
+    cond do
+      latest(org.id, repo.id, name, digest_of(fetched, name), @live) == nil -> true
+      not default? -> false
+      holding(org.id, repo.id, name, contents_of(fetched, name)) -> false
+      mark_behind(org.id, repo.id, name, fetched.ref) > 0 -> false
+      true -> true
+    end
+  end
+
+  defp contents_of(source, name), do: get_in(source, [:contents, name])
+
+  defp holding(_org_id, _repo_id, _name, nil), do: true
+
+  defp holding(org_id, repo_id, name, contents) do
+    Repo.with_org(org_id, fn ->
+      Repo.exists?(
+        from b in Build,
+          where:
+            b.org_id == ^org_id and b.repository_id == ^repo_id and b.environment == ^name and
+              b.contents == ^contents and b.status in @live
+      )
+    end)
+  end
+
+  # Refreshes run one at a time: the one running learns the branch moved on.
+  defp mark_behind(org_id, repo_id, name, ref) do
+    Repo.with_org(org_id, fn ->
+      {n, _} =
+        Repo.update_all(
+          from(b in Build,
+            where:
+              b.org_id == ^org_id and b.repository_id == ^repo_id and b.environment == ^name and
+                b.ref == ^ref and is_nil(b.task_id) and b.status in ["building", "warming"]
+          ),
+          set: [behind: true]
+        )
+
+      n
+    end)
   end
 
   defp digest_of(source, name), do: get_in(source, [:digests, name])
@@ -253,6 +329,7 @@ defmodule Bree.Builds do
             ref: fetched.ref,
             commit: fetched.commit,
             digest: digest_of(fetched, name),
+            contents: contents_of(fetched, name),
             options: options(opts),
             status: "building"
           })
