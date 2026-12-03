@@ -251,14 +251,14 @@ defmodule Bree.SlackTest do
     assert %{channel: "C1", thread_ts: "100.1", channel_type: "channel"} = thread
     assert [%Post{kind: "reply", status: "posted"}] = Repo.all(Post)
 
-    # Nothing else is recorded or reaches her, in her thread or anywhere else.
+    # Nothing else is recorded or reaches it, in its thread or anywhere else.
     Events.receive(event(said("UADA", "100.2", "Bob, can you look?", "100.1")))
     Events.receive(event(said("UADA", "200.1", "lunch?", nil)))
     refute_receive {:slack, "reactions.add", _}, 300
     assert Repo.aggregate(Message, :count) == 1
     settle()
 
-    # In a DM with her alone every message is for her; a group DM needs a mention.
+    # In a DM with Bree alone every message is for Bree; a group DM needs a mention.
     dm = %{"channel" => "D1", "channel_type" => "im"}
     Events.receive(event(Map.merge(said("UADA", "300.1", "hello", nil), dm)))
     assert reply() == "echo: From Ada:\n\nhello"

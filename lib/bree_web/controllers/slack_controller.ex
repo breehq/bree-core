@@ -44,7 +44,7 @@ defmodule BreeWeb.SlackController do
         heading: "Connected #{connection.team_name}",
         tone: :ok,
         body:
-          "Bree is in your Slack workspace for #{org.name}. Invite her to a channel and mention her, or send her a DM."
+          "Bree is in your Slack workspace for #{org.name}. Invite it to a channel and mention it, or send it a DM."
       })
     else
       {:error, %Plug.Conn{} = conn} -> conn

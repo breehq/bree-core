@@ -1,9 +1,9 @@
 defmodule Bree.Slack.Threads do
   @moduledoc """
   Slack threads as conversations (ADR 0024). Bree takes in a message only
-  when it mentions her, or when it's in a DM with her. Its thread is the
+  when it mentions Bree, or when it's in a DM with Bree. Its thread is the
   conversation, and each mention catches up on what was said in the thread
-  since she last took a message in.
+  since it last took a message in.
 
   Those messages are recorded when they arrive and handled by the thread's
   `Bree.Slack.ThreadServer`, which also posts the front agent's replies and
@@ -142,7 +142,7 @@ defmodule Bree.Slack.Threads do
 
   def mentions?(_text, _connection), do: false
 
-  @doc "Whether the event is in a DM with Bree alone, where every message is for her."
+  @doc "Whether the event is in a DM with Bree alone, where every message is for Bree."
   def direct?(event), do: channel_type(event) == "im"
 
   def channel_type(%{"channel_type" => type}) when is_binary(type), do: type

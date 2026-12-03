@@ -221,7 +221,7 @@ defmodule Bree.Git do
 
   @doc """
   Who an agent's push or API action acts as: the person it acts for, by their
-  linked token or Bree by her app. Never anyone else.
+  linked token or Bree by its app. Never anyone else.
   """
   @spec acting_as(Bree.Accounts.Principal.t() | nil, module) ::
           {:ok, GitProvider.acting()} | {:error, String.t()}

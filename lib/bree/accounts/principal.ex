@@ -1,7 +1,7 @@
 defmodule Bree.Accounts.Principal do
   @moduledoc """
   Someone who acts in an organization: a member, who is a user (ADR 0011), or
-  Bree herself when she works autonomously.
+  Bree itself when it works autonomously.
   """
   use Bree.Schema
 

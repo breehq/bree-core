@@ -34,7 +34,7 @@ defmodule Bree.Slack do
     %{
       display_information: %{
         name: name,
-        description: "Your team's teammate. Mention her to get things done.",
+        description: "Your team's teammate. Mention Bree to get things done.",
         background_color: "#2c2d30"
       },
       features: %{

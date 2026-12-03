@@ -39,7 +39,7 @@ defmodule BreeWeb.GitLinkController do
       Pages.render(conn, :message, "Linked", %{
         heading: "Linked #{identity.login}",
         tone: :ok,
-        body: "Bree can now act as you there, for work you ask her to do."
+        body: "Bree can now act as you there, for work you ask it to do."
       })
     else
       :not_found ->
