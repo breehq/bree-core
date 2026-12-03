@@ -1,10 +1,10 @@
 # First slice: the plumbing, without a surface
 
-Goal: a person talks to a **front agent** through the core's API. The front agent starts a **task**, the **task agent** works in its **workspace**, progress flows back, and the person can open the task and steer it ([ADR 0008](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0008-front-agents-and-task-agents.md)). No Slack, no web UI: a CLI on the API is the test harness.
+Goal: a person talks to a **front agent** through the core's API. The front agent starts a **task**, the **task agent** works in its **workspace**, progress flows back, and the person can open the task and steer it ([ADR 0008](https://github.com/breehq/bree/blob/main/docs/decisions/0008-front-agents-and-task-agents.md)). No Slack, no web UI: a CLI on the API is the test harness.
 
 ## Pieces
 
-1. **App.** Phoenix, API only (`Bree` / `BreeWeb`). Postgres. UUIDv7 keys, `org_id` on every tenant table, enforced by Postgres ([ADR 0009](https://github.com/benjaminwood/bree/blob/main/docs/decisions/0009-organizations-are-tenants.md)): composite foreign keys, and forced row-level security keyed to the scope each `Bree.Repo` call declares.
+1. **App.** Phoenix, API only (`Bree` / `BreeWeb`). Postgres. UUIDv7 keys, `org_id` on every tenant table, enforced by Postgres ([ADR 0009](https://github.com/breehq/bree/blob/main/docs/decisions/0009-organizations-are-tenants.md)): composite foreign keys, and forced row-level security keyed to the scope each `Bree.Repo` call declares.
 2. **Domain.** Organizations, principals, conversations, messages, agents (`front` or `task`, one actor each), tasks, runs, agent events, audit events.
 3. **Substrate client.** `ateapi` over gRPC, stubs generated from the pinned proto. Creates, suspends and deletes actors, and writes each actor's egress policy.
 4. **Runner client.** HTTP to each runner through Substrate's router, with mTLS and the `ate-target-actor` header. Mints the short-lived EdDSA tokens the runner checks. A follower per agent long-polls the runner's log (`/v1/log`), stores each entry and broadcasts it.
@@ -46,7 +46,7 @@ Working end to end with real Claude Code agents on gVisor: a conversation's fron
 
 **Agents change their environment (ADR 0022).** Builds are keyed by digest, and a push builds what changed. Task agents validate and build definitions from their workspace, try commands in a throwaway sandbox of a build, and move into a new sandbox of a build with their session, repository and chosen files. `bree tasks environment` shows a task's build and whether its branch defines a newer one.
 
-What's deferred, and when to pick it up, is in the home repo's [docs/deferred.md](https://github.com/benjaminwood/bree/blob/main/docs/deferred.md).
+What's deferred, and when to pick it up, is in the home repo's [docs/deferred.md](https://github.com/breehq/bree/blob/main/docs/deferred.md).
 
 Open:
 
