@@ -295,23 +295,57 @@ defmodule Bree.Slack do
     end
   end
 
+  # Slack rotates the refresh token on every refresh, so callers holding an older
+  # copy of the connection must not refresh with it: the row is re-read under a lock.
   defp refresh(connection) do
     with %App{} = app <- app() || {:error, "the install has no Slack app"},
-         {:ok, secret} <- InstanceSecrets.reveal("slack.client_secret"),
-         {:ok, refresh} <- open(connection, "refresh", connection.refresh_token),
+         {:ok, secret} <- InstanceSecrets.reveal("slack.client_secret") do
+      refresh(connection, {app.client_id, secret})
+    end
+  end
+
+  defp refresh(connection, client) do
+    Repo.transact(fn ->
+      current =
+        Repo.one!(from c in Connection, where: c.id == ^connection.id, lock: "FOR UPDATE")
+
+      soon = DateTime.add(DateTime.utc_now(), 300)
+
+      cond do
+        current.status != "active" ->
+          {:error, "the Slack workspace was disconnected"}
+
+        current.bot_token_expires_at && DateTime.before?(current.bot_token_expires_at, soon) ->
+          rotate(current, client)
+
+        true ->
+          open(current, "bot", current.bot_token)
+      end
+    end)
+    |> case do
+      {:error, :refused} ->
+        revoked(connection, "its refresh token was refused")
+        {:error, "the Slack workspace's token was revoked"}
+
+      result ->
+        result
+    end
+  end
+
+  defp rotate(connection, client) do
+    with {:ok, refresh} <- open(connection, "refresh", connection.refresh_token),
          {:ok, grant} <-
            API.call(
              nil,
              "oauth.v2.access",
              %{grant_type: "refresh_token", refresh_token: refresh},
-             basic: {app.client_id, secret}
+             basic: client
            ) do
       connection = put_tokens!(connection, grant)
       open(connection, "bot", connection.bot_token)
     else
       {:error, "invalid_refresh_token"} ->
-        revoked(connection, "its refresh token was refused")
-        {:error, "the Slack workspace's token was revoked"}
+        {:error, :refused}
 
       {:error, e} ->
         {:error, e}

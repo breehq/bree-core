@@ -199,6 +199,38 @@ defmodule Bree.SlackTest do
              Repo.with_org(other.id, fn -> Slack.install(Scope.new(other, carol), "code", "x") end)
   end
 
+  test "a copy of the connection from before a refresh doesn't refresh again", ctx do
+    stale =
+      ctx.connection
+      |> Ecto.Changeset.change(bot_token_expires_at: DateTime.add(DateTime.utc_now(), 60))
+      |> Repo.update!()
+
+    stub_slack(%{
+      "oauth.v2.access" => %{
+        ok: true,
+        access_token: "xoxb-2",
+        refresh_token: "xoxe-2",
+        expires_in: 43_200
+      }
+    })
+
+    assert {:ok, "xoxb-2"} = Slack.bot_token(stale)
+    assert_received {:slack, "oauth.v2.access", %{"refresh_token" => "xoxe-1"}}
+
+    stub_slack(%{"oauth.v2.access" => %{ok: false, error: "invalid_refresh_token"}})
+    assert {:ok, "xoxb-2"} = Slack.bot_token(stale)
+    refute_received {:slack, "oauth.v2.access", _}
+    assert Slack.connection_for_team(@team)
+
+    expired =
+      Repo.reload!(stale)
+      |> Ecto.Changeset.change(bot_token_expires_at: DateTime.utc_now())
+      |> Repo.update!()
+
+    assert {:error, "the Slack workspace's token was revoked"} = Slack.bot_token(expired)
+    refute Slack.connection_for_team(@team)
+  end
+
   test "a mention starts a conversation in its thread, and only mentions reach Bree", _ctx do
     first = mention("UADA", "100.1", "what's up?")
 
