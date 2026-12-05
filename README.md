@@ -138,8 +138,3 @@ compiles with warnings as errors, formats and runs the tests.
 
 What's built and what's open is in [docs/first-slice.md](docs/first-slice.md).
 Read [AGENTS.md](AGENTS.md) before changing anything.
-
-## License
-
-[PolyForm Shield 1.0.0](LICENSE.md): you may use, change and run Bree for
-any purpose except providing a product that competes with it.
