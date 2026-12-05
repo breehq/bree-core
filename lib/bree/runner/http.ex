@@ -272,6 +272,12 @@ defmodule Bree.Runner.HTTP do
       "jti" => UUIDv7.generate()
     }
 
+    claims =
+      case Bree.Runner.epoch() do
+        nil -> claims
+        epoch -> Map.put(claims, "epoch", epoch)
+      end
+
     {_, token} = jwk |> JOSE.JWT.sign(%{"alg" => "EdDSA"}, claims) |> JOSE.JWS.compact()
     token
   end

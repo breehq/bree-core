@@ -7,6 +7,9 @@ defmodule Bree.FakeRunner do
   the run going until another prompt arrives, which steers it and ends it;
   one containing `think aloud` writes `Thinking.` first.
   `session/cancel` ends a held run as cancelled. The log streams by `seq`.
+
+  It fences as a runner does: a request with an epoch lower than the highest
+  it has seen for the actor, or with none once it has seen one, is refused.
   """
   @behaviour Bree.Runner
   use Agent
@@ -24,9 +27,31 @@ defmodule Bree.FakeRunner do
         do: p["prompt"] |> Enum.map_join(&(&1["text"] || &1[:text]))
   end
 
+  @doc "The highest epoch the actor's runner has seen."
+  def epoch({_, actor}), do: Agent.get(__MODULE__, &get_in(&1, [:epochs, actor]))
+
+  @doc "Makes the actor's runner have seen `epoch`, as a later owner's request would."
+  def see_epoch({_, actor}, epoch),
+    do: Agent.update(__MODULE__, &put_in(&1, [Access.key(:epochs, %{}), actor], epoch))
+
+  defp fenced({_, actor} = t, fun) do
+    epoch = Bree.Runner.epoch()
+    highest = epoch(t)
+
+    if highest && (epoch == nil or epoch < highest) do
+      {:error, %{status: 409, error: "stale_owner", message: "the agent has a later owner"}}
+    else
+      if epoch, do: see_epoch({nil, actor}, epoch)
+      fun.()
+    end
+  end
+
   @impl true
-  def info({_, actor} = t),
-    do: {:ok, %{"last_seq" => length(log(t)), "acp_session_id" => session_id(actor)}}
+  def info({_, actor} = t) do
+    fenced(t, fn ->
+      {:ok, %{"last_seq" => length(log(t)), "acp_session_id" => session_id(actor)}}
+    end)
+  end
 
   defp session_id(actor), do: Agent.get(__MODULE__, &get_in(&1, [:session_ids, actor]))
 
@@ -130,7 +155,9 @@ defmodule Bree.FakeRunner do
   def unreachable(n), do: Agent.update(__MODULE__, &Map.put(&1, :unreachable, n))
 
   @impl true
-  def put_session({_, actor}, body) do
+  def put_session(t, body), do: fenced(t, fn -> do_put_session(t, body) end)
+
+  defp do_put_session({_, actor}, body) do
     if take_unreachable() do
       {:error, %{status: 503, error: "unavailable", message: "put /v1/session returned 503"}}
     else
@@ -145,7 +172,9 @@ defmodule Bree.FakeRunner do
   end
 
   @impl true
-  def put_git({_, actor}, identity) do
+  def put_git(t, identity), do: fenced(t, fn -> do_put_git(t, identity) end)
+
+  defp do_put_git({_, actor}, identity) do
     Agent.update(
       __MODULE__,
       &Map.update(&1, :git, %{actor => identity}, fn g -> Map.put(g, actor, identity) end)
@@ -155,7 +184,9 @@ defmodule Bree.FakeRunner do
   end
 
   @impl true
-  def send_acp({_, actor} = t, message) do
+  def send_acp(t, message), do: fenced(t, fn -> do_send_acp(t, message) end)
+
+  defp do_send_acp({_, actor} = t, message) do
     message = Jason.decode!(Jason.encode!(message))
 
     cond do
@@ -325,10 +356,12 @@ defmodule Bree.FakeRunner do
   def exec(_t, _body), do: {:ok, %{"exit_code" => 0, "output" => "", "seconds" => 0}}
 
   @impl true
-  def stream_log({_, actor}, after_seq, _wait, fun) do
-    for e <- Agent.get(__MODULE__, &Map.get(&1, actor, [])), e["seq"] > after_seq, do: fun.(e)
-    Process.sleep(10)
-    :ok
+  def stream_log({_, actor} = t, after_seq, _wait, fun) do
+    fenced(t, fn ->
+      for e <- Agent.get(__MODULE__, &Map.get(&1, actor, [])), e["seq"] > after_seq, do: fun.(e)
+      Process.sleep(10)
+      :ok
+    end)
   end
 
   defp append(actor, events) do

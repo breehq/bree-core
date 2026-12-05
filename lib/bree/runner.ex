@@ -33,6 +33,17 @@ defmodule Bree.Runner do
 
   defp impl, do: Application.fetch_env!(:bree, __MODULE__)[:impl]
 
+  @doc """
+  Makes the calling process's requests carry `epoch`, the epoch of the claim
+  on the agent whose sandbox they go to (ADR 0028). A runner refuses requests
+  with an epoch lower than the highest it has seen, and, once it has seen
+  one, requests without.
+  """
+  def put_epoch(epoch), do: Process.put(:bree_runner_epoch, epoch)
+
+  @doc "The epoch the calling process's requests carry, or nil."
+  def epoch, do: Process.get(:bree_runner_epoch)
+
   def info(t), do: impl().info(t)
   def put_session(t, body), do: impl().put_session(t, body)
   def send_acp(t, message), do: impl().send_acp(t, message)

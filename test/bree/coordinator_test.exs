@@ -615,6 +615,128 @@ defmodule Bree.CoordinatorTest do
     end
   end
 
+  describe "ownership (ADR 0028)" do
+    # Another core node's incarnation, whose last heartbeat was `age_s` ago.
+    defp instance(age_s) do
+      id = Ecto.UUID.generate()
+
+      Bree.Repo.Postgres.query!(
+        """
+        INSERT INTO core_instances (id, node, version, started_at, heartbeat_at)
+        VALUES ($1, 'other@host', '0', now(), now() - make_interval(secs => $2))
+        """,
+        [Ecto.UUID.dump!(id), age_s]
+      )
+
+      id
+    end
+
+    # Makes `instance_id` the agent's owner, at a new epoch, as its acquiring the claim would.
+    defp give(agent, instance_id) do
+      %{rows: [[epoch]]} =
+        Repo.query!(
+          """
+          INSERT INTO coordinator_claims AS c (kind, key, org_id, instance_id, epoch, inserted_at, updated_at)
+          VALUES ('agent', $1, $2, $3, nextval('coordinator_epochs'), now(), now())
+          ON CONFLICT (kind, key) DO UPDATE SET instance_id = EXCLUDED.instance_id, epoch = EXCLUDED.epoch
+          RETURNING epoch
+          """,
+          [agent.id, Ecto.UUID.dump!(agent.org_id), Ecto.UUID.dump!(instance_id)]
+        )
+
+      epoch
+    end
+
+    defp idle(front) do
+      wait_until(fn -> Bree.Agents.Server.whereis(front.id) == nil end)
+    end
+
+    test "an agent's owner sends its epoch, and gives the agent up when it stops", ctx do
+      {front, _} = front(ctx)
+      target = {ctx.org.atespace, front.actor_name}
+      epoch = Bree.Claims.epoch("agent", front.id)
+      assert Bree.FakeRunner.epoch(target) == epoch
+      idle(front)
+      assert Bree.Claims.owner_node("agent", front.id) == nil
+
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, m} = Conversations.say(ctx.scope, conv, "again")
+      assert_run(m, "completed")
+      assert Bree.FakeRunner.epoch(target) > epoch
+      stop_servers()
+    end
+
+    test "an agent another live instance owns isn't started here; its owner is told", ctx do
+      {front, _} = front(ctx)
+      idle(front)
+      give(front, instance(1))
+      Phoenix.PubSub.subscribe(Bree.PubSub, "agent-server:" <> front.id)
+
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, m} = Conversations.say(ctx.scope, conv, "for the other node")
+      assert_receive :kick
+      Bree.Agents.Sweeper.sweep()
+      assert Bree.Agents.Server.whereis(front.id) == nil
+      assert Repo.reload(m).status == "queued"
+    end
+
+    test "an agent whose owner is no longer live is taken over, by the sweeper too", ctx do
+      {front, _} = front(ctx)
+      idle(front)
+      stale = give(front, instance(60))
+
+      {:ok, m} =
+        %Message{
+          org_id: front.org_id,
+          conversation_id: front.conversation_id,
+          agent_id: front.id,
+          principal_id: ctx.ada.id,
+          source: "human",
+          status: "queued"
+        }
+        |> Message.changeset(%{body: "found by the sweeper"})
+        |> Repo.insert()
+
+      Bree.Agents.Sweeper.sweep()
+      assert_run(m, "completed")
+      assert Bree.FakeRunner.epoch({ctx.org.atespace, front.actor_name}) > stale
+      stop_servers()
+    end
+
+    @tag :capture_log
+    test "a server whose agent was taken over changes nothing more, and doesn't come back", ctx do
+      {front, _} = front(ctx)
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
+      wait_until(fn -> Repo.reload(held).status == "inserted" end)
+      target = {ctx.org.atespace, front.actor_name}
+      wait_until(fn -> Agents.cursor(front.id) == length(Bree.FakeRunner.log(target)) end)
+      server = Bree.Agents.Server.whereis(front.id)
+      ref = Process.monitor(server)
+      cursor = Agents.cursor(front.id)
+
+      # Another instance takes the agent, and its requests reach the runner.
+      epoch = give(front, instance(1))
+      Bree.FakeRunner.see_epoch(target, epoch)
+
+      {:ok, late} = Conversations.say(ctx.scope, conv, "too late for the old owner")
+      assert_receive {:DOWN, ^ref, :process, ^server, _}, 2_000
+      Process.sleep(100)
+
+      assert Bree.Agents.Server.whereis(front.id) == nil
+      assert Repo.reload(late).status == "queued"
+      assert Agents.cursor(front.id) == cursor
+      assert %Run{status: "running"} = Repo.get!(Run, Repo.reload(held).run_id)
+      refute "too late for the old owner" in prompts_text(ctx, front)
+    end
+
+    defp prompts_text(ctx, front) do
+      {ctx.org.atespace, front.actor_name}
+      |> Bree.FakeRunner.prompts()
+      |> Enum.map(&String.replace(&1, ~r/^From \w+:\n\n/, ""))
+    end
+  end
+
   # A conversation whose front agent has answered once.
   defp front(ctx) do
     {:ok, conv} = Conversations.create(ctx.scope)

@@ -5,13 +5,16 @@ defmodule Bree.Agents.Server do
   tracks runs from the agent's state, answers the harness's requests from
   policy, and suspends the actor once the agent has nothing to do.
 
-  Started on demand and stops after suspending; `Bree.Agents.Sweeper` restarts any
-  agent that has work but no server.
+  An agent has one server among all core nodes: the one on the instance that
+  holds its claim (ADR 0028). It's started on demand, wherever nobody live
+  holds the claim, and stops after suspending; `Bree.Agents.Sweeper` starts
+  one for any agent that has work and no live owner. Other nodes reach it
+  with a broadcast, which is only a hint: the work is in the database.
   """
   use GenServer, restart: :transient
   require Logger
 
-  alias Bree.{Agents, Audit, Policy, Repo, Runner, Substrate}
+  alias Bree.{Agents, Audit, Claims, Policy, Repo, Runner, Substrate}
   alias Bree.Accounts.{Organization, Principal}
   alias Bree.Agents.{Instructions, Provisioner}
 
@@ -31,16 +34,45 @@ defmodule Bree.Agents.Server do
 
   defp via(agent_id), do: {:via, Registry, {@registry, agent_id}}
 
-  @doc "Makes sure the agent's server runs and looks for queued work."
-  def kick(%{id: _, org_id: _} = agent) do
+  @doc "Tells the agent's server, wherever it runs, to look for queued work, starting one here if nobody owns the agent."
+  def kick(%{id: agent_id, org_id: _} = agent) do
     Repo.after_commit(fn ->
-      with {:ok, pid} <- ensure_started(agent), do: GenServer.cast(pid, :kick)
+      Phoenix.PubSub.broadcast(Bree.PubSub, topic(agent_id), :kick)
+      if whereis(agent_id) == nil, do: ensure_started(agent)
     end)
   end
 
   @doc "Stops the agent's work in progress with ACP `session/cancel`."
-  def stop(%{id: _, org_id: _} = agent) do
-    with {:ok, pid} <- ensure_started(agent), do: GenServer.call(pid, :stop, 60_000)
+  def stop(%{id: agent_id, org_id: _} = agent) do
+    case whereis(agent_id) || ensure_started(agent) do
+      pid when is_pid(pid) -> GenServer.call(pid, :stop, 60_000)
+      {:ok, pid} -> GenServer.call(pid, :stop, 60_000)
+      :elsewhere -> stop_elsewhere(agent)
+      {:error, reason} -> {:error, "the agent's coordinator couldn't start: #{inspect(reason)}"}
+    end
+  end
+
+  @doc false
+  def stop_here(%{id: agent_id}) do
+    case whereis(agent_id) do
+      nil -> {:error, "the agent's coordinator has moved"}
+      pid -> GenServer.call(pid, :stop, 60_000)
+    end
+  end
+
+  defp stop_elsewhere(agent) do
+    case Claims.owner_node("agent", agent.id) do
+      nil ->
+        {:error, "the agent's coordinator is changing nodes; try again"}
+
+      node ->
+        try do
+          :erpc.call(node, __MODULE__, :stop_here, [agent], 60_000)
+        catch
+          _, reason ->
+            {:error, "the agent's coordinator on #{node} can't be reached: #{inspect(reason)}"}
+        end
+    end
   end
 
   def whereis(agent_id) do
@@ -50,10 +82,14 @@ defmodule Bree.Agents.Server do
     end
   end
 
+  defp topic(agent_id), do: "agent-server:" <> agent_id
+
+  # `:elsewhere` when a live instance other than this one owns the agent.
   defp ensure_started(%{id: agent_id, org_id: org_id}) do
     case DynamicSupervisor.start_child(@supervisor, {__MODULE__, {org_id, agent_id}}) do
       {:ok, pid} -> {:ok, pid}
       {:error, {:already_started, pid}} -> {:ok, pid}
+      :ignore -> :elsewhere
       {:error, reason} -> {:error, reason}
     end
   end
@@ -65,18 +101,31 @@ defmodule Bree.Agents.Server do
     Process.flag(:trap_exit, true)
     Repo.put_org(org_id)
 
-    {:ok,
-     %{
-       agent_id: agent_id,
-       agent: nil,
-       org: nil,
-       run: nil,
-       restarted: false,
-       follower: nil,
-       idle: nil,
-       unreachable_since: nil,
-       failed_at: nil
-     }, {:continue, :boot}}
+    case Claims.acquire("agent", agent_id, org_id) do
+      {:ok, claim} ->
+        Claims.hold(claim)
+        Runner.put_epoch(claim.epoch)
+        Phoenix.PubSub.subscribe(Bree.PubSub, topic(agent_id))
+        {:ok, state(agent_id, claim), {:continue, :boot}}
+
+      :taken ->
+        :ignore
+    end
+  end
+
+  defp state(agent_id, claim) do
+    %{
+      agent_id: agent_id,
+      claim: claim,
+      agent: nil,
+      org: nil,
+      run: nil,
+      restarted: false,
+      follower: nil,
+      idle: nil,
+      unreachable_since: nil,
+      failed_at: nil
+    }
   end
 
   @impl true
@@ -130,12 +179,26 @@ defmodule Bree.Agents.Server do
     end
   end
 
+  # The runner has seen a later owner: this server's claim is gone.
+  def handle_info({:EXIT, pid, :deposed}, %{follower: pid} = state) do
+    Logger.warning("the runner of #{state.agent.actor_name} has a later owner; stopping")
+    {:stop, :normal, %{state | follower: nil}}
+  end
+
   def handle_info({:EXIT, pid, reason}, %{follower: pid} = state) do
     Logger.warning("log follower for #{state.agent.actor_name} exited: #{inspect(reason)}")
     {:noreply, follow(%{state | follower: nil})}
   end
 
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
+
+  # Whoever needs the agent next can take it at once.
+  @impl true
+  def terminate(_reason, _state) do
+    for claim <- Claims.held(), do: Claims.release(claim)
+  catch
+    _, _ -> :ok
+  end
 
   ## Provisioning
 
@@ -696,7 +759,15 @@ defmodule Bree.Agents.Server do
     server = self()
     target = target(state)
     cursor = max(Repo.get!(Agents.Agent, state.agent.id).event_cursor - state.agent.seq_offset, 0)
-    %{state | follower: spawn_link(fn -> follow_loop(server, target, cursor) end)}
+    epoch = state.claim.epoch
+
+    follower =
+      spawn_link(fn ->
+        Runner.put_epoch(epoch)
+        follow_loop(server, target, cursor)
+      end)
+
+    %{state | follower: follower}
   end
 
   defp follow(state), do: state
@@ -710,9 +781,16 @@ defmodule Bree.Agents.Server do
         send(server, {:runner_event, event})
       end)
 
-    with {:error, e} <- result do
-      Logger.warning("following #{elem(target, 1)}: #{e.message}")
-      Process.sleep(1_000)
+    case result do
+      {:error, %{error: "stale_owner"}} ->
+        exit(:deposed)
+
+      {:error, e} ->
+        Logger.warning("following #{elem(target, 1)}: #{e.message}")
+        Process.sleep(1_000)
+
+      _ ->
+        :ok
     end
 
     follow_loop(server, target, Process.get(:cursor))

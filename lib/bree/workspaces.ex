@@ -16,9 +16,14 @@ defmodule Bree.Workspaces do
   @definitions ".bree/environments"
   @wake_deadline_ms 120_000
 
-  @doc "The sandbox an agent runs in."
-  def target(%{actor_name: actor, org_id: org_id}),
-    do: {Repo.get!(Organization, org_id).atespace, actor}
+  @doc """
+  The sandbox an agent runs in. The caller's requests to it carry the epoch of
+  the agent's owner, which its runner asks of everyone once it has seen one.
+  """
+  def target(%{id: agent_id, actor_name: actor, org_id: org_id}) do
+    Runner.put_epoch(Bree.Claims.epoch("agent", agent_id))
+    {Repo.get!(Organization, org_id).atespace, actor}
+  end
 
   @doc "What the workspace's `.bree/environments/` holds: `%{name => text}`."
   def definitions(%Task{} = task) do

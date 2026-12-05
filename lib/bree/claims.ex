@@ -141,15 +141,15 @@ defmodule Bree.Claims do
     )
   end
 
-  @doc "The keys of `kind` whose claims a live instance holds, across organizations: for sweeps."
-  def owned(kind) do
+  @doc "The keys of `kind` that a live instance other than this one owns, across organizations: for sweeps."
+  def owned_elsewhere(kind) do
     Repo.system(fn ->
       Repo.all(
         from c in Claim,
           join: i in "core_instances",
           as: :i,
           on: i.id == c.instance_id,
-          where: c.kind == ^kind,
+          where: c.kind == ^kind and c.instance_id != ^Instance.id(),
           where: ^live(),
           select: c.key
       )
