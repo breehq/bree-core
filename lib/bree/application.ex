@@ -9,15 +9,12 @@ defmodule Bree.Application do
   def start(_type, _args) do
     Logger.add_handlers(:bree)
 
-    children =
+    # Everything after Bree.SingleNode runs only while this node holds its
+    # lock, and stops with it.
+    single_node =
       [
-        BreeWeb.Telemetry,
-        Bree.Repo.Postgres,
-        Bree.Repo.Guard,
+        Bree.SingleNode,
         Bree.Auth.SetupCodes,
-        {Phoenix.PubSub, name: Bree.PubSub},
-        Bree.Substrate,
-        Bree.ActorAuth,
         Bree.Runtimes.Supervisor,
         Bree.Agents.Supervisor,
         {Task.Supervisor, name: Bree.Builds.Supervisor},
@@ -27,6 +24,20 @@ defmodule Bree.Application do
         Bree.Slack.Supervisor,
         BreeWeb.Endpoint
       ] ++ webhook_listener()
+
+    children = [
+      BreeWeb.Telemetry,
+      Bree.Repo.Postgres,
+      Bree.Repo.Guard,
+      {Phoenix.PubSub, name: Bree.PubSub},
+      Bree.Substrate,
+      Bree.ActorAuth,
+      %{
+        id: :single_node,
+        type: :supervisor,
+        start: {Supervisor, :start_link, [single_node, [strategy: :rest_for_one]]}
+      }
+    ]
 
     # See https://elixir.hexdocs.pm/Supervisor.html
     # for other strategies and supported options
