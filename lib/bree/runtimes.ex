@@ -7,14 +7,16 @@ defmodule Bree.Runtimes do
   import Ecto.Query
   alias Bree.Repo
   alias Bree.Accounts.Organization
-  alias Bree.Runtimes.{Provisioner, Runtime, Spec}
+  alias Bree.Jobs
+  alias Bree.Jobs.ProvisionRuntime
+  alias Bree.Runtimes.{Runtime, Spec}
 
   @doc "The organization's runtime, or nil."
   def get(org_id), do: Repo.with_org(org_id, fn -> Repo.get(Runtime, org_id) end)
 
   @doc """
-  Makes sure the organization's runtime is built from the current spec, starting
-  a provisioner if it isn't. Safe to call repeatedly.
+  Makes sure the organization's runtime is built from the current spec,
+  enqueueing its provisioning if it isn't. Safe to call repeatedly.
   """
   def ensure(%Organization{} = org) do
     runtime =
@@ -25,9 +27,8 @@ defmodule Bree.Runtimes do
 
     case Spec.current() do
       {:ok, spec} ->
-        if runtime.spec_digest != spec.digest and autostart?(),
-          do:
-            Provisioner.start(%{org: org, owner: __MODULE__, id: org.id, label: "front runtime"})
+        if runtime.spec_digest != spec.digest,
+          do: Jobs.enqueue(ProvisionRuntime.for(org, spec.digest))
 
         {:ok, runtime}
 
@@ -36,10 +37,6 @@ defmodule Bree.Runtimes do
         {:error, error}
     end
   end
-
-  @doc false
-  # Off in tests, which drive the provisioner themselves.
-  def autostart?, do: Application.get_env(:bree, __MODULE__)[:autostart] != false
 
   @doc "Retries a failed runtime."
   def retry(%Organization{} = org) do
@@ -96,7 +93,19 @@ defmodule Bree.Runtimes do
     end)
   end
 
-  @doc "Organizations whose runtime is missing, unfinished or behind the spec. For the sweeper."
+  @doc "Provisions organizations' runtimes that are missing, unfinished, or built from an older spec."
+  def sweep do
+    case Spec.current() do
+      {:ok, spec} ->
+        for org <- needing_work(spec.digest), do: ensure(org)
+        :ok
+
+      {:error, error} ->
+        {:error, "can't provision runtimes: #{error}"}
+    end
+  end
+
+  @doc "Organizations whose runtime is missing, unfinished or behind the spec."
   def needing_work(digest) do
     Repo.system(fn ->
       Repo.all(

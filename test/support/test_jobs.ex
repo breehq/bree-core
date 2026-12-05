@@ -19,6 +19,8 @@ defmodule Bree.TestJobs do
 
   @impl true
   def init(nil) do
+    # Stopping waits for the job that's running: its database call isn't cut off.
+    Process.flag(:trap_exit, true)
     Process.send_after(self(), :drain, @every_ms)
     {:ok, nil}
   end

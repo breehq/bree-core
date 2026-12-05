@@ -17,7 +17,6 @@ defmodule Bree.Application do
         Bree.SingleNode,
         {Oban, Application.fetch_env!(:bree, Oban)},
         Bree.Auth.SetupCodes,
-        Bree.Runtimes.Supervisor,
         Bree.Agents.Supervisor,
         {Task.Supervisor, name: Bree.Builds.Supervisor},
         {Registry, keys: :unique, name: Bree.Builds.Runs},

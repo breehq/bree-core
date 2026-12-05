@@ -72,15 +72,13 @@ config :bree, recheck_ms: 50
 
 # Jobs are enqueued and not run; tests run them (Bree.TestJobs).
 config :bree, Oban, testing: :manual
-config :bree, Bree.Runtimes.Sweeper, enabled: false
 
 config :bree, Bree.Runtimes,
   spec_file: Path.expand("../test/support/sandbox-spec.json", __DIR__),
-  autostart: false,
-  poll_ms: 10
+  poll_ms: 10,
+  poll_s: 0
 
 config :bree, Bree.GitProviders.GitHub,
   req_options: [plug: {Req.Test, Bree.GitProviders.GitHub.App}]
 
 config :bree, Bree.Slack.API, req_options: [plug: {Req.Test, Bree.Slack.API}]
-config :bree, Bree.Slack.Sweeper, enabled: false

@@ -23,7 +23,12 @@ config :bree, Oban,
   plugins: [
     {Oban.Plugins.Pruner, max_age: 7 * 86_400},
     {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)},
-    {Oban.Plugins.Cron, crontab: [{"* * * * *", Bree.Jobs.Sweep, args: %{what: "builds"}}]}
+    {Oban.Plugins.Cron,
+     crontab:
+       for(
+         what <- ~w(builds runtimes slack),
+         do: {"* * * * *", Bree.Jobs.Sweep, args: %{what: what}}
+       )}
   ]
 
 config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC

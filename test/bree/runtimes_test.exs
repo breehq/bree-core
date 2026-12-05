@@ -1,9 +1,11 @@
 defmodule Bree.RuntimesTest do
   use Bree.DataCase, async: false
+  use Oban.Testing, repo: Bree.Repo.Postgres
 
   import Mox
   alias Bree.{Repo, Runtimes}
-  alias Bree.Runtimes.{Provisioner, Runtime, Spec}
+  alias Bree.Jobs.ProvisionRuntime
+  alias Bree.Runtimes.{Runtime, Spec}
 
   setup :set_mox_global
 
@@ -17,12 +19,12 @@ defmodule Bree.RuntimesTest do
     %{org: org, spec: spec}
   end
 
+  # Runs the organization's provisioning job until it's done with it.
   defp provision(org) do
-    {:ok, pid} =
-      Provisioner.start(%{org: org, owner: Runtimes, id: org.id, label: "front runtime"})
-
-    ref = Process.monitor(pid)
-    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
+    Runtimes.ensure(org)
+    assert_enqueued(worker: ProvisionRuntime, args: %{org_id: org.id})
+    for _ <- 1..5, do: Bree.TestJobs.drain()
+    refute_enqueued(worker: ProvisionRuntime)
     Runtimes.get(org.id)
   end
 
@@ -99,6 +101,42 @@ defmodule Bree.RuntimesTest do
 
     assert %Runtime{status: "ready", template: "sandbox-old", error: "down"} = provision(org)
     assert {:ok, "sandbox-old"} = Runtimes.for_agent(org)
+  end
+
+  test "a provisioning job that stopped before it made the template makes it", %{
+    org: org,
+    spec: spec
+  } do
+    test = self()
+
+    expect(Bree.SubstrateMock, :get_actor_template, fn _, _ ->
+      {:error, Bree.Substrate.Error.new(:not_found, "no such template")}
+    end)
+
+    expect(Bree.SubstrateMock, :create_atespace, fn _ -> {:ok, :ok} end)
+
+    expect(Bree.SubstrateMock, :create_actor_template, fn _, name, _ ->
+      send(test, {:template, name})
+      {:ok, :ok}
+    end)
+
+    expect(Bree.SubstrateMock, :get_actor_template, fn _, _ ->
+      {:ok, %{golden_tag: "golden", error: nil}}
+    end)
+
+    Runtimes.ensure(org)
+    args = %{org_id: org.id, digest: spec.digest}
+    assert :ok = perform_job(ProvisionRuntime, args, attempt: 2, queue: :provisioning)
+    assert_received {:template, _}
+    assert %Runtime{status: "ready"} = Runtimes.get(org.id)
+  end
+
+  test "the sweep provisions runtimes behind the spec, one job each", %{org: org, spec: spec} do
+    assert :ok = perform_job(Bree.Jobs.Sweep, %{what: "runtimes"}, queue: :sweeps)
+    assert :ok = perform_job(Bree.Jobs.Sweep, %{what: "runtimes"}, queue: :sweeps)
+
+    assert [_] =
+             all_enqueued(worker: ProvisionRuntime, args: %{org_id: org.id, digest: spec.digest})
   end
 
   test "an unreadable spec fails the runtime loudly", %{org: org} do
