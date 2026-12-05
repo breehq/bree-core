@@ -14,8 +14,7 @@ defmodule Bree.Slack.Supervisor do
     children =
       [
         {Registry, keys: :unique, name: Bree.Slack.Registry},
-        {DynamicSupervisor, name: Bree.Slack.ThreadSupervisor, strategy: :one_for_one},
-        {Task.Supervisor, name: Bree.Slack.TaskSupervisor}
+        {DynamicSupervisor, name: Bree.Slack.ThreadSupervisor, strategy: :one_for_one}
       ] ++ sweeper
 
     Supervisor.init(children, strategy: :one_for_one)

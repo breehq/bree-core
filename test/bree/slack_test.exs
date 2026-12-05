@@ -635,28 +635,43 @@ defmodule Bree.SlackTest do
     assert long =~ "```\n\n_(cut short"
   end
 
-  test "a button is checked for the person who pressed it" do
-    press = fn user, task_id ->
+  test "a button press is owed once, and checked for the person who pressed it" do
+    press = fn user, task_id, at ->
       payload = %{
         type: "block_actions",
         team: %{id: @team},
         user: %{id: user},
+        channel: %{id: "C1"},
+        message: %{thread_ts: "900.1"},
         response_url: "https://hooks.slack.com/actions/T/1/x",
-        actions: [%{action_id: "task_stop", value: task_id}]
+        actions: [%{action_id: "task_stop", value: task_id, action_ts: at}]
       }
 
       assert :ok =
                Bree.Slack.Interactions.receive(URI.encode_query(payload: Jason.encode!(payload)))
     end
 
-    press.("UBOB", Ecto.UUID.generate())
+    gone = Ecto.UUID.generate()
+    press.("UBOB", gone, "1.1")
+    press.("UBOB", gone, "1.1")
+    press.("UADA", gone, "1.2")
 
-    assert_receive {:slack, "x",
-                    %{"response_type" => "ephemeral", "text" => "Link your Slack account" <> _}},
-                   2_000
+    jobs = Repo.system(fn -> Repo.all(Oban.Job) end)
+    assert length(jobs) == 2
+    refute Enum.any?(jobs, &(inspect(&1.args) =~ "hooks.slack.com"))
 
-    press.("UADA", Ecto.UUID.generate())
-    assert_receive {:slack, "x", %{"text" => "That task is gone."}}, 2_000
+    Bree.TestJobs.drain()
+
+    assert_received {:slack, "chat.postEphemeral",
+                     %{
+                       "user" => "UBOB",
+                       "channel" => "C1",
+                       "thread_ts" => "900.1",
+                       "text" => "Link your Slack account" <> _
+                     }}
+
+    assert_received {:slack, "chat.postEphemeral",
+                     %{"user" => "UADA", "text" => "That task is gone."}}
   end
 
   test "a task's status message has buttons only while they mean something" do
