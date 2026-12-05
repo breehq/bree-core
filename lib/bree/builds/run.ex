@@ -42,9 +42,14 @@ defmodule Bree.Builds.Run do
     if build.key,
       do: Substrate.delete_actor(org.atespace, "warm-" <> binary_part(build.key, 0, 12))
 
-    build = Builds.mark_failed(build, "the build was cancelled")
-    emit(build, %{event: "failed", error: build.error})
-    build
+    case Builds.mark_failed(build, "the build was cancelled") do
+      {:ok, build} ->
+        emit(build, %{event: "failed", error: build.error})
+        build
+
+      :stopped ->
+        Builds.get(org.id, build.id)
+    end
   end
 
   @doc false
@@ -79,8 +84,12 @@ defmodule Bree.Builds.Run do
 
       {:error, build, message} ->
         Logger.warning("build failed: #{message}")
-        build = Builds.mark_failed(build, message)
-        emit(build, %{event: "failed", message: message})
+
+        with {:ok, build} <- Builds.mark_failed(build, message),
+             do: emit(build, %{event: "failed", message: message})
+
+      :stopped ->
+        Logger.info("the build ended while it ran; stopping")
     end
 
     Builds.follow_branch(Builds.get(build.org_id, build.id))
@@ -88,9 +97,9 @@ defmodule Bree.Builds.Run do
 
   defp steps(org, build) do
     with {:ok, build} <- image(org, build),
-         {:ok, spec} <- base_spec(build) do
-      key = key(build, spec)
-      build = Builds.update!(build, key: key)
+         {:ok, spec} <- base_spec(build),
+         key = key(build, spec),
+         {:ok, build} <- Builds.advance(build, key: key) do
       warm_once(org, build, spec, key)
     end
   end
@@ -101,14 +110,15 @@ defmodule Bree.Builds.Run do
     case Builds.ready_with_key(org.id, key) do
       %Build{template: template, warm_tag: tag} ->
         emit(build, %{event: "reused", template: template, warm_tag: tag})
-        {:ok, Builds.mark_ready(build, template: template, warm_tag: tag)}
+        Builds.mark_ready(build, template: template, warm_tag: tag)
 
       nil ->
         case Registry.register(Bree.Builds.Warming, {org.id, key}, build.id) do
           {:ok, _} ->
-            build = Builds.update!(build, status: "warming")
-            emit(build, %{event: "warming"})
-            warm(org, build, spec, key)
+            with {:ok, build} <- Builds.advance(build, status: "warming") do
+              emit(build, %{event: "warming"})
+              warm(org, build, spec, key)
+            end
 
           {:error, {:already_registered, other}} ->
             Logger.info("waiting for another build of the same image and runtime to warm")
@@ -152,10 +162,10 @@ defmodule Bree.Builds.Run do
 
     case Builder.build(org.id, request, &builder_event(build, &1)) do
       {:ok, %{"event" => "built", "image" => image, "runtime" => runtime}} ->
-        {:ok, Builds.update!(build, image: image, runtime: runtime, steps: steps_of(build.id))}
+        Builds.advance(build, image: image, runtime: runtime)
 
       {:ok, %{"event" => "failed", "message" => message}} ->
-        {:error, Builds.update!(build, steps: steps_of(build.id)), message}
+        {:error, build, message}
 
       {:error, %{body: %{"problems" => problems}} = e} ->
         {:error, build, e.message <> ": " <> Enum.map_join(problems, "; ", &problem/1)}
@@ -168,10 +178,8 @@ defmodule Bree.Builds.Run do
   defp problem(%{"path" => p, "message" => m}) when p not in [nil, ""], do: "#{p}: #{m}"
   defp problem(%{"message" => m}), do: m
 
-  # Step results are kept in the process until the image is built.
   defp builder_event(build, %{"event" => "step", "step" => step} = e) do
-    steps = Process.get({:steps, build.id}, %{})
-    Process.put({:steps, build.id}, Map.put(steps, step, Map.take(e, ["status", "seconds"])))
+    Builds.put_step(build, step, Map.take(e, ["status", "seconds"]))
     emit(build, e)
   end
 
@@ -194,8 +202,6 @@ defmodule Bree.Builds.Run do
   end
 
   defp builder_event(_build, _e), do: :ok
-
-  defp steps_of(build_id), do: Process.get({:steps, build_id}, %{})
 
   defp base_spec(build) do
     case Spec.current() do
@@ -232,7 +238,7 @@ defmodule Bree.Builds.Run do
          :ok <- golden(build, atespace, template) do
       case warm_stage_of(build.runtime) do
         nil ->
-          {:ok, Builds.mark_ready(build, template: template, warm_tag: nil)}
+          Builds.mark_ready(build, template: template, warm_tag: nil)
 
         warm ->
           actor = "warm-" <> binary_part(key, 0, 12)
@@ -323,7 +329,7 @@ defmodule Bree.Builds.Run do
          {:ok, _} <- substrate(build, Substrate.suspend_actor(atespace, actor, :sync)),
          {:ok, :ok} <- substrate(build, Substrate.create_tag(atespace, tag, actor)),
          :ok <- tag_ready(build, atespace, tag, now_ms() + @golden_deadline_ms) do
-      {:ok, Builds.mark_ready(build, template: template, warm_tag: tag)}
+      Builds.mark_ready(build, template: template, warm_tag: tag)
     end
   end
 

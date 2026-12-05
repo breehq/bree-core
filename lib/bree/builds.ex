@@ -427,45 +427,64 @@ defmodule Bree.Builds do
     end)
   end
 
+  @running ["building", "warming"]
+
   @doc false
-  def update!(%Build{} = build, changes) do
-    Repo.with_org(build.org_id, fn ->
-      build |> Ecto.Changeset.change(changes) |> Repo.update!()
+  # Changes a build that's still running. `:stopped` when it has ended since,
+  # as a cancelled one has: whoever was running it stops there.
+  def advance(%Build{id: id, org_id: org_id}, changes) do
+    Repo.with_org(org_id, fn ->
+      query = from b in Build, where: b.id == ^id and b.status in @running, select: b
+
+      case Repo.update_all(query, set: Keyword.put(changes, :updated_at, now())) do
+        {1, [build]} -> {:ok, build}
+        {0, _} -> :stopped
+      end
     end)
   end
 
   @doc false
+  def put_step(%Build{id: id, org_id: org_id}, step, result) do
+    Repo.with_org(org_id, fn ->
+      Repo.update_all(
+        from(b in Build,
+          where: b.id == ^id and b.status in @running,
+          update: [set: [steps: fragment("? || ?", b.steps, type(^%{step => result}, :map))]]
+        ),
+        []
+      )
+    end)
+
+    :ok
+  end
+
+  @doc false
   def mark_ready(%Build{} = build, changes) do
-    build =
-      Repo.with_org(build.org_id, fn ->
-        build
-        |> Ecto.Changeset.change(
-          Keyword.merge(changes, status: "ready", error: nil, finished_at: now())
-        )
-        |> Repo.update!()
-      end)
+    changes = Keyword.merge(changes, status: "ready", error: nil, finished_at: now())
 
-    Audit.record!(build.org_id, "build.ready",
-      principal_id: build.principal_id,
-      subject: build,
-      data: %{template: build.template, warm_tag: build.warm_tag, image: build.image}
-    )
+    with {:ok, build} <- advance(build, changes) do
+      Audit.record!(build.org_id, "build.ready",
+        principal_id: build.principal_id,
+        subject: build,
+        data: %{template: build.template, warm_tag: build.warm_tag, image: build.image}
+      )
 
-    build
+      {:ok, build}
+    end
   end
 
   @doc false
   def mark_failed(%Build{} = build, error) do
-    build = update!(build, status: "failed", error: error, finished_at: now())
+    with {:ok, build} <- advance(build, status: "failed", error: error, finished_at: now()) do
+      Audit.record!(build.org_id, "build.failed",
+        principal_id: build.principal_id,
+        subject: build,
+        outcome: "error",
+        data: %{error: error}
+      )
 
-    Audit.record!(build.org_id, "build.failed",
-      principal_id: build.principal_id,
-      subject: build,
-      outcome: "error",
-      data: %{error: error}
-    )
-
-    build
+      {:ok, build}
+    end
   end
 
   @doc """

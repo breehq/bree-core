@@ -382,6 +382,53 @@ defmodule Bree.BuildsTest do
     assert cancelled.principal_id == ctx.owner.principal.id
   end
 
+  test "a build that was cancelled while it ran can't become ready", ctx do
+    substrate_ok()
+    stub(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+
+    # Cancelled where its run isn't: nothing stops the run but the build's status.
+    test = self()
+
+    stub(Bree.BuilderMock, :build, fn _org, request, _fun ->
+      build = Builds.get(ctx.org.id, request.build)
+      {:ok, _} = Builds.mark_failed(build, "the build was cancelled")
+      send(test, {:run, self()})
+      {:ok, %{"event" => "built", "image" => "img@sha256:7", "runtime" => @image_runtime}}
+    end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert_receive {:run, run}, 2_000
+    ref = Process.monitor(run)
+    assert_receive {:DOWN, ^ref, :process, ^run, _}, 2_000
+    id = build.id
+    refute_received {:build_event, ^id, %{event: "ready"}}
+
+    assert %Build{status: "failed", error: "the build was cancelled", template: nil} =
+             Builds.get(ctx.org.id, build.id)
+  end
+
+  test "a build's steps are kept as they finish", ctx do
+    test = self()
+
+    stub(Bree.BuilderMock, :build, fn _org, _request, fun ->
+      fun.(%{"event" => "step", "step" => "postgres", "status" => "done", "seconds" => 24.1})
+      send(test, {:stepped, self()})
+
+      receive do
+        :go -> {:ok, %{"event" => "failed", "message" => "stop here"}}
+      end
+    end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert_receive {:stepped, run}, 2_000
+
+    assert %{"postgres" => %{"status" => "done", "seconds" => 24.1}} =
+             Builds.get(ctx.org.id, build.id).steps
+
+    send(run, :go)
+    assert %Build{status: "failed", steps: %{"postgres" => _}} = await(build)
+  end
+
   test "build settings: owners set how long executors stay warm, and builds carry it", ctx do
     assert Builds.settings(ctx.org.id).executor_idle_minutes == nil
 
