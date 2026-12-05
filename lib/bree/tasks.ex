@@ -9,11 +9,12 @@ defmodule Bree.Tasks do
 
   import Ecto.Query
   require Logger
-  alias Bree.{Agents, Audit, Builds, Git, Repo}
+  alias Bree.{Agents, Audit, Builds, Git, Jobs, Repo}
   alias Bree.Git.Repository
   alias Bree.Accounts.Principal
   alias Bree.Agents.{Agent, Run}
   alias Bree.Conversations.Message
+  alias Bree.Jobs.Relay
   alias Bree.Tasks.Task
 
   @relay_text_limit 4_000
@@ -487,6 +488,14 @@ defmodule Bree.Tasks do
         do: task,
         else: set_status(task, if(run.status == "failed", do: "failed", else: "idle"), output)
 
+    Jobs.enqueue(Relay.for_run(task, run))
+    :ok
+  end
+
+  @doc false
+  def relay_run(%Task{} = task, %Run{} = run) do
+    output = run.id |> Agents.run_text() |> tail(@relay_text_limit)
+
     outcome =
       case run.status do
         "failed" -> "failed: #{run.error}"
@@ -568,14 +577,19 @@ defmodule Bree.Tasks do
   def message_failed(%Agent{kind: "task"} = agent, %Message{} = message) do
     task = Repo.get_by!(Task, agent_id: agent.id)
     task = if task.status == "cancelled", do: task, else: set_status(task, "failed")
+    Jobs.enqueue(Relay.for_message(task, message))
+    :ok
+  end
 
+  def message_failed(_agent, _message), do: :ok
+
+  @doc false
+  def relay_failure(%Task{} = task, %Message{} = message) do
     relay(task, [message], "message-failed:" <> message.id, """
     A message to task "#{task.title}" (#{task.id}) didn't reach its agent: #{message.error}
     > #{tail(message.body, 500)}
     """)
   end
-
-  def message_failed(_agent, _message), do: :ok
 
   defp steered(messages) do
     messages
@@ -606,7 +620,8 @@ defmodule Bree.Tasks do
           from a in Agent, where: a.conversation_id == ^conversation_id and a.kind == "front"
         )
 
-      Agents.send_message(front, Repo.get!(Principal, principal_id), body, "core", key: key)
+      {:ok, _} =
+        Agents.send_message(front, Repo.get!(Principal, principal_id), body, "core", key: key)
     end
 
     :ok

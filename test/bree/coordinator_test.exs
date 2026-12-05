@@ -1,5 +1,6 @@
 defmodule Bree.CoordinatorTest do
   use Bree.DataCase, async: false
+  use Oban.Testing, repo: Bree.Repo.Postgres
 
   import Mox
   alias Bree.{Agents, Conversations, Repo, Scope, Tasks}
@@ -12,6 +13,7 @@ defmodule Bree.CoordinatorTest do
   setup do
     Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, {:shared, self()})
     start_supervised!(Bree.FakeRunner)
+    start_supervised!(Bree.TestJobs)
     previous = Application.get_env(:bree, Bree.Runner)
     Application.put_env(:bree, Bree.Runner, impl: Bree.FakeRunner)
     on_exit(fn -> Application.put_env(:bree, Bree.Runner, previous) end)
@@ -500,19 +502,19 @@ defmodule Bree.CoordinatorTest do
     test "a run's end that fails halfway is handled again, in full", ctx do
       {front, tool_ctx} = front(ctx)
 
-      # The first message the core sends anyone fails to insert.
+      # The first time a task goes idle, which is part of handling its run's end, fails.
       for sql <- [
-            "CREATE SEQUENCE failing_relays",
+            "CREATE SEQUENCE failing_idles",
             """
-            CREATE FUNCTION fail_first_relay() RETURNS trigger LANGUAGE plpgsql AS $$
+            CREATE FUNCTION fail_first_idle() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-              IF nextval('failing_relays') = 1 THEN RAISE EXCEPTION 'no relay yet'; END IF;
+              IF nextval('failing_idles') = 1 THEN RAISE EXCEPTION 'not idle yet'; END IF;
               RETURN NEW;
             END $$
             """,
             """
-            CREATE TRIGGER fail_first_relay BEFORE INSERT ON messages
-              FOR EACH ROW WHEN (NEW.source = 'core') EXECUTE FUNCTION fail_first_relay()
+            CREATE TRIGGER fail_first_idle BEFORE UPDATE ON tasks
+              FOR EACH ROW WHEN (NEW.status = 'idle') EXECUTE FUNCTION fail_first_idle()
             """
           ],
           do: Bree.Repo.Postgres.query!(sql)
@@ -565,6 +567,31 @@ defmodule Bree.CoordinatorTest do
       {front, _} = front(ctx)
       Agents.start_run!(front)
       assert_raise Ecto.ConstraintError, fn -> Agents.start_run!(front) end
+      stop_servers()
+    end
+
+    test "a run's end owes its relay, which is tried apart from it", ctx do
+      {front, tool_ctx} = front(ctx)
+      stop_supervised!(Bree.TestJobs)
+
+      {:ok, %{task_id: id}} =
+        StartTask.call(tool_ctx, %{
+          "title" => "Bump deps",
+          "instructions" => "Update mix deps",
+          "repository" => "acme/api"
+        })
+
+      wait_until(fn -> match?({:ok, %{status: "idle"}}, Tasks.get(ctx.org.id, id)) end)
+      {:ok, task} = Tasks.get(ctx.org.id, id)
+      run = Repo.one!(from r in Run, where: r.agent_id == ^task.agent_id)
+      assert run.status == "completed"
+      assert messages(front, "core") == []
+
+      args = %{org_id: ctx.org.id, task_id: task.id, run_id: run.id}
+      assert [job] = all_enqueued(worker: Bree.Jobs.Relay, args: args)
+      assert :ok = perform_job(Bree.Jobs.Relay, job.args)
+      assert [%Message{body: "Task \"Bump deps\"" <> _}] = messages(front, "core")
+      wait_until(fn -> not Agents.busy?(front.id) end)
       stop_servers()
     end
 
