@@ -145,6 +145,39 @@ defmodule Bree.GitTest do
 
       assert {:error, :not_linked} = UserTokens.access(ada.id, GitHub)
     end
+
+    test "two requests for an expired token refresh it once", %{ada: ada} do
+      :ok =
+        UserTokens.put(ada.id, GitHub, %{
+          access: "old",
+          access_expires_at: DateTime.add(DateTime.utc_now(), -10),
+          refresh: "ghr_1",
+          refresh_expires_at: nil
+        })
+
+      {:ok, used} = Agent.start_link(fn -> [] end)
+
+      # A refresh token works once, and the answer takes a while.
+      Req.Test.stub(@app, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        %{"refresh_token" => token} = URI.decode_query(body)
+        first? = Agent.get_and_update(used, &{token not in &1, [token | &1]})
+        Process.sleep(200)
+
+        if first?,
+          do:
+            Req.Test.json(conn, %{access_token: "new", expires_in: 28_800, refresh_token: "r2"}),
+          else: Req.Test.json(conn, %{error: "bad_refresh_token"})
+      end)
+
+      results =
+        1..2
+        |> Enum.map(fn _ -> Task.async(fn -> UserTokens.access(ada.id, GitHub) end) end)
+        |> Task.await_many()
+
+      assert results == [{:ok, "new"}, {:ok, "new"}]
+      assert Agent.get(used, & &1) == ["ghr_1"]
+    end
   end
 
   describe "connections" do

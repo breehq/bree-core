@@ -57,18 +57,53 @@ defmodule Bree.Git.UserTokens do
   """
   @spec access(Ecto.UUID.t(), module) :: {:ok, String.t()} | {:error, :not_linked | String.t()}
   def access(user_id, provider) do
-    keyring = Keyring.impl()
-    host = provider.host()
+    case usable(user_id, provider, row(user_id, provider)) do
+      {:refresh, _token} -> refresh(user_id, provider)
+      result -> result
+    end
+  end
 
-    row =
-      Repo.system(fn ->
-        Repo.one(
-          from t in UserToken,
-            where: t.user_id == ^user_id and t.provider == ^provider.id() and t.host == ^host
-        )
+  # A refresh token works once, so the row is read again under a lock: whoever
+  # waited for a refresh finds the tokens it brought.
+  defp refresh(user_id, provider) do
+    Repo.system(fn ->
+      Repo.transact(fn ->
+        case usable(user_id, provider, row(user_id, provider, :lock)) do
+          {:refresh, token} ->
+            case provider.refresh_user_token(token) do
+              {:ok, tokens} ->
+                :ok = put(user_id, provider, tokens)
+                {:ok, tokens.access}
+
+              {:error, :expired} ->
+                {:error, :not_linked}
+
+              other ->
+                other
+            end
+
+          result ->
+            result
+        end
       end)
+    end)
+  end
 
-    open = fn kind, v -> keyring.unwrap(v, aad(user_id, provider.id(), host, kind)) end
+  defp row(user_id, provider, lock \\ nil) do
+    query =
+      from t in UserToken,
+        where:
+          t.user_id == ^user_id and t.provider == ^provider.id() and t.host == ^provider.host()
+
+    query = if lock, do: lock(query, "FOR UPDATE"), else: query
+    Repo.system(fn -> Repo.one(query) end)
+  end
+
+  # The access token, `{:refresh, refresh_token}` when it has expired and can
+  # be renewed, or `:not_linked`.
+  defp usable(user_id, provider, row) do
+    keyring = Keyring.impl()
+    open = fn kind, v -> keyring.unwrap(v, aad(user_id, provider.id(), provider.host(), kind)) end
     soon = DateTime.add(DateTime.utc_now(), 60)
 
     cond do
@@ -80,14 +115,9 @@ defmodule Bree.Git.UserTokens do
 
       row.refresh != nil and
           (row.refresh_expires_at == nil or DateTime.after?(row.refresh_expires_at, soon)) ->
-        with {:ok, refresh} <- open.("refresh", row.refresh) || {:error, :not_linked},
-             {:ok, tokens} <- provider.refresh_user_token(refresh) do
-          :ok = put(user_id, provider, tokens)
-          {:ok, tokens.access}
-        else
-          :error -> {:error, :not_linked}
-          {:error, :expired} -> {:error, :not_linked}
-          other -> other
+        case open.("refresh", row.refresh) do
+          {:ok, token} -> {:refresh, token}
+          _ -> {:error, :not_linked}
         end
 
       true ->
