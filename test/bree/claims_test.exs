@@ -100,6 +100,20 @@ defmodule Bree.ClaimsTest do
     Claims.release(claim)
   end
 
+  @tag :capture_log
+  test "a process whose instance has lapsed writes nothing, though nobody took its claim", %{
+    org: org
+  } do
+    {:ok, claim} = Claims.acquire("agent", "a4", org.id)
+    lapsed = instance(60)
+    give(claim, lapsed)
+    %{rows: [[epoch]]} = Repo.query!("SELECT epoch FROM coordinator_claims WHERE key = 'a4'")
+    Claims.fence([%{claim | instance_id: lapsed, epoch: epoch}])
+
+    assert_raise Lost, fn -> Bree.Audit.record!(org.id, "test.effect") end
+    Claims.fence([])
+  end
+
   describe "a draining instance" do
     setup do
       :persistent_term.put({Instance, :draining}, true)

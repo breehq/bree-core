@@ -6,9 +6,10 @@ defmodule Bree.Claims do
   each time it gets a new epoch from one sequence.
 
   A process that holds a claim (`hold/1`) is fenced: every transaction in
-  which it writes first checks the claim `FOR SHARE` (`check!/0`, called by
-  `Bree.Repo`). A takeover waits for such a transaction, so what a stale
-  owner writes commits before the takeover or not at all.
+  which it writes first checks the claim `FOR SHARE`, and that its instance
+  is still live (`check!/0`, called by `Bree.Repo`). A takeover waits for
+  such a transaction, so what a stale owner writes commits before the
+  takeover or not at all.
   """
   import Ecto.Query
   require Logger
@@ -21,7 +22,9 @@ defmodule Bree.Claims do
   @doc """
   Claims the coordinator for this instance, if no live instance holds it.
   Returns the claim with its new epoch, or `:taken`. A draining instance
-  claims nothing.
+  claims nothing, and neither does one whose own heartbeat has lapsed: a node
+  that stalled past its lease must not own anything again until it has
+  started over.
   """
   @spec acquire(String.t(), String.t(), Ecto.UUID.t()) :: {:ok, Claim.t()} | :taken
   def acquire(kind, key, org_id) do
@@ -33,7 +36,9 @@ defmodule Bree.Claims do
       Repo.query!(
         """
         INSERT INTO coordinator_claims AS c (kind, key, org_id, instance_id, epoch, inserted_at, updated_at)
-        VALUES ($1, $2, $3, $4, nextval('coordinator_epochs'), now(), now())
+        SELECT $1, $2, $3, me.id, nextval('coordinator_epochs'), now(), now()
+        FROM core_instances me
+        WHERE me.id = $4 AND me.heartbeat_at > now() - make_interval(secs => $5)
         ON CONFLICT (kind, key) DO UPDATE
           SET instance_id = EXCLUDED.instance_id, epoch = EXCLUDED.epoch, updated_at = now()
           WHERE c.instance_id IS NULL OR c.instance_id = EXCLUDED.instance_id OR NOT EXISTS (
@@ -155,10 +160,15 @@ defmodule Bree.Claims do
       %{num_rows: n} =
         Pg.query!(
           """
-          SELECT 1 FROM coordinator_claims
-          WHERE kind = $1 AND key = $2 AND instance_id = $3 AND epoch = $4 FOR SHARE
+          SELECT 1 FROM coordinator_claims c
+          WHERE c.kind = $1 AND c.key = $2 AND c.instance_id = $3 AND c.epoch = $4
+            AND EXISTS (
+              SELECT 1 FROM core_instances i
+              WHERE i.id = c.instance_id AND i.heartbeat_at > now() - make_interval(secs => $5)
+            )
+          FOR SHARE OF c
           """,
-          [kind, key, uuid(instance), epoch],
+          [kind, key, uuid(instance), epoch, Instance.lease_s()],
           log: false
         )
 

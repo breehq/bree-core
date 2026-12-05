@@ -59,7 +59,22 @@ defmodule Bree.ClusterTest do
 
   defp cluster(ctx, env \\ []) do
     {peer, node} = TestCluster.start(env)
+    os_pid = to_string(:peer.call(peer, :os, :getpid, []))
+
+    # The peer stops with the test. Its instance's row goes once it has, or it would write another.
+    on_exit(fn ->
+      gone(os_pid)
+      clean()
+    end)
+
     Map.merge(ctx, %{peer: peer, node: node})
+  end
+
+  defp gone(os_pid, tries \\ 200) do
+    case System.cmd("kill", ["-0", os_pid], stderr_to_stdout: true) do
+      {_, 0} when tries > 0 -> Process.sleep(25) && gone(os_pid, tries - 1)
+      _ -> :ok
+    end
   end
 
   # The test's organization and everything of it, and the instances of peers that are gone.
