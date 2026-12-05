@@ -49,9 +49,20 @@ defmodule Bree.FakeRunner do
   @impl true
   def info({_, actor} = t) do
     fenced(t, fn ->
-      {:ok, %{"last_seq" => length(log(t)), "acp_session_id" => session_id(actor)}}
+      {:ok,
+       %{
+         "last_seq" => length(log(t)),
+         "acp_session_id" => session_id(actor),
+         "features" => Agent.get(__MODULE__, &Map.get(&1, :features, []))
+       }}
     end)
   end
+
+  @doc "The features every runner reports from now on."
+  def features(list), do: Agent.update(__MODULE__, &Map.put(&1, :features, list))
+
+  @doc "What was run in the actor's sandbox: each `exec`'s body."
+  def execs({_, actor}), do: Agent.get(__MODULE__, &(get_in(&1, [:execs, actor]) || []))
 
   defp session_id(actor), do: Agent.get(__MODULE__, &get_in(&1, [:session_ids, actor]))
 
@@ -353,7 +364,14 @@ defmodule Bree.FakeRunner do
   def start_services(_t, services), do: {:ok, %{"services" => Map.keys(services)}}
 
   @impl true
-  def exec(_t, _body), do: {:ok, %{"exit_code" => 0, "output" => "", "seconds" => 0}}
+  def exec({_, actor}, body) do
+    Agent.update(__MODULE__, fn state ->
+      execs = Map.get(state, :execs, %{})
+      Map.put(state, :execs, Map.update(execs, actor, [body], &(&1 ++ [body])))
+    end)
+
+    {:ok, %{"exit_code" => 0, "output" => "", "seconds" => 0}}
+  end
 
   @impl true
   def stream_log({_, actor} = t, after_seq, _wait, fun) do

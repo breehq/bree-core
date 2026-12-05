@@ -177,6 +177,8 @@ defmodule Bree.EnvironmentsTest do
 
     agent = Repo.reload(agent)
     new = agent.actor_name
+    # The sandbox is named after the epoch of the server that made it.
+    assert new == String.replace(new, ~r/-e\d+$/, "") <> "-e#{FakeRunner.epoch(target(ctx, new))}"
     assert_receive {:forked, ^new, "env-next", "warm-env-next"}, 1_000
     assert agent.previous_actor == old
     assert agent.pending_move == nil
@@ -295,6 +297,18 @@ defmodule Bree.EnvironmentsTest do
     assert {:error, "the workspace has no .bree/environments/web.yml"} =
              ValidateEnvironment.call(tool(ctx, agent), %{"environment" => "web"})
 
+    stop_servers()
+  end
+
+  test "a checkout runs once per task where the runner keeps keyed execs", ctx do
+    {_task, plain} = start_task(ctx)
+    assert [checkout] = FakeRunner.execs(target(ctx, plain.actor_name))
+    refute Map.has_key?(checkout, :id)
+
+    FakeRunner.features(["epoch", "exec_id"])
+    {task, keyed} = start_task(ctx, "hold for the second task")
+    id = "checkout-" <> task.id
+    assert [%{id: ^id}] = FakeRunner.execs(target(ctx, keyed.actor_name))
     stop_servers()
   end
 

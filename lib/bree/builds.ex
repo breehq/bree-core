@@ -445,6 +445,20 @@ defmodule Bree.Builds do
   end
 
   @doc false
+  # Forgets the build's warm sandbox, if it's still `actor`. The caller deletes
+  # the sandbox only after this: a run that has lost its build can't write, so
+  # it never deletes a sandbox its successor took on.
+  def forget_warm_actor(%Build{id: id, org_id: org_id}, actor) do
+    Repo.with_org(org_id, fn ->
+      Repo.update_all(from(b in Build, where: b.id == ^id and b.warm_actor == ^actor),
+        set: [warm_actor: nil]
+      )
+    end)
+
+    :ok
+  end
+
+  @doc false
   def put_step(%Build{id: id, org_id: org_id}, step, result) do
     Repo.with_org(org_id, fn ->
       Repo.update_all(
@@ -511,11 +525,12 @@ defmodule Bree.Builds do
   defp follow?(_build), do: false
 
   @doc """
-  Starts a run for each build that's building or warming without one, as
-  after a restart. A build still running in the builder is reattached to; one
-  the builder lost runs again, its finished steps cached; one warming starts
-  its warm stage again. Builds younger than `older_than_s` are left alone:
-  their run may be starting.
+  Starts a run for each build that's building or warming and that no live
+  instance owns (ADR 0028), as after a node stops or fails. A build still
+  running in the builder is reattached to; one the builder lost runs again,
+  its finished steps cached; one warming carries its warm stage on where its
+  sandbox's runner allows, and starts it again otherwise. Builds younger than
+  `older_than_s` are left alone: their run may be starting.
   """
   def sweep(older_than_s \\ 30) do
     cutoff = DateTime.add(now(), -older_than_s)
@@ -525,7 +540,11 @@ defmodule Bree.Builds do
         Repo.all(from b in Build, where: b.status in @running and b.inserted_at <= ^cutoff)
       end)
 
-    for build <- builds, Registry.lookup(Bree.Builds.Runs, build.id) == [] do
+    elsewhere = Bree.Claims.owned_elsewhere("build")
+
+    for build <- builds,
+        build.id not in elsewhere,
+        Registry.lookup(Bree.Builds.Runs, build.id) == [] do
       org = Repo.system(fn -> Repo.get!(Organization, build.org_id) end)
 
       Logger.info("resuming build #{build.id} (#{build.status})",

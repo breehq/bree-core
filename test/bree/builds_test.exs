@@ -83,6 +83,7 @@ defmodule Bree.BuildsTest do
     stub(Bree.SubstrateMock, :get_tag, fn _, _ -> {:ok, %{ready: true}} end)
     stub(Bree.SubstrateMock, :delete_actor, fn _, _ -> {:ok, %{}} end)
     stub(Bree.SubstrateMock, :get_actor, fn _, name -> {:ok, %{name: name, state: :running}} end)
+    stub(Bree.RunnerMock, :info, fn _ -> {:ok, %{"features" => []}} end)
   end
 
   defp await(build) do
@@ -453,6 +454,187 @@ defmodule Bree.BuildsTest do
 
     send(run, :go)
     assert %Build{status: "failed", steps: %{"postgres" => _}} = await(build)
+  end
+
+  describe "ownership (ADR 0028)" do
+    defp instance(age_s) do
+      id = Ecto.UUID.generate()
+
+      Bree.Repo.Postgres.query!(
+        """
+        INSERT INTO core_instances (id, node, version, started_at, heartbeat_at)
+        VALUES ($1, 'other@host', '0', now(), now() - make_interval(secs => $2))
+        """,
+        [Ecto.UUID.dump!(id), age_s]
+      )
+
+      id
+    end
+
+    defp give(ctx, build, instance_id) do
+      Bree.Repo.with_org(ctx.org.id, fn ->
+        Bree.Repo.query!(
+          """
+          INSERT INTO coordinator_claims AS c (kind, key, org_id, instance_id, epoch, inserted_at, updated_at)
+          VALUES ('build', $1, $2, $3, nextval('coordinator_epochs'), now(), now())
+          ON CONFLICT (kind, key) DO UPDATE SET instance_id = EXCLUDED.instance_id, epoch = EXCLUDED.epoch
+          """,
+          [build.id, Ecto.UUID.dump!(ctx.org.id), Ecto.UUID.dump!(instance_id)]
+        )
+      end)
+    end
+
+    defp running(ctx, attrs \\ []) do
+      Bree.Repo.with_org(ctx.org.id, fn ->
+        Bree.Repo.insert!(
+          struct(
+            %Build{
+              org_id: ctx.org.id,
+              repository_id: ctx.repo.id,
+              environment: "demo",
+              principal_id: ctx.owner.principal.id,
+              tree: @tree,
+              digest: "d-demo",
+              ref: "refs/heads/main",
+              commit: String.duplicate("c", 40),
+              status: "building"
+            },
+            attrs
+          )
+        )
+      end)
+    end
+
+    test "a build another live instance runs is left to it; one whose owner is gone is resumed",
+         ctx do
+      test = self()
+
+      stub(Bree.BuilderMock, :build, fn _org, request, _fun ->
+        send(test, {:resumed, request.build})
+        {:ok, %{"event" => "failed", "message" => "stop here"}}
+      end)
+
+      build = running(ctx)
+      give(ctx, build, instance(1))
+      Builds.subscribe(build.id)
+      :ok = Builds.sweep(0)
+      {:ok, run} = Builds.Run.start(ctx.org, build, resume: true)
+      ref = Process.monitor(run)
+      assert_receive {:DOWN, ^ref, :process, ^run, :normal}, 2_000
+      refute_received {:resumed, _}
+
+      give(ctx, build, instance(60))
+      :ok = Builds.sweep(0)
+      id = build.id
+      assert_receive {:resumed, ^id}, 2_000
+      assert %Build{status: "failed"} = await(build)
+    end
+
+    @tag :capture_log
+    test "a run whose build was taken over changes it no more", ctx do
+      test = self()
+
+      stub(Bree.BuilderMock, :build, fn _org, request, _fun ->
+        give(ctx, Builds.get(ctx.org.id, request.build), instance(1))
+        send(test, {:run, self()})
+        {:ok, %{"event" => "built", "image" => "img@sha256:8", "runtime" => @image_runtime}}
+      end)
+
+      {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+      assert_receive {:run, run}, 2_000
+      ref = Process.monitor(run)
+      assert_receive {:DOWN, ^ref, :process, ^run, {%Bree.Claims.Lost{}, _}}, 2_000
+      assert %Build{status: "building", image: nil} = Builds.get(ctx.org.id, build.id)
+    end
+
+    test "the warm sandbox is named after its run's epoch, and gone when the stage ends", ctx do
+      built("img@sha256:9")
+      substrate_ok()
+      test = self()
+      expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+      expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
+
+      expect(Bree.RunnerMock, :exec, fn {_, actor}, body ->
+        send(test, {:warming, actor, Bree.Runner.epoch(), body})
+        {:ok, %{"exit_code" => 0}}
+      end)
+
+      stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+        send(test, {:deleted, name})
+        {:ok, %{}}
+      end)
+
+      {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+      assert %Build{status: "ready", warm_actor: nil} = await(build)
+      assert_received {:warming, actor, epoch, body}
+      assert actor =~ ~r/^warm-[0-9a-f]{12}-#{epoch}$/
+      refute Map.has_key?(body, :id)
+      assert_received {:deleted, ^actor}
+    end
+
+    test "a resumed build carries on in its warm sandbox when the runner keeps keyed execs",
+         ctx do
+      built("img@sha256:10")
+      substrate_ok()
+      test = self()
+      stub(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+      stub(Bree.RunnerMock, :info, fn _ -> {:ok, %{"features" => ["epoch", "exec_id"]}} end)
+      stub(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
+
+      stub(Bree.SubstrateMock, :create_actor, fn _, name, _ ->
+        send(test, {:created, name})
+        {:error, Bree.Substrate.Error.new(:already_exists, "exists")}
+      end)
+
+      stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+        send(test, {:deleted, name})
+        {:ok, %{}}
+      end)
+
+      expect(Bree.RunnerMock, :exec, fn {_, actor}, body ->
+        send(test, {:warming, actor, body})
+        {:ok, %{"exit_code" => 0}}
+      end)
+
+      build = running(ctx, status: "warming", warm_actor: "warm-000000000000-7")
+      Builds.subscribe(build.id)
+      :ok = Builds.sweep(0)
+      assert %Build{status: "ready"} = await(build)
+
+      id = "warm-" <> build.id
+      assert_received {:warming, "warm-000000000000-7", %{id: ^id}}
+      assert_received {:created, "warm-000000000000-7"}
+      # Deleted once, when the stage ended.
+      assert_received {:deleted, "warm-000000000000-7"}
+      refute_received {:deleted, _}
+    end
+
+    test "a resumed build starts its warm stage over when the runner can't say how it went",
+         ctx do
+      built("img@sha256:11")
+      substrate_ok()
+      test = self()
+      stub(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+      stub(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
+
+      stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+        send(test, {:deleted, name})
+        {:ok, %{}}
+      end)
+
+      expect(Bree.RunnerMock, :exec, fn {_, actor}, _ ->
+        send(test, {:warming, actor})
+        {:ok, %{"exit_code" => 0}}
+      end)
+
+      build = running(ctx, status: "warming", warm_actor: "warm-000000000000-7")
+      Builds.subscribe(build.id)
+      :ok = Builds.sweep(0)
+      assert %Build{status: "ready"} = await(build)
+      assert_received {:deleted, "warm-000000000000-7"}
+      assert_received {:warming, actor}
+      refute actor == "warm-000000000000-7"
+    end
   end
 
   test "build settings: owners set how long executors stay warm, and builds carry it", ctx do

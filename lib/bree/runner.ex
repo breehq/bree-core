@@ -44,6 +44,23 @@ defmodule Bree.Runner do
   @doc "The epoch the calling process's requests carry, or nil."
   def epoch, do: Process.get(:bree_runner_epoch)
 
+  @doc """
+  `exec/2` that runs once per `id` where the runner can: asked again, as after
+  a lost connection or by the sandbox's next owner, it waits for the run under
+  way or returns how it ended. A runner without `exec_id` runs it each time.
+  """
+  def exec(t, body, id) do
+    if resumable?(t), do: exec(t, Map.put(body, :id, id)), else: exec(t, body)
+  end
+
+  @doc "Whether the sandbox's runner keeps keyed execs (`exec_id`)."
+  def resumable?(t) do
+    case info(t) do
+      {:ok, %{"features" => features}} when is_list(features) -> "exec_id" in features
+      _ -> false
+    end
+  end
+
   def info(t), do: impl().info(t)
   def put_session(t, body), do: impl().put_session(t, body)
   def send_acp(t, message), do: impl().send_acp(t, message)

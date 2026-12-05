@@ -185,7 +185,7 @@ defmodule Bree.Workspaces do
   def move(agent, org, %{"build_id" => build_id, "carry" => carry}, session) do
     task = Repo.get_by!(Task, agent_id: agent.id)
     old = {org.atespace, agent.actor_name}
-    actor = Agents.actor_name("task")
+    actor = Agents.actor_name("task", Runner.epoch())
     new = {org.atespace, actor}
     Agents.update_agent!(agent, next_actor: actor)
 
@@ -195,7 +195,7 @@ defmodule Bree.Workspaces do
            :ok <- create_actor(org.atespace, actor, source),
            {:ok, _} <- substrate(Substrate.put_egress_policy(org.atespace, actor, rules)),
            {:ok, repository} <- copy_repository(old, new, carry),
-           :ok <- clean(new, carry),
+           :ok <- clean(new, carry, build),
            {:ok, _} <-
              runner(Runner.copy_session(old, new, agent.harness, config.cwd)),
            {:ok, info} <-
@@ -236,14 +236,15 @@ defmodule Bree.Workspaces do
   end
 
   # The snapshot may hold files the task has since deleted (ADR 0026).
-  defp clean(new, carry) do
+  defp clean(new, carry, build) do
     keep = Enum.map_join(carry, "", &" -e #{sh("/" <> &1)}")
 
     case runner(
-           Runner.exec(new, %{
-             command: "cd /workspace && git clean -q -f -d#{keep}",
-             timeout_s: 120
-           })
+           Runner.exec(
+             new,
+             %{command: "cd /workspace && git clean -q -f -d#{keep}", timeout_s: 120},
+             "clean-" <> build.id
+           )
          ) do
       {:ok, %{"exit_code" => 0}} -> :ok
       {:ok, %{"output" => output}} -> {:error, "cleaning the workspace failed: #{output}"}

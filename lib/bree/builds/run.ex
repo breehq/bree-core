@@ -10,9 +10,15 @@ defmodule Bree.Builds.Run do
     4. the build is ready, and workspaces fork from the tag.
 
   A build whose key matches a ready one reuses its template and tag.
+
+  A build has one run among all core nodes: the one on the instance that
+  holds its claim (ADR 0028). One warm stage runs per key, under a claim of
+  its own. The warm sandbox is named after the epoch of the run that made it
+  and recorded on the build, so the build's next owner can carry its warm
+  command on.
   """
   require Logger
-  alias Bree.{Builder, Builds, Runner, Substrate}
+  alias Bree.{Builder, Builds, Claims, Runner, Substrate}
 
   @builder_audits ~w(build.step_egress build.tool_cache_written build.secrets_mounted)
   alias Bree.Builds.{Build, Template}
@@ -34,16 +40,19 @@ defmodule Bree.Builds.Run do
   def cancel(org, %Build{} = build) do
     _ = Builder.cancel_build(org.id, build.id)
 
-    case Registry.lookup(Bree.Builds.Runs, build.id) do
-      [{pid, _}] -> Process.exit(pid, :kill)
-      [] -> :ok
+    case Claims.owner_node("build", build.id) do
+      nil -> stop_here(build.id)
+      node when node == node() -> stop_here(build.id)
+      node -> :erpc.cast(node, __MODULE__, :stop_here, [build.id])
     end
-
-    if build.key,
-      do: Substrate.delete_actor(org.atespace, "warm-" <> binary_part(build.key, 0, 12))
 
     case Builds.mark_failed(build, "the build was cancelled") do
       {:ok, build} ->
+        if build.warm_actor do
+          Builds.forget_warm_actor(build, build.warm_actor)
+          Substrate.delete_actor(org.atespace, build.warm_actor)
+        end
+
         emit(build, %{event: "failed", error: build.error})
         build
 
@@ -53,11 +62,17 @@ defmodule Bree.Builds.Run do
   end
 
   @doc false
+  def stop_here(build_id) do
+    case Registry.lookup(Bree.Builds.Runs, build_id) do
+      [{pid, _}] -> Process.exit(pid, :kill)
+      [] -> :ok
+    end
+  end
+
+  @doc false
   def run(org, %Build{} = build, opts \\ []) do
     Bree.Repo.put_org(org.id)
     {:ok, _} = Registry.register(Bree.Builds.Runs, build.id, nil)
-    # A resumed build's warm sandbox may be left over, half warmed.
-    Process.put(:bree_build_resumed, opts[:resume] == true)
 
     Logger.metadata(
       org_id: org.id,
@@ -66,12 +81,34 @@ defmodule Bree.Builds.Run do
       tree: build.tree
     )
 
+    case Claims.acquire("build", build.id, org.id) do
+      {:ok, claim} ->
+        Claims.hold(claim)
+        Runner.put_epoch(claim.epoch)
+
+        try do
+          owned(org, build, opts[:resume] == true)
+        after
+          Claims.release(claim)
+        end
+
+      :taken ->
+        Logger.info("another instance runs this build")
+    end
+  end
+
+  defp owned(org, build, resumed?) do
+    # A resumed build's warm sandbox may be left over, half warmed.
+    Process.put(:bree_build_resumed, resumed?)
     Logger.info("build started")
 
     result =
       try do
         steps(org, build)
       rescue
+        e in Claims.Lost ->
+          reraise e, __STACKTRACE__
+
         e ->
           Logger.error(Exception.format(:error, e, __STACKTRACE__))
           {:error, build, "the build crashed: #{Exception.message(e)}"}
@@ -107,24 +144,47 @@ defmodule Bree.Builds.Run do
   defp warm_once(org, build, spec, key) do
     case Builds.ready_with_key(org.id, key) do
       %Build{template: template, warm_tag: tag} ->
+        discard_warm(org.atespace, build)
         emit(build, %{event: "reused", template: template, warm_tag: tag})
         Builds.mark_ready(build, template: template, warm_tag: tag)
 
       nil ->
-        case Registry.register(Bree.Builds.Warming, {org.id, key}, build.id) do
-          {:ok, _} ->
+        # One build of a key warms at a time: on this node by the registry,
+        # among nodes by the claim.
+        with {:ok, _} <- Registry.register(Bree.Builds.Warming, {org.id, key}, build.id),
+             {:ok, claim} <- Claims.acquire("warm", "#{org.id}/#{key}", org.id) do
+          Claims.hold(claim)
+
+          try do
             with {:ok, build} <- Builds.advance(build, status: "warming") do
               emit(build, %{event: "warming"})
               warm(org, build, spec, key)
             end
-
-          {:error, {:already_registered, other}} ->
-            Logger.info("waiting for another build of the same image and runtime to warm")
-            ref = Process.monitor(other)
-
-            receive do
-              {:DOWN, ^ref, :process, _, _} -> warm_once(org, build, spec, key)
+          after
+            Claims.release(claim)
+            Registry.unregister(Bree.Builds.Warming, {org.id, key})
+          end
+        else
+          taken ->
+            if Process.get(:bree_build_waiting) != key do
+              Process.put(:bree_build_waiting, key)
+              Logger.info("waiting for another build of the same image and runtime to warm")
             end
+
+            case taken do
+              {:error, {:already_registered, other}} ->
+                ref = Process.monitor(other)
+
+                receive do
+                  {:DOWN, ^ref, :process, _, _} -> :ok
+                end
+
+              :taken ->
+                Registry.unregister(Bree.Builds.Warming, {org.id, key})
+                Process.sleep(poll_ms())
+            end
+
+            with {:ok, build} <- Builds.advance(build, []), do: warm_once(org, build, spec, key)
         end
     end
   end
@@ -239,15 +299,40 @@ defmodule Bree.Builds.Run do
           Builds.mark_ready(build, template: template, warm_tag: nil)
 
         warm ->
-          actor = "warm-" <> binary_part(key, 0, 12)
-
-          try do
-            warm_stage(build, atespace, template, actor, key, warm)
-          after
-            Substrate.delete_actor(atespace, actor)
+          with {:ok, build} <- warm_actor(build, atespace, key) do
+            try do
+              warm_stage(build, atespace, template, build.warm_actor, key, warm)
+            after
+              discard_warm(atespace, build)
+            end
           end
       end
     end
+  end
+
+  # The sandbox the warm stage runs in. A resumed build keeps the one its last
+  # run made when that sandbox's runner can say how the warm command went;
+  # otherwise the stage starts over in a new one.
+  defp warm_actor(build, atespace, key) do
+    cond do
+      build.warm_actor && Process.get(:bree_build_resumed) &&
+          Runner.resumable?({atespace, build.warm_actor}) ->
+        Logger.info("carrying on in the warm sandbox #{build.warm_actor}")
+        {:ok, build}
+
+      true ->
+        discard_warm(atespace, build)
+        [%Claims.Claim{epoch: epoch} | _] = Enum.filter(Claims.held(), &(&1.kind == "build"))
+        Builds.advance(build, warm_actor: "warm-#{binary_part(key, 0, 12)}-#{epoch}")
+    end
+  end
+
+  defp discard_warm(_atespace, %Build{warm_actor: nil}), do: :ok
+
+  defp discard_warm(atespace, %Build{warm_actor: actor} = build) do
+    Builds.forget_warm_actor(build, actor)
+    Substrate.delete_actor(atespace, actor)
+    :ok
   end
 
   # Templates are named by what they're made of, so one that exists is this one.
@@ -310,8 +395,6 @@ defmodule Bree.Builds.Run do
     services = warm_services(build.runtime, warm)
     tag = "warm-" <> binary_part(key, 0, 12)
 
-    if Process.get(:bree_build_resumed), do: Substrate.delete_actor(atespace, actor)
-
     with {:ok, _} <- create_actor(build, atespace, actor, template),
          {:ok, _} <-
            runner(
@@ -346,7 +429,11 @@ defmodule Bree.Builds.Run do
     runner(
       build,
       "running warm",
-      Runner.exec(target, %{command: "set -e\n" <> command, timeout_s: @warm_timeout_s})
+      Runner.exec(
+        target,
+        %{command: "set -e\n" <> command, timeout_s: @warm_timeout_s},
+        "warm-" <> build.id
+      )
     )
   end
 
@@ -356,6 +443,11 @@ defmodule Bree.Builds.Run do
 
     emit(build, %{event: "step", step: "warm", status: "done", seconds: result["seconds"]})
     :ok
+  end
+
+  defp warm_result(build, %{"interrupted" => true}) do
+    emit(build, %{event: "step", step: "warm", status: "failed"})
+    {:error, build, "the warm sandbox restarted while warm ran; build again"}
   end
 
   defp warm_result(build, result) do

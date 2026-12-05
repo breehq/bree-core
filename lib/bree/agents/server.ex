@@ -284,7 +284,7 @@ defmodule Bree.Agents.Server do
         task = Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
         script = Provisioner.checkout_script(repo, task)
 
-        case Runner.exec(target, %{command: script, timeout_s: 300}) do
+        case Runner.exec(target, %{command: script, timeout_s: 300}, "checkout-" <> task.id) do
           {:ok, %{"exit_code" => 0}} ->
             :ok
 

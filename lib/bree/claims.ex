@@ -55,6 +55,7 @@ defmodule Bree.Claims do
   @doc "Makes the calling process the claim's holder: its writes are fenced by it from now on."
   def hold(%Claim{} = claim) do
     Process.put(@held, [claim | held()])
+    Bree.Claims.Janitor.watch(self(), claim)
     claim
   end
 
@@ -63,20 +64,26 @@ defmodule Bree.Claims do
 
   @doc "Gives the claim up, so any instance can acquire it. Its epoch stays."
   def release(%Claim{kind: kind, key: key, epoch: epoch} = claim) do
-    Process.put(@held, List.delete(held(), claim))
+    if claim in held() do
+      Process.put(@held, List.delete(held(), claim))
+      Bree.Claims.Janitor.unwatch(self(), claim)
+    end
 
-    Repo.with_org(claim.org_id, fn ->
-      Repo.update_all(
-        from(c in Claim,
-          where:
-            c.kind == ^kind and c.key == ^key and c.instance_id == ^claim.instance_id and
-              c.epoch == ^epoch
-        ),
-        set: [instance_id: nil, updated_at: DateTime.utc_now()]
-      )
-    end)
+    {released, _} =
+      Repo.with_org(claim.org_id, fn ->
+        Repo.update_all(
+          from(c in Claim,
+            where:
+              c.kind == ^kind and c.key == ^key and c.instance_id == ^claim.instance_id and
+                c.epoch == ^epoch
+          ),
+          set: [instance_id: nil, updated_at: DateTime.utc_now()]
+        )
+      end)
 
-    Logger.info("coordinator released", claim_meta(kind, key, epoch, claim.org_id))
+    if released == 1,
+      do: Logger.info("coordinator released", claim_meta(kind, key, epoch, claim.org_id))
+
     :ok
   end
 

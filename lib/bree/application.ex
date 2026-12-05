@@ -16,6 +16,7 @@ defmodule Bree.Application do
       [
         Bree.SingleNode,
         Bree.Instance,
+        Bree.Claims.Janitor,
         {Oban, Application.fetch_env!(:bree, Oban)},
         Bree.Auth.SetupCodes,
         Bree.Agents.Supervisor,

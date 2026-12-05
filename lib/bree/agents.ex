@@ -39,10 +39,13 @@ defmodule Bree.Agents do
     })
   end
 
-  @doc "A new actor name for an agent of `kind`."
-  def actor_name(kind) do
+  @doc """
+  A new actor name for an agent of `kind`. One a coordinator makes for itself
+  carries the `epoch` it made it at (ADR 0028).
+  """
+  def actor_name(kind, epoch \\ nil) do
     suffix = :crypto.strong_rand_bytes(8) |> Base.encode32(case: :lower, padding: false)
-    "#{String.first(kind)}-#{suffix}"
+    "#{String.first(kind)}-#{suffix}" <> if(epoch, do: "-e#{epoch}", else: "")
   end
 
   def update_agent!(%Agent{} = agent, attrs),
