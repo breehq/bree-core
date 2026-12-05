@@ -1,8 +1,10 @@
 defmodule Bree.Agents.Sweeper do
   @moduledoc """
-  Starts a server for every agent with messages queued or sent, or a run
-  running, that no live instance owns (ADR 0028): after a node stops or
-  fails, and for a kick that raced a stopping server.
+  Every few seconds, looks at every agent with messages queued or sent, or a
+  run running. One that no live instance owns gets a server here (ADR 0028):
+  after a node stops or fails, and for a kick that raced a stopping server.
+  One this node owns is told to look for work, in case a kick from another
+  node never arrived.
   """
   use GenServer
 
@@ -28,10 +30,13 @@ defmodule Bree.Agents.Sweeper do
   def sweep do
     elsewhere = Bree.Claims.owned_elsewhere("agent")
 
-    for agent <- Agents.agents_with_work(),
-        agent.id not in elsewhere,
-        Server.whereis(agent.id) == nil,
-        do: Server.kick(agent)
+    # A server here is told directly: a kick from another node may not have reached it.
+    for agent <- Agents.agents_with_work(), agent.id not in elsewhere do
+      case Server.whereis(agent.id) do
+        nil -> Server.kick(agent)
+        pid -> GenServer.cast(pid, :kick)
+      end
+    end
 
     :ok
   end

@@ -10,11 +10,10 @@ defmodule Bree.Application do
     Logger.add_handlers(:bree)
     Bree.Jobs.attach()
 
-    # Everything after Bree.SingleNode runs only while this node holds its
-    # lock, and stops with it.
-    single_node =
+    # Everything after Bree.Instance runs only while this node's instance is
+    # live, and stops with it (ADR 0028).
+    owning =
       [
-        Bree.SingleNode,
         Bree.Instance,
         Bree.Claims.Janitor,
         {Oban, Application.fetch_env!(:bree, Oban)},
@@ -31,13 +30,14 @@ defmodule Bree.Application do
       BreeWeb.Telemetry,
       Bree.Repo.Postgres,
       Bree.Repo.Guard,
+      {DNSCluster, query: Application.get_env(:bree, :cluster_query) || :ignore},
       {Phoenix.PubSub, name: Bree.PubSub},
       Bree.Substrate,
       Bree.ActorAuth,
       %{
-        id: :single_node,
+        id: :owning,
         type: :supervisor,
-        start: {Supervisor, :start_link, [single_node, [strategy: :rest_for_one]]}
+        start: {Supervisor, :start_link, [owning, [strategy: :rest_for_one]]}
       }
     ]
 

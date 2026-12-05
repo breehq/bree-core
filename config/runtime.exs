@@ -7,6 +7,10 @@ end
 
 config :bree, BreeWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4100"))]
 
+# The DNS name that resolves to every core node's address (ADR 0028). Without
+# it this node is on its own; rel/env.sh.eex sets up distribution to match.
+if query = System.get_env("BREE_CLUSTER_QUERY"), do: config(:bree, :cluster_query, query)
+
 # Where people's browsers reach this server; otherwise each request's own URL is used.
 if url = System.get_env("BREE_PUBLIC_URL"), do: config(:bree, :public_url, url)
 

@@ -28,7 +28,17 @@ defmodule Bree.Auth.SetupCodes do
         )
 
       true ->
-        announce(issue())
+        # Nodes of a new install start together: one of them issues the code.
+        Repo.system(fn ->
+          Repo.transact(fn ->
+            Repo.query!("SELECT pg_advisory_xact_lock(hashtext('bree.setup_code'))")
+            {:ok, if(outstanding?(), do: nil, else: issue())}
+          end)
+        end)
+        |> case do
+          {:ok, nil} -> :ok
+          {:ok, code} -> announce(code)
+        end
     end
 
     :ignore

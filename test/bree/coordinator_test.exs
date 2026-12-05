@@ -731,6 +731,30 @@ defmodule Bree.CoordinatorTest do
       stop_servers()
     end
 
+    test "an agent's server finds work it was never told about", ctx do
+      {front, _} = front(ctx)
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
+      wait_until(fn -> Repo.reload(held).status == "inserted" end)
+
+      # Queued on another node, whose kick never arrived.
+      {:ok, m} =
+        %Message{
+          org_id: front.org_id,
+          conversation_id: front.conversation_id,
+          agent_id: front.id,
+          principal_id: ctx.ada.id,
+          source: "human",
+          status: "queued"
+        }
+        |> Message.changeset(%{body: "carry on"})
+        |> Repo.insert()
+
+      Bree.Agents.Sweeper.sweep()
+      assert_run(m, "completed")
+      stop_servers()
+    end
+
     @tag :capture_log
     test "a server whose agent was taken over changes nothing more, and doesn't come back", ctx do
       {front, _} = front(ctx)

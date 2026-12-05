@@ -498,6 +498,30 @@ defmodule Bree.SlackTest do
       settle()
     end
 
+    test "a thread's server finds what it was never told about", ctx do
+      stub_slack(%{"conversations.replies" => %{ok: true, messages: []}})
+      Events.receive(event(mention("UADA", "970.1", "hi")))
+      assert reply() =~ "hi"
+      settle()
+
+      # Recorded on another node, whose word never arrived.
+      Repo.insert!(%Message{
+        org_id: ctx.org.id,
+        connection_id: ctx.connection.id,
+        channel: "C1",
+        ts: "970.2",
+        thread_ts: "970.1",
+        slack_user: "UADA",
+        status: "received",
+        event: mention("UADA", "970.2", "anyone?", %{"thread_ts" => "970.1"}),
+        updated_at: DateTime.add(DateTime.utc_now(), -60)
+      })
+
+      send(server(ctx, "970.1"), :recheck)
+      assert reply() =~ "anyone?"
+      settle()
+    end
+
     @tag :capture_log
     test "a server whose thread was taken over posts nothing more", ctx do
       Events.receive(event(mention("UADA", "960.1", "hi")))

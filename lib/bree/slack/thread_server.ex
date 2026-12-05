@@ -84,6 +84,7 @@ defmodule Bree.Slack.ThreadServer do
       {:ok, claim} ->
         Claims.hold(claim)
         Phoenix.PubSub.subscribe(Bree.PubSub, topic(key))
+        Process.send_after(self(), :recheck, recheck_ms())
         {:ok, start(key)}
 
       :taken ->
@@ -154,6 +155,45 @@ defmodule Bree.Slack.ThreadServer do
   end
 
   def handle_info(:flush, state), do: {:noreply, stream(%{state | flush: nil})}
+
+  # What another node told this server may never have arrived: the thread's
+  # messages and replies that have waited are in the database.
+  def handle_info(:recheck, state) do
+    Process.send_after(self(), :recheck, recheck_ms())
+    waited = DateTime.add(DateTime.utc_now(), -recheck_ms(), :millisecond)
+
+    messages =
+      Repo.all(
+        from m in Message,
+          where:
+            m.connection_id == ^state.connection.id and m.channel == ^state.channel and
+              m.thread_ts == ^state.thread_ts and m.status == "received" and
+              m.updated_at < ^waited,
+          order_by: m.inserted_at,
+          select: m.id
+      )
+
+    state = Enum.reduce(messages, state, &take_in(&2, &1))
+
+    runs =
+      if state.thread do
+        Repo.all(
+          from p in Post,
+            join: r in Agents.Run,
+            on: r.id == p.subject_id,
+            where:
+              p.thread_id == ^state.thread.id and p.kind == "reply" and
+                p.status in ["pending", "posting", "streaming"] and r.status != "running" and
+                p.updated_at < ^waited,
+            order_by: p.inserted_at,
+            select: r.id
+        )
+      else
+        []
+      end
+
+    {:noreply, Enum.reduce(runs, state, &run_ended(&2, &1))}
+  end
 
   def handle_info(:idle, state) do
     if state.agent_id && Agents.busy?(state.agent_id),
@@ -937,4 +977,5 @@ defmodule Bree.Slack.ThreadServer do
 
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 600_000
   defp claim_ms, do: Application.get_env(:bree, __MODULE__, [])[:claim_ms] || 60_000
+  defp recheck_ms, do: Application.get_env(:bree, __MODULE__, [])[:recheck_ms] || 30_000
 end
