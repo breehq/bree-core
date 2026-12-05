@@ -97,6 +97,26 @@ defmodule Bree.ClaimsTest do
     end
 
     assert Repo.aggregate(Bree.Audit.Event, :count) == 1
+    Claims.release(claim)
+  end
+
+  describe "a draining instance" do
+    setup do
+      :persistent_term.put({Instance, :draining}, true)
+      on_exit(fn -> :persistent_term.put({Instance, :draining}, false) end)
+    end
+
+    test "claims nothing, and isn't ready for traffic", %{org: org} do
+      assert :taken = Claims.acquire("agent", "a3", org.id)
+      refute Instance.ready?()
+      conn = Plug.Test.conn(:get, "/readyz") |> BreeWeb.Endpoint.call([])
+      assert conn.status == 503
+      assert (Plug.Test.conn(:get, "/livez") |> BreeWeb.Endpoint.call([])).status == 200
+    end
+  end
+
+  test "an instance that isn't draining is ready" do
+    assert (Plug.Test.conn(:get, "/readyz") |> BreeWeb.Endpoint.call([])).status == 200
   end
 
   describe "an instance" do
@@ -119,6 +139,17 @@ defmodule Bree.ClaimsTest do
     end
 
     defp heartbeat(id), do: sql("SELECT heartbeat_at FROM core_instances WHERE id = $1", id)
+
+    test "that's draining isn't one to hand anything to" do
+      pid = start_supervised!({Instance, name: :successor_instance})
+      %{id: id} = :sys.get_state(pid)
+      assert id in Enum.map(Instance.successors(), & &1.id)
+      refute Instance.id() in Enum.map(Instance.successors(), & &1.id)
+
+      :ok = Instance.drain(:successor_instance)
+      refute id in Enum.map(Instance.successors(), & &1.id)
+      refute Instance.draining?()
+    end
 
     test "keeps its heartbeat, and removes itself when it stops" do
       pid = start_supervised!({Instance, name: :test_instance})

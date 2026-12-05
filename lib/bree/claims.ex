@@ -20,12 +20,15 @@ defmodule Bree.Claims do
 
   @doc """
   Claims the coordinator for this instance, if no live instance holds it.
-  Returns the claim with its new epoch, or `:taken`.
+  Returns the claim with its new epoch, or `:taken`. A draining instance
+  claims nothing.
   """
   @spec acquire(String.t(), String.t(), Ecto.UUID.t()) :: {:ok, Claim.t()} | :taken
   def acquire(kind, key, org_id) do
-    instance = Instance.id()
+    if Instance.draining?(), do: :taken, else: acquire(kind, key, org_id, Instance.id())
+  end
 
+  defp acquire(kind, key, org_id, instance) do
     %{rows: rows} =
       Repo.query!(
         """

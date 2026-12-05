@@ -11,6 +11,9 @@ defmodule Bree.Instance do
   It starts again as a new incarnation.
 
   The heartbeat has a connection of its own, so a busy pool can't starve it.
+
+  A node that's about to stop marks its instance draining (`drain/1`): it
+  isn't ready for traffic, claims nothing more, and isn't handed anything.
   """
   use GenServer
   require Logger
@@ -21,8 +24,47 @@ defmodule Bree.Instance do
   @doc "How long after its last heartbeat an instance counts as live, in seconds."
   def lease_s, do: config(:lease_ms) / 1000
 
+  @doc "Whether this node's instance is draining."
+  def draining?, do: :persistent_term.get({__MODULE__, :draining}, false)
+
+  @doc "Whether this node should be sent traffic: its instance is live, and not draining."
+  def ready?, do: Process.whereis(__MODULE__) != nil and not draining?()
+
+  @doc "Marks the instance draining, for good."
+  def drain(server \\ __MODULE__), do: GenServer.call(server, :drain)
+
+  @doc """
+  The live instances a coordinator can be handed to, the newest version first:
+  `%{id, node, version}`. Never this one, nor one that's draining.
+  """
+  def successors do
+    %{rows: rows} =
+      Bree.Repo.Postgres.query!(
+        """
+        SELECT id, node, version FROM core_instances
+        WHERE id <> $1 AND NOT draining AND heartbeat_at > now() - make_interval(secs => $2)
+        ORDER BY started_at DESC
+        """,
+        [Ecto.UUID.dump!(id()), lease_s()],
+        log: false
+      )
+
+    rows
+    |> Enum.map(fn [id, node, version] ->
+      %{id: Ecto.UUID.load!(id), node: String.to_atom(node), version: version}
+    end)
+    |> Enum.sort_by(&parse(&1.version), {:desc, Version})
+  end
+
+  defp parse(version) do
+    case Version.parse(version) do
+      {:ok, version} -> version
+      :error -> %Version{major: 0, minor: 0, patch: 0}
+    end
+  end
+
   def start_link(opts \\ []) do
-    GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
+    GenServer.start_link(__MODULE__, opts, name: opts[:name] || __MODULE__)
   end
 
   def child_spec(opts),
@@ -50,10 +92,26 @@ defmodule Bree.Instance do
     )
 
     # Only the node's own instance is the one claims are made for.
-    unless opts[:name], do: :persistent_term.put(__MODULE__, id)
+    unless opts[:name] do
+      :persistent_term.put(__MODULE__, id)
+      :persistent_term.put({__MODULE__, :draining}, false)
+    end
+
     Logger.info("core instance started", instance: id)
     Process.send_after(self(), :beat, config(:heartbeat_ms))
-    {:ok, %{id: id, conn: conn, beat_at: now_ms()}}
+    {:ok, %{id: id, conn: conn, beat_at: now_ms(), own?: opts[:name] == nil}}
+  end
+
+  @impl true
+  def handle_call(:drain, _from, state) do
+    if state.own?, do: :persistent_term.put({__MODULE__, :draining}, true)
+
+    Postgrex.query!(state.conn, "UPDATE core_instances SET draining = true WHERE id = $1", [
+      Ecto.UUID.dump!(state.id)
+    ])
+
+    Logger.info("core instance draining", instance: state.id)
+    {:reply, :ok, state}
   end
 
   @impl true
