@@ -96,10 +96,10 @@ defmodule Bree.Instance do
     case Postgrex.query(
            state.conn,
            """
-           UPDATE core_instances SET heartbeat_at = now()
+           UPDATE core_instances SET heartbeat_at = now(), node = $3
            WHERE id = $1 AND heartbeat_at > now() - make_interval(secs => $2)
            """,
-           [Ecto.UUID.dump!(state.id), lease_s()],
+           [Ecto.UUID.dump!(state.id), lease_s(), Atom.to_string(node())],
            timeout: max(config(:heartbeat_ms), 1_000)
          ) do
       {:ok, %{num_rows: n}} -> {:ok, n}

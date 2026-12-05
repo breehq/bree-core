@@ -27,6 +27,16 @@ defmodule Bree.ClaimsTest do
     id
   end
 
+  # The node this instance last said it is: a test that starts distribution renames it.
+  defp recorded_node do
+    %{rows: [[name]]} =
+      Bree.Repo.Postgres.query!("SELECT node FROM core_instances WHERE id = $1", [
+        Ecto.UUID.dump!(Instance.id())
+      ])
+
+    String.to_atom(name)
+  end
+
   defp give(%Claim{kind: kind, key: key}, instance_id) do
     Repo.query!(
       """
@@ -42,7 +52,7 @@ defmodule Bree.ClaimsTest do
     assert claim.instance_id == Instance.id()
     assert {:ok, %Claim{epoch: again}} = Claims.acquire("agent", "a1", org.id)
     assert again > first
-    assert Claims.owner_node("agent", "a1") == node()
+    assert Claims.owner_node("agent", "a1") == recorded_node()
 
     give(claim, instance(1))
     assert :taken = Claims.acquire("agent", "a1", org.id)

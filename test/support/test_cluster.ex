@@ -1,0 +1,153 @@
+defmodule Bree.TestCluster do
+  @moduledoc """
+  A second core node for tests (ADR 0028), started with OTP's `:peer`: its
+  own VM, instance and database connections, clustered with the test's node.
+  It runs what owns agents, and reaches the test node's `Bree.FakeRunner`, so
+  both nodes talk to the same sandboxes, as they would through the router.
+  """
+
+  @doc "Starts distribution here and a peer clustered with this node. Returns `{peer, node}`."
+  def start do
+    unless Node.alive?(),
+      do: {:ok, _} = Node.start(:"bree-test-#{System.unique_integer([:positive])}@127.0.0.1")
+
+    args =
+      Enum.flat_map(:code.get_path(), &[~c"-pa", &1]) ++
+        [~c"-setcookie", Atom.to_charlist(Node.get_cookie())]
+
+    {:ok, peer, node} =
+      :peer.start(%{
+        name: :"bree-peer-#{System.unique_integer([:positive])}",
+        host: ~c"127.0.0.1",
+        longnames: true,
+        connection: :standard_io,
+        args: args
+      })
+
+    env =
+      :bree
+      |> Application.get_all_env()
+      |> Keyword.update!(
+        Bree.Repo.Postgres,
+        &(&1 |> Keyword.delete(:pool) |> Keyword.put(:pool_size, 5))
+      )
+      |> Keyword.merge([
+        {Bree.Runner, [impl: Bree.TestCluster.Runner]},
+        {Bree.Substrate, [impl: Bree.TestCluster.Substrate]},
+        {Bree.Agents.Server, [idle_ms: 600_000, provision_retry_ms: 20, provision_wait_ms: 0]},
+        {Bree.Agents.Sweeper, [enabled: false]},
+        {Bree.Instance, [heartbeat_ms: 500]},
+        {:test_node, node()}
+      ])
+
+    {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
+    :ok = :peer.call(peer, __MODULE__, :boot, [env], 30_000)
+    true = Node.connect(node)
+    {peer, node}
+  end
+
+  @doc false
+  def boot(env) do
+    Application.put_all_env(bree: env, logger: [level: :warning])
+
+    for app <- [:logger, :postgrex, :ecto_sql, :phoenix_pubsub, :jason, :jose, :uuidv7],
+        do: {:ok, _} = Application.ensure_all_started(app)
+
+    owning = [Bree.Instance, Bree.Claims.Janitor, Bree.Agents.Supervisor]
+
+    children = [
+      Bree.Repo.Postgres,
+      {Phoenix.PubSub, name: Bree.PubSub},
+      %{
+        id: :owning,
+        type: :supervisor,
+        start: {Supervisor, :start_link, [owning, [strategy: :rest_for_one, max_restarts: 100]]}
+      }
+    ]
+
+    {:ok, pid} = Supervisor.start_link(children, strategy: :one_for_one)
+    Process.unlink(pid)
+    :ok
+  end
+
+  @doc "Runs on the peer: starts a conversation there, so its front agent is the peer's."
+  def create_conversation(org, principal) do
+    Bree.Repo.put_org(org.id)
+    {:ok, conversation} = Bree.Conversations.create(Bree.Scope.new(org, principal))
+    conversation
+  end
+
+  @doc "Runs on the peer: this node's instance id, and its server for the agent, if any."
+  def state(agent_id) do
+    {Bree.Instance.id(), Bree.Agents.Server.whereis(agent_id)}
+  rescue
+    # Between incarnations nothing that owns agents is running.
+    ArgumentError -> {Bree.Instance.id(), nil}
+  end
+
+  @doc "Runs on the peer: tells the agent's server here, if there is one, to look for work."
+  def poke(agent_id) do
+    with pid when is_pid(pid) <- Bree.Agents.Server.whereis(agent_id),
+         do: GenServer.cast(pid, :kick)
+
+    :ok
+  end
+
+  @doc false
+  def as(epoch, function, args) do
+    Bree.Runner.put_epoch(epoch)
+    apply(Bree.FakeRunner, function, args)
+  end
+end
+
+defmodule Bree.TestCluster.Runner do
+  @moduledoc "The peer's runner: the test node's `Bree.FakeRunner`, asked with the caller's epoch."
+  @behaviour Bree.Runner
+
+  defp call(function, args) do
+    :erpc.call(
+      Application.fetch_env!(:bree, :test_node),
+      Bree.TestCluster,
+      :as,
+      [Bree.Runner.epoch(), function, args]
+    )
+  catch
+    _, reason -> {:error, %{status: nil, error: "unreachable", message: inspect(reason)}}
+  end
+
+  @impl true
+  def info(t), do: call(:info, [t])
+  @impl true
+  def put_session(t, body), do: call(:put_session, [t, body])
+  @impl true
+  def send_acp(t, message), do: call(:send_acp, [t, message])
+  @impl true
+  def put_git(t, identity), do: call(:put_git, [t, identity])
+  @impl true
+  def start_services(t, services), do: call(:start_services, [t, services])
+  @impl true
+  def exec(t, body), do: call(:exec, [t, body])
+  @impl true
+  def archive_files(t, body), do: call(:archive_files, [t, body])
+  @impl true
+  def copy_files(from, to, body), do: call(:copy_files, [from, to, body])
+  @impl true
+  def copy_session(from, to, harness, cwd), do: call(:copy_session, [from, to, harness, cwd])
+
+  @impl true
+  def stream_log(t, after_seq, _wait, fun) do
+    with {:ok, entries} <- call(:read_log, [t, after_seq]) do
+      Enum.each(entries, fun)
+      Process.sleep(10)
+      :ok
+    end
+  end
+end
+
+defmodule Bree.TestCluster.Substrate do
+  @moduledoc "The peer's Substrate: every sandbox it's asked for exists."
+  def create_actor(_atespace, name, _template), do: {:ok, %{name: name}}
+  def put_egress_policy(_atespace, _name, _rules), do: {:ok, %{}}
+  def suspend_actor(_atespace, _name, _mode), do: {:ok, %{}}
+  def delete_actor(_atespace, _name), do: {:ok, %{}}
+end

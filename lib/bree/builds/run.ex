@@ -40,11 +40,9 @@ defmodule Bree.Builds.Run do
   def cancel(org, %Build{} = build) do
     _ = Builder.cancel_build(org.id, build.id)
 
-    case Claims.owner_node("build", build.id) do
-      nil -> stop_here(build.id)
-      node when node == node() -> stop_here(build.id)
-      node -> :erpc.cast(node, __MODULE__, :stop_here, [build.id])
-    end
+    stop_here(build.id)
+    owner = Claims.owner_node("build", build.id)
+    if owner not in [nil, node()], do: :erpc.cast(owner, __MODULE__, :stop_here, [build.id])
 
     case Builds.mark_failed(build, "the build was cancelled") do
       {:ok, build} ->

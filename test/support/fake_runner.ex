@@ -374,11 +374,18 @@ defmodule Bree.FakeRunner do
   end
 
   @impl true
-  def stream_log({_, actor} = t, after_seq, _wait, fun) do
-    fenced(t, fn ->
-      for e <- Agent.get(__MODULE__, &Map.get(&1, actor, [])), e["seq"] > after_seq, do: fun.(e)
+  def stream_log(t, after_seq, _wait, fun) do
+    with {:ok, entries} <- read_log(t, after_seq) do
+      Enum.each(entries, fun)
       Process.sleep(10)
       :ok
+    end
+  end
+
+  @doc "The log's entries after `after_seq`, as a request for them would get."
+  def read_log({_, actor} = t, after_seq) do
+    fenced(t, fn ->
+      {:ok, for(e <- Agent.get(__MODULE__, &Map.get(&1, actor, [])), e["seq"] > after_seq, do: e)}
     end)
   end
 
