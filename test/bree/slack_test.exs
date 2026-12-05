@@ -161,7 +161,19 @@ defmodule Bree.SlackTest do
   end
 
   # Front agents go quiet before the test ends, so nothing outlives its database.
-  defp settle, do: assert_receive({:suspended, _}, 5_000)
+  defp settle do
+    assert_receive({:suspended, _}, 5_000)
+    stopped(200)
+  end
+
+  # A server gives its agent up as it stops.
+  defp stopped(tries) do
+    cond do
+      DynamicSupervisor.which_children(Bree.Agents.ServerSupervisor) == [] -> :ok
+      tries == 0 -> flunk("an agent's server is still running")
+      true -> Process.sleep(10) && stopped(tries - 1)
+    end
+  end
 
   # The reply's full text, whether posted at once or streamed.
   defp reply(timeout \\ 5_000) do
@@ -436,6 +448,84 @@ defmodule Bree.SlackTest do
       assert %Message{status: "routed"} = Repo.reload!(row)
       said = from m in Bree.Conversations.Message, where: m.source == "human"
       assert Repo.aggregate(said, :count) == 2
+    end
+  end
+
+  describe "a thread's owner (ADR 0028)" do
+    defp instance(age_s) do
+      id = Ecto.UUID.generate()
+
+      Bree.Repo.Postgres.query!(
+        """
+        INSERT INTO core_instances (id, node, version, started_at, heartbeat_at)
+        VALUES ($1, 'other@host', '0', now(), now() - make_interval(secs => $2))
+        """,
+        [Ecto.UUID.dump!(id), age_s]
+      )
+
+      id
+    end
+
+    defp give_thread(ctx, thread_ts, instance_id) do
+      Repo.query!(
+        """
+        INSERT INTO coordinator_claims AS c (kind, key, org_id, instance_id, epoch, inserted_at, updated_at)
+        VALUES ('slack_thread', $1, $2, $3, nextval('coordinator_epochs'), now(), now())
+        ON CONFLICT (kind, key) DO UPDATE SET instance_id = EXCLUDED.instance_id, epoch = EXCLUDED.epoch
+        """,
+        [
+          "#{ctx.connection.id}/C1/#{thread_ts}",
+          Ecto.UUID.dump!(ctx.org.id),
+          Ecto.UUID.dump!(instance_id)
+        ]
+      )
+    end
+
+    test "a thread another live instance owns is its to handle; one whose owner is gone is taken",
+         ctx do
+      give_thread(ctx, "950.1", instance(1))
+      Phoenix.PubSub.subscribe(Bree.PubSub, "slack-thread:#{ctx.connection.id}/C1/950.1")
+
+      Events.receive(event(mention("UADA", "950.1", "who has this?")))
+      assert_receive {:told, {:inbound, _}}
+      assert Registry.lookup(Bree.Slack.Registry, {ctx.connection.id, "C1", "950.1"}) == []
+      assert %Message{status: "received", attempts: 0} = Repo.one!(Message)
+
+      give_thread(ctx, "950.1", instance(60))
+      Slack.Sweeper.sweep(0)
+      assert reply() =~ "who has this?"
+      settle()
+    end
+
+    @tag :capture_log
+    test "a server whose thread was taken over posts nothing more", ctx do
+      Events.receive(event(mention("UADA", "960.1", "hi")))
+      assert reply() =~ "hi"
+      settle()
+      server = server(ctx, "960.1")
+      ref = Process.monitor(server)
+      thread = Repo.one!(Thread)
+      front = Slack.Threads.front_agent(thread)
+      now = DateTime.utc_now()
+
+      run =
+        Repo.insert!(%Bree.Agents.Run{
+          org_id: front.org_id,
+          agent_id: front.id,
+          status: "completed",
+          started_at: now,
+          ended_at: now
+        })
+
+      chunk_event(run, front.event_cursor + 1001, "Not from the old owner.")
+      give_thread(ctx, "960.1", instance(1))
+
+      GenServer.cast(server, {:run_ended, run.id})
+      assert_receive {:DOWN, ^ref, :process, ^server, _}, 2_000
+      refute_received {:slack, "chat.postMessage", %{"markdown_text" => "Not from" <> _}}
+      assert Repo.all(from p in Post, where: p.subject_id == ^run.id) == []
+      Process.sleep(100)
+      assert Registry.lookup(Bree.Slack.Registry, {ctx.connection.id, "C1", "960.1"}) == []
     end
   end
 

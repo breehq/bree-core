@@ -4,12 +4,16 @@ defmodule Bree.Slack.ThreadServer do
   what Bree posts there stays in order. It takes in the thread's messages, and
   posts the front agent's replies (streamed while the agent writes) and the
   status of the thread's tasks. Started on demand; stops when the thread is quiet.
+
+  A thread has one server among all core nodes: the one on the instance that
+  holds its claim (ADR 0028). What it's told reaches it by broadcast when it
+  runs elsewhere; that's a hint, and the sweeper hands back what was missed.
   """
   use GenServer, restart: :transient
   require Logger
 
   import Ecto.Query
-  alias Bree.{Agents, Audit, Conversations, Repo, Scope, Slack}
+  alias Bree.{Agents, Audit, Claims, Conversations, Repo, Scope, Slack}
   alias Bree.Accounts.Organization
   alias Bree.Slack.{API, Connection, Message, Post, Text, Thread, Threads}
 
@@ -34,19 +38,33 @@ defmodule Bree.Slack.ThreadServer do
   defp cast(key, message) do
     Repo.after_commit(fn ->
       case ensure_started(key) do
-        {:ok, pid} -> GenServer.cast(pid, message)
-        {:error, e} -> Logger.error("starting a slack thread server failed: #{inspect(e)}")
+        {:ok, pid} ->
+          GenServer.cast(pid, message)
+
+        :elsewhere ->
+          Phoenix.PubSub.broadcast(Bree.PubSub, topic(key), {:told, message})
+
+        {:error, e} ->
+          Logger.error("starting a slack thread server failed: #{inspect(e)}")
       end
     end)
   end
 
+  # `:elsewhere` when a live instance other than this one owns the thread.
   defp ensure_started({_org, connection_id, channel, thread_ts} = key) do
     case DynamicSupervisor.start_child(@supervisor, {__MODULE__, key}) do
       {:ok, pid} -> {:ok, pid}
       {:error, {:already_started, pid}} -> {:ok, pid}
+      :ignore -> :elsewhere
       {:error, e} -> {:error, {e, {connection_id, channel, thread_ts}}}
     end
   end
+
+  defp topic({_org, connection_id, channel, thread_ts}),
+    do: "slack-thread:" <> claim_key(connection_id, channel, thread_ts)
+
+  defp claim_key(connection_id, channel, thread_ts),
+    do: Enum.join([connection_id, channel, thread_ts], "/")
 
   def start_link({_org, connection_id, channel, thread_ts} = key),
     do: GenServer.start_link(__MODULE__, key, name: via({connection_id, channel, thread_ts}))
@@ -59,8 +77,21 @@ defmodule Bree.Slack.ThreadServer do
   ## Server
 
   @impl true
-  def init({org_id, connection_id, channel, thread_ts}) do
+  def init({org_id, connection_id, channel, thread_ts} = key) do
     Repo.put_org(org_id)
+
+    case Claims.acquire("slack_thread", claim_key(connection_id, channel, thread_ts), org_id) do
+      {:ok, claim} ->
+        Claims.hold(claim)
+        Phoenix.PubSub.subscribe(Bree.PubSub, topic(key))
+        {:ok, start(key)}
+
+      :taken ->
+        :ignore
+    end
+  end
+
+  defp start({org_id, connection_id, channel, thread_ts}) do
     connection = Repo.get!(Connection, connection_id)
 
     thread =
@@ -91,7 +122,15 @@ defmodule Bree.Slack.ThreadServer do
       }
       |> follow()
 
-    {:ok, state}
+    state
+  end
+
+  # Whoever handles the thread next can take it at once.
+  @impl true
+  def terminate(_reason, _state) do
+    for claim <- Claims.held(), do: Claims.release(claim)
+  catch
+    _, _ -> :ok
   end
 
   @impl true
@@ -105,9 +144,11 @@ defmodule Bree.Slack.ThreadServer do
   def handle_cast({:message_failed, id}, state),
     do: {:noreply, state |> message_failed(id) |> quiet()}
 
+  @impl true
+  def handle_info({:told, message}, state), do: handle_cast(message, state)
+
   # The agent's log entries arrive in order, numbered without gaps. After a
   # gap, what the agent wrote is read from the log again.
-  @impl true
   def handle_info({:event, %{seq: seq} = event}, state) do
     cond do
       state.seq != nil and seq <= state.seq ->
