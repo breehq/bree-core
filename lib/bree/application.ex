@@ -8,12 +8,14 @@ defmodule Bree.Application do
   @impl true
   def start(_type, _args) do
     Logger.add_handlers(:bree)
+    Bree.Jobs.attach()
 
     # Everything after Bree.SingleNode runs only while this node holds its
     # lock, and stops with it.
     single_node =
       [
         Bree.SingleNode,
+        {Oban, Application.fetch_env!(:bree, Oban)},
         Bree.Auth.SetupCodes,
         Bree.Runtimes.Supervisor,
         Bree.Agents.Supervisor,

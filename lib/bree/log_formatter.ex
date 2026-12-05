@@ -8,7 +8,8 @@ defmodule Bree.LogFormatter do
 
   @keys ~w(request_id org_id principal_id agent_id actor run_id task_id environment build_id
            tree template warm_tag image trace_id git_app provider event delivery
-           team_id channel thread_ts slack_message slack_post message_id conversation_id)a
+           team_id channel thread_ts slack_message slack_post message_id conversation_id
+           job worker queue attempt)a
 
   def format(%{level: level, msg: msg, meta: meta}, _config) do
     msg = if meta[:secret], do: {:string, "(withheld: this message carries a secret)"}, else: msg

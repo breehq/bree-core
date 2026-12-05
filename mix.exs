@@ -53,6 +53,7 @@ defmodule Bree.MixProject do
       {:uuidv7, "~> 1.0"},
       {:grpc, "~> 1.1"},
       {:protobuf, "~> 0.17.1"},
+      {:oban, "~> 2.24"},
       {:mox, "~> 1.2", only: :test}
     ]
   end

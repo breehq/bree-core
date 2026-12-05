@@ -15,6 +15,16 @@ config :bree, BreeWeb.Endpoint,
   ],
   pubsub_server: Bree.PubSub
 
+# Jobs (ADR 0028), on the core's own database.
+config :bree, Oban,
+  repo: Bree.Repo.Postgres,
+  engine: Oban.Engines.Basic,
+  queues: [events: 10, provisioning: 5, sweeps: 1],
+  plugins: [
+    {Oban.Plugins.Pruner, max_age: 7 * 86_400},
+    {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)}
+  ]
+
 config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC
 
 config :bree, Bree.ActorAuth,
