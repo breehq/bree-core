@@ -125,6 +125,18 @@ defmodule Bree.Claims do
     end
   end
 
+  @doc "Gives up this instance's claim on a coordinator whose process is gone."
+  def abandon(kind, key) do
+    Repo.update_all(
+      from(c in Claim,
+        where: c.kind == ^kind and c.key == ^key and c.instance_id == ^Instance.id()
+      ),
+      set: [instance_id: nil, updated_at: DateTime.utc_now()]
+    )
+
+    :ok
+  end
+
   @doc "The claim, if this instance owns it: as after it was handed here."
   def mine(kind, key) do
     Repo.one(

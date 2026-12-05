@@ -188,7 +188,7 @@ defmodule BreeWeb.Api.BuildController do
       min(remaining, Bree.recheck_ms()) ->
         cond do
           Builds.get(build.org_id, build.id).status in ["ready", "failed"] -> finish(conn, build)
-          remaining == 0 -> conn
+          remaining == 0 or Bree.Instance.draining?() -> conn
           true -> loop(conn, build, deadline)
         end
     end

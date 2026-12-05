@@ -28,7 +28,8 @@ defmodule BreeWeb.Api.EventStream do
   defp loop(conn, agent_id, cursor, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
-    if remaining <= 0 do
+    # A draining node ends the stream: its client asks another from where it was.
+    if remaining <= 0 or Bree.Instance.draining?() do
       conn
     else
       read? =

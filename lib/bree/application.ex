@@ -11,7 +11,8 @@ defmodule Bree.Application do
     Bree.Jobs.attach()
 
     # Everything after Bree.Instance runs only while this node's instance is
-    # live, and stops with it (ADR 0028).
+    # live, and stops with it (ADR 0028). Bree.Drain is last, so it's stopped
+    # first, while the rest still runs.
     owning =
       [
         Bree.Instance,
@@ -24,7 +25,7 @@ defmodule Bree.Application do
         {Registry, keys: :unique, name: Bree.Builds.Warming},
         Bree.Slack.Supervisor,
         BreeWeb.Endpoint
-      ] ++ webhook_listener()
+      ] ++ webhook_listener() ++ [Bree.Drain]
 
     children = [
       BreeWeb.Telemetry,

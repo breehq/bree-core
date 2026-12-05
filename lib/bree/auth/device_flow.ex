@@ -199,8 +199,11 @@ defmodule Bree.Auth.DeviceFlow do
     end
 
     case reload(auth) do
-      %{status: "pending"} = auth when remaining > 0 -> decided(auth, deadline)
-      auth -> auth
+      %{status: "pending"} = auth when remaining > 0 ->
+        if Bree.Instance.draining?(), do: auth, else: decided(auth, deadline)
+
+      auth ->
+        auth
     end
   end
 

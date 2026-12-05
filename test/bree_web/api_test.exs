@@ -108,6 +108,39 @@ defmodule BreeWeb.ApiTest do
                body |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
     end
 
+    test "a draining node isn't ready, and ends the requests it holds open", %{
+      conn: conn,
+      auth: auth
+    } do
+      on_exit(fn ->
+        :persistent_term.put({Bree.Instance, :draining}, false)
+
+        {:ok, db} =
+          Bree.Repo.Postgres.config()
+          |> Keyword.take(~w(hostname port username password database)a)
+          |> Postgrex.start_link()
+
+        Postgrex.query!(db, "UPDATE core_instances SET draining = false", [])
+        GenServer.stop(db)
+      end)
+
+      c = conn |> api(auth) |> post("/api/v0/conversations", %{}) |> json_response(201)
+      assert conn |> get("/readyz") |> response(200)
+
+      following =
+        Task.async(fn ->
+          conn |> api(auth) |> get("/api/v0/conversations/#{c["id"]}/events?wait=30")
+        end)
+
+      Process.sleep(100)
+      # With no other node, the agent's server stays where it is.
+      assert %{handed: 0, cold: 0, kept: kept} = Bree.Drain.drain()
+      assert kept >= 1
+      assert %{status: 200} = Task.await(following, 3_000)
+      assert conn |> get("/readyz") |> response(503)
+      assert conn |> get("/livez") |> response(200)
+    end
+
     test "a build's end is still sent", %{conn: conn, auth: auth} do
       {org, ada} =
         Bree.Repo.system(fn ->

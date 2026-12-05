@@ -70,7 +70,7 @@ defmodule Bree.Builds.Run do
   @doc false
   def run(org, %Build{} = build, opts \\ []) do
     Bree.Repo.put_org(org.id)
-    {:ok, _} = Registry.register(Bree.Builds.Runs, build.id, nil)
+    {:ok, _} = Registry.register(Bree.Builds.Runs, build.id, org.id)
 
     Logger.metadata(
       org_id: org.id,
