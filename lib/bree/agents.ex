@@ -20,7 +20,7 @@ defmodule Bree.Agents do
   def subscribe(agent), do: Phoenix.PubSub.subscribe(@pubsub, topic(agent))
 
   def broadcast(agent_id, message),
-    do: Phoenix.PubSub.broadcast(@pubsub, topic(agent_id), message)
+    do: Repo.after_commit(fn -> Phoenix.PubSub.broadcast(@pubsub, topic(agent_id), message) end)
 
   @doc """
   Creates a pending agent. The actor is created when the agent's server first
@@ -52,9 +52,17 @@ defmodule Bree.Agents do
   Sends a message to an agent as `principal`. `source` is `"human"`,
   `"front_agent"` or `"core"`. `conversation:` is where it was said: a front
   agent's own conversation, or for a task, the conversation its outcome goes
-  to (none when sent to the task directly).
+  to (none when sent to the task directly). With `key:`, the agent is sent the
+  message once, however often this is called.
   """
   def send_message(%Agent{} = agent, %Principal{} = principal, body, source, opts \\ []) do
+    case opts[:key] && Repo.get_by(Message, agent_id: agent.id, key: opts[:key]) do
+      %Message{} = sent -> {:ok, sent}
+      _ -> insert_message(agent, principal, body, source, opts)
+    end
+  end
+
+  defp insert_message(agent, principal, body, source, opts) do
     conversation_id =
       if agent.kind == "front", do: agent.conversation_id, else: opts[:conversation]
 
@@ -64,6 +72,7 @@ defmodule Bree.Agents do
       agent_id: agent.id,
       principal_id: principal.id,
       source: source,
+      key: opts[:key],
       status: "queued"
     }
     |> Message.changeset(%{body: body})
@@ -217,38 +226,36 @@ defmodule Bree.Agents do
     )
   end
 
-  @doc "Stores a log entry once (by `seq`) in `run_id`, and advances the agent's cursor."
-  def store_event!(%Agent{} = agent, %{"seq" => seq, "type" => type} = raw, run_id) do
-    {_, rows} =
-      Repo.insert_all(
-        Event,
-        [
-          %{
-            id: UUIDv7.generate(),
-            org_id: agent.org_id,
-            agent_id: agent.id,
-            run_id: run_id,
-            seq: seq,
-            type: type,
-            payload: raw,
-            inserted_at: DateTime.utc_now()
-          }
-        ],
-        on_conflict: :nothing,
-        conflict_target: [:agent_id, :seq],
-        returning: true
-      )
+  @doc "The `seq` of the last log entry handled for the agent."
+  def cursor(agent_id),
+    do: Repo.one!(from a in Agent, where: a.id == ^agent_id, select: a.event_cursor)
 
-    Repo.update_all(from(a in Agent, where: a.id == ^agent.id and a.event_cursor < ^seq),
-      set: [event_cursor: seq]
+  @doc "`cursor/1`, held against other writers until the transaction ends."
+  def lock_cursor(agent_id) do
+    Repo.one!(
+      from a in Agent, where: a.id == ^agent_id, select: a.event_cursor, lock: "FOR UPDATE"
     )
+  end
 
-    case rows do
-      [event] -> broadcast(agent.id, {:event, event})
-      [] -> :ok
-    end
+  @doc """
+  Stores a log entry in `run_id` and moves the agent's cursor to it. Called in
+  the transaction that holds `lock_cursor/1` and makes the entry's changes, so
+  the cursor only ever covers entries that were handled.
+  """
+  def store_event!(%Agent{} = agent, %{"seq" => seq, "type" => type} = raw, run_id) do
+    event =
+      Repo.insert!(%Event{
+        org_id: agent.org_id,
+        agent_id: agent.id,
+        run_id: run_id,
+        seq: seq,
+        type: type,
+        payload: raw
+      })
 
-    rows
+    Repo.update_all(from(a in Agent, where: a.id == ^agent.id), set: [event_cursor: seq])
+    broadcast(agent.id, {:event, event})
+    event
   end
 
   def list_events(agent_id, after_seq, limit \\ 500) do

@@ -494,7 +494,7 @@ defmodule Bree.Tasks do
         status -> "#{status} (#{run.stop_reason})"
       end
 
-    relay(task, Agents.run_messages(run.id), """
+    relay(task, Agents.run_messages(run.id), "run-ended:" <> run.id, """
     Task "#{task.title}" (#{task.id}) #{outcome}. Status: #{task.status}.
 
     #{steered(Agents.run_messages(run.id))}The task agent's last output:
@@ -569,7 +569,7 @@ defmodule Bree.Tasks do
     task = Repo.get_by!(Task, agent_id: agent.id)
     task = if task.status == "cancelled", do: task, else: set_status(task, "failed")
 
-    relay(task, [message], """
+    relay(task, [message], "message-failed:" <> message.id, """
     A message to task "#{task.title}" (#{task.id}) didn't reach its agent: #{message.error}
     > #{tail(message.body, 500)}
     """)
@@ -585,8 +585,8 @@ defmodule Bree.Tasks do
     end)
   end
 
-  # Each conversation with a message in it hears about it; when none, the task's origin.
-  defp relay(task, messages, body) do
+  # Each conversation with a message in it hears about it, once per `key`; when none, the task's origin.
+  defp relay(task, messages, key, body) do
     targets =
       case messages |> Enum.filter(& &1.conversation_id) |> Enum.group_by(& &1.conversation_id) do
         by when by == %{} and is_nil(task.conversation_id) ->
@@ -606,7 +606,7 @@ defmodule Bree.Tasks do
           from a in Agent, where: a.conversation_id == ^conversation_id and a.kind == "front"
         )
 
-      Agents.send_message(front, Repo.get!(Principal, principal_id), body, "core")
+      Agents.send_message(front, Repo.get!(Principal, principal_id), body, "core", key: key)
     end
 
     :ok
@@ -617,13 +617,15 @@ defmodule Bree.Tasks do
     task = task |> Ecto.Changeset.change(changes) |> Repo.update!()
     Bree.Slack.Threads.task_changed(task)
 
-    if task.conversation_id,
-      do:
+    if task.conversation_id do
+      Repo.after_commit(fn ->
         Phoenix.PubSub.broadcast(
           Bree.PubSub,
           "conversation:" <> task.conversation_id,
           {:task, task}
         )
+      end)
+    end
 
     task
   end

@@ -32,10 +32,12 @@ defmodule Bree.Slack.ThreadServer do
     do: cast({t.org_id, t.connection_id, t.channel, t.thread_ts}, message)
 
   defp cast(key, message) do
-    case ensure_started(key) do
-      {:ok, pid} -> GenServer.cast(pid, message)
-      {:error, e} -> Logger.error("starting a slack thread server failed: #{inspect(e)}")
-    end
+    Repo.after_commit(fn ->
+      case ensure_started(key) do
+        {:ok, pid} -> GenServer.cast(pid, message)
+        {:error, e} -> Logger.error("starting a slack thread server failed: #{inspect(e)}")
+      end
+    end)
   end
 
   defp ensure_started({_org, connection_id, channel, thread_ts} = key) do

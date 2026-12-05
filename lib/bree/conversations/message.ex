@@ -8,6 +8,9 @@ defmodule Bree.Conversations.Message do
   A message is sent to the agent as soon as it can be (ADR 0020): `queued`,
   then `sent`, then `inserted` once the agent took it in, into `run_id`.
   `failed` and `cancelled` messages never reached the agent.
+
+  `key` names what a message from the core is about, such as a run that ended:
+  an agent is sent one message per key.
   """
   use Bree.Schema
 
@@ -20,6 +23,7 @@ defmodule Bree.Conversations.Message do
     field :principal_id, :binary_id
     field :source, :string
     field :body, :string
+    field :key, :string
     field :status, :string, default: "queued"
     field :run_id, :binary_id
     field :acp_message_id, :string

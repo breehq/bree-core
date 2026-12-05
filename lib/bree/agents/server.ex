@@ -33,7 +33,9 @@ defmodule Bree.Agents.Server do
 
   @doc "Makes sure the agent's server runs and looks for queued work."
   def kick(%{id: _, org_id: _} = agent) do
-    with {:ok, pid} <- ensure_started(agent), do: GenServer.cast(pid, :kick)
+    Repo.after_commit(fn ->
+      with {:ok, pid} <- ensure_started(agent), do: GenServer.cast(pid, :kick)
+    end)
   end
 
   @doc "Stops the agent's work in progress with ACP `session/cancel`."
@@ -374,10 +376,68 @@ defmodule Bree.Agents.Server do
   # The runner numbers its own log; a moved agent's events continue after the old sandbox's.
   defp runner_event(event, state) do
     event = Map.update!(event, "seq", &(&1 + state.agent.seq_offset))
-    state = opens_run(event, state)
-    Agents.store_event!(state.agent, event, state.run && state.run.id)
-    state |> handle_event(event) |> settle()
+    reply = reply(state, event)
+
+    # The runner takes one answer per request, so answering again after a crash is safe.
+    if reply && event["seq"] > Agents.cursor(state.agent.id), do: answer(state, reply.response)
+
+    # An entry is handled once: what it changes commits with the cursor, or not at all.
+    {:ok, handled} =
+      Repo.transact(fn ->
+        if Agents.lock_cursor(state.agent.id) >= event["seq"] do
+          {:ok, :handled_before}
+        else
+          state = opens_run(event, state)
+          Agents.store_event!(state.agent, event, state.run && state.run.id)
+          {:ok, handle_event(state, event, reply)}
+        end
+      end)
+
+    case handled do
+      :handled_before -> state
+      {state, nil} -> settle(state)
+      {state, ended} -> state |> after_run(ended) |> settle()
+    end
   end
+
+  # What the core answers to a request from the harness, decided before the entry is stored.
+  defp reply(state, %{
+         "type" => "acp",
+         "from" => "agent",
+         "message" => %{"id" => id, "method" => "session/request_permission", "params" => params}
+       }) do
+    {decision, option_id} = Policy.permission(state.agent, params)
+
+    outcome =
+      if option_id,
+        do: %{outcome: "selected", optionId: option_id},
+        else: %{outcome: "cancelled"}
+
+    %{
+      response: %{jsonrpc: "2.0", id: id, result: %{outcome: outcome}},
+      audit: [
+        outcome: Atom.to_string(decision),
+        data: %{request: params["title"], option: option_id}
+      ]
+    }
+  end
+
+  defp reply(_state, %{
+         "type" => "acp",
+         "from" => "agent",
+         "message" => %{"id" => id, "method" => method}
+       }) do
+    %{
+      response: %{
+        jsonrpc: "2.0",
+        id: id,
+        error: %{code: -32601, message: "Bree doesn't support #{method}"}
+      },
+      audit: nil
+    }
+  end
+
+  defp reply(_state, _event), do: nil
 
   # A run opens when the agent leaves idle, or takes in a message while idle.
   defp opens_run(event, %{run: nil} = state) do
@@ -405,35 +465,43 @@ defmodule Bree.Agents.Server do
 
   defp opens_run(_event, state), do: state
 
-  defp handle_event(state, %{"type" => "acp", "from" => from, "message" => message} = event)
+  # Returns the state and the run the entry ended, if it ended one.
+  defp handle_event(state, _event, %{audit: audit}) do
+    if audit do
+      principal = Agents.acting_principal(state.agent.id)
+
+      Audit.record!(
+        state.agent.org_id,
+        "permission.decided",
+        [principal_id: principal && principal.id, agent_id: state.agent.id] ++ audit
+      )
+    end
+
+    {state, nil}
+  end
+
+  defp handle_event(
+         state,
+         %{"type" => "acp", "from" => from, "message" => message} = event,
+         nil
+       )
        when from in ["agent", "runner"] do
     case {message, Agents.update_of(event)} do
       {_, %{"sessionUpdate" => "state_update", "state" => "idle"} = update} ->
         end_run(state, update)
 
-      {%{"id" => id, "method" => "session/request_permission", "params" => params}, _}
-      when from == "agent" ->
-        permission(state, id, params)
-
-      {%{"id" => id, "method" => method}, _} when from == "agent" ->
-        answer(state, %{
-          jsonrpc: "2.0",
-          id: id,
-          error: %{code: -32601, message: "Bree doesn't support #{method}"}
-        })
-
       {%{"id" => id} = response, _} when not is_map_key(response, "method") ->
-        answered(state, to_string(id), response)
+        {answered(state, to_string(id), response), nil}
 
       _ ->
-        state
+        {state, nil}
     end
   end
 
-  defp handle_event(state, %{"type" => "harness_started", "resumed" => true}),
-    do: %{state | restarted: state.run != nil}
+  defp handle_event(state, %{"type" => "harness_started", "resumed" => true}, nil),
+    do: {%{state | restarted: state.run != nil}, nil}
 
-  defp handle_event(state, _event), do: state
+  defp handle_event(state, _event, nil), do: {state, nil}
 
   defp answered(state, id, response) do
     case Agents.get_message(state.agent.id, id) do
@@ -460,7 +528,7 @@ defmodule Bree.Agents.Server do
     end
   end
 
-  defp end_run(%{run: nil} = state, _update), do: state
+  defp end_run(%{run: nil} = state, _update), do: {state, nil}
 
   defp end_run(%{run: run} = state, update) do
     stop_reason = update["stopReason"]
@@ -484,7 +552,7 @@ defmodule Bree.Agents.Server do
     Logger.info("run #{status} (#{stop_reason || error})", run_id: run.id)
     Bree.Tasks.run_ended(state.agent, run)
     Bree.Slack.Threads.run_ended(state.agent, run)
-    after_run(%{state | run: nil, restarted: false}, run)
+    {%{state | run: nil, restarted: false}, run}
   end
 
   ## Moving (ADR 0022)
@@ -606,25 +674,6 @@ defmodule Bree.Agents.Server do
       messages ->
         Repo.get!(Principal, List.last(messages).principal_id)
     end
-  end
-
-  defp permission(state, id, params) do
-    {decision, option_id} = Policy.permission(state.agent, params)
-    principal = Agents.acting_principal(state.agent.id)
-
-    Audit.record!(state.agent.org_id, "permission.decided",
-      principal_id: principal && principal.id,
-      agent_id: state.agent.id,
-      outcome: Atom.to_string(decision),
-      data: %{request: params["title"], option: option_id}
-    )
-
-    outcome =
-      if option_id,
-        do: %{outcome: "selected", optionId: option_id},
-        else: %{outcome: "cancelled"}
-
-    answer(state, %{jsonrpc: "2.0", id: id, result: %{outcome: outcome}})
   end
 
   defp answer(state, response) do

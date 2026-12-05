@@ -495,6 +495,108 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
+  describe "handling the runner's log" do
+    @tag :capture_log
+    test "a run's end that fails halfway is handled again, in full", ctx do
+      {front, tool_ctx} = front(ctx)
+
+      # The first message the core sends anyone fails to insert.
+      for sql <- [
+            "CREATE SEQUENCE failing_relays",
+            """
+            CREATE FUNCTION fail_first_relay() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              IF nextval('failing_relays') = 1 THEN RAISE EXCEPTION 'no relay yet'; END IF;
+              RETURN NEW;
+            END $$
+            """,
+            """
+            CREATE TRIGGER fail_first_relay BEFORE INSERT ON messages
+              FOR EACH ROW WHEN (NEW.source = 'core') EXECUTE FUNCTION fail_first_relay()
+            """
+          ],
+          do: Bree.Repo.Postgres.query!(sql)
+
+      {:ok, %{task_id: id}} =
+        StartTask.call(tool_ctx, %{
+          "title" => "Bump deps",
+          "instructions" => "Update mix deps",
+          "repository" => "acme/api"
+        })
+
+      relay = wait_for_message(front, "core", 1)
+      assert relay.body =~ ~s(Task "Bump deps")
+      {:ok, task} = Tasks.get(ctx.org.id, id)
+      assert task.status == "idle"
+      agent = Tasks.agent!(task)
+      assert [%Run{status: "completed"}] = Repo.all(from r in Run, where: r.agent_id == ^agent.id)
+      wait_until(fn -> length(messages(front, "core")) == 1 and not Agents.busy?(front.id) end)
+      assert length(messages(front, "core")) == 1
+      stop_servers()
+    end
+
+    test "an entry handled before changes nothing", ctx do
+      {front, _} = front(ctx)
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
+      wait_until(fn -> Repo.reload(held).status == "inserted" end)
+
+      ended =
+        Repo.one!(
+          from e in Agents.Event,
+            where:
+              e.agent_id == ^front.id and
+                fragment("?->'message'->'params'->'update'->>'state' = 'idle'", e.payload),
+            select: e.payload
+        )
+
+      server = Bree.Agents.Server.whereis(front.id)
+      send(server, {:runner_event, ended})
+      _ = :sys.get_state(server)
+      assert %Run{status: "running"} = Repo.get!(Run, Repo.reload(held).run_id)
+
+      assert Repo.aggregate(from(e in Agents.Event, where: e.agent_id == ^front.id), :count) ==
+               Repo.reload(front).event_cursor
+
+      stop_servers()
+    end
+
+    test "an agent has one running run at most", ctx do
+      {front, _} = front(ctx)
+      Agents.start_run!(front)
+      assert_raise Ecto.ConstraintError, fn -> Agents.start_run!(front) end
+      stop_servers()
+    end
+
+    test "a run's outcome is relayed once", ctx do
+      {front, tool_ctx} = front(ctx)
+
+      {:ok, %{task_id: id}} =
+        StartTask.call(tool_ctx, %{
+          "title" => "Bump deps",
+          "instructions" => "Update mix deps",
+          "repository" => "acme/api"
+        })
+
+      wait_for_message(front, "core", 1)
+      {:ok, task} = Tasks.get(ctx.org.id, id)
+      agent = Tasks.agent!(task)
+      run = Repo.one!(from r in Run, where: r.agent_id == ^agent.id)
+      Tasks.run_ended(agent, run)
+      assert length(messages(front, "core")) == 1
+      stop_servers()
+    end
+  end
+
+  # A conversation whose front agent has answered once.
+  defp front(ctx) do
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, m} = Conversations.say(ctx.scope, conv, "hello")
+    assert_run(m, "completed")
+    front = Repo.reload(conv.front_agent)
+    {front, %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}}
+  end
+
   # Servers outlive the test process, and with it Mox's stubs.
   defp stop_servers do
     for {_, pid, _, _} <- DynamicSupervisor.which_children(Bree.Agents.ServerSupervisor),

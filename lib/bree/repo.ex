@@ -13,6 +13,7 @@ defmodule Bree.Repo do
   @scope :bree_repo_scope
   @tx_scope :bree_repo_tx_scope
   @result :bree_repo_result
+  @after_commit :bree_repo_after_commit
 
   @type scope :: {:org, Ecto.UUID.t()} | :system
 
@@ -105,6 +106,20 @@ defmodule Bree.Repo do
 
   def transact(fun, opts \\ []), do: run(fn -> Pg.transact(fun, opts) end)
 
+  @doc """
+  Runs `fun` once the caller's transaction has committed, or at once outside
+  one. For telling other processes about rows they can only read then. Dropped
+  when the transaction rolls back.
+  """
+  def after_commit(fun) when is_function(fun, 0) do
+    case Process.get(@after_commit) do
+      nil -> fun.()
+      queued -> Process.put(@after_commit, [fun | queued])
+    end
+
+    :ok
+  end
+
   defdelegate rollback(value), to: Pg
   defdelegate in_transaction?, to: Pg
 
@@ -121,21 +136,31 @@ defmodule Bree.Repo do
   # A nested rollback inside `fun` (a failed `transact`) rolls this transaction back
   # too; the caller still gets `fun`'s own result.
   defp in_scoped_transaction(scope, fun) do
-    outcome =
-      Pg.transaction(fn ->
-        Process.put(@tx_scope, scope)
+    Process.put(@after_commit, [])
 
-        try do
-          declare(scope)
-          result = fun.()
-          Process.put(@result, result)
-          result
-        after
-          Process.delete(@tx_scope)
-        end
-      end)
+    outcome =
+      try do
+        Pg.transaction(fn ->
+          Process.put(@tx_scope, scope)
+
+          try do
+            declare(scope)
+            result = fun.()
+            Process.put(@result, result)
+            result
+          after
+            Process.delete(@tx_scope)
+          end
+        end)
+      catch
+        kind, reason ->
+          Process.delete(@after_commit)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
 
     stashed = Process.delete(@result)
+    queued = Process.delete(@after_commit) || []
+    if match?({:ok, _}, outcome), do: queued |> Enum.reverse() |> Enum.each(& &1.())
 
     case outcome do
       {:ok, result} -> result
