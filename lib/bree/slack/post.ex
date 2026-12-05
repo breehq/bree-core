@@ -9,7 +9,8 @@ defmodule Bree.Slack.Post do
   owed and nothing was sent, `posting` while a call may be under way,
   `streaming` once a reply's stream is open (`ts` is its message, `sent` the
   bytes of the reply streamed so far), then `posted`, `empty` (a run that
-  wrote nothing) or `failed`.
+  wrote nothing), `failed`, or `abandoned`: a claim whose server stopped before
+  it kept Slack's answer, which is never posted again.
   """
   use Bree.Schema
 

@@ -523,7 +523,7 @@ defmodule Bree.Slack.ThreadServer do
       from p in Post,
         where:
           p.kind == "reply" and p.subject_id == ^run_id and
-            p.status in ["posted", "empty", "failed"]
+            p.status in ["posted", "empty", "failed", "abandoned"]
     )
   end
 
@@ -584,7 +584,7 @@ defmodule Bree.Slack.ThreadServer do
 
     posted? =
       case Repo.get_by(Post, kind: "reply", subject_id: run_id) do
-        %Post{status: status} when status in ["posted", "empty", "failed"] -> false
+        %Post{status: status} when status in ["posted", "empty", "failed", "abandoned"] -> false
         %Post{status: "streaming"} = post -> stop_stream(state, run, post)
         _ -> post_reply(state, run)
       end
@@ -677,11 +677,9 @@ defmodule Bree.Slack.ThreadServer do
   end
 
   # Takes the post for `{kind, subject}` before Slack is called, so it's posted
-  # once: a post nobody has, one only owed, or one whose claim is older than
-  # any call to Slack lasts, which a server that stopped left behind.
+  # once: a post nobody has, or one only owed.
   defp claim(state, kind, subject_id) do
     now = DateTime.utc_now()
-    abandoned = DateTime.add(now, -claim_ms(), :millisecond)
 
     {_, posts} =
       Repo.insert_all(
@@ -701,19 +699,48 @@ defmodule Bree.Slack.ThreadServer do
         on_conflict:
           from(p in Post,
             update: [set: [status: "posting", updated_at: ^now]],
-            where:
-              p.status == "pending" or
-                (p.status == "posting" and is_nil(p.ts) and p.updated_at < ^abandoned)
+            where: p.status == "pending"
           ),
         conflict_target: [:kind, :subject_id],
         returning: true
       )
 
     case posts do
-      [post] -> {:ok, post}
-      [] -> :taken
+      [post] ->
+        {:ok, post}
+
+      [] ->
+        abandon(kind, subject_id, DateTime.add(now, -claim_ms(), :millisecond))
+        :taken
     end
   end
+
+  # A claim older than any call to Slack lasts, with no answer kept, was left
+  # by a server that stopped mid-call. Slack may have the post or not, so it's
+  # given up: a missing post is better than a second one.
+  defp abandon(kind, subject_id, before) do
+    {_, posts} =
+      Repo.update_all(
+        from(p in Post,
+          where:
+            p.kind == ^kind and p.subject_id == ^subject_id and p.status == "posting" and
+              is_nil(p.ts) and p.updated_at < ^before,
+          select: p
+        ),
+        set: [status: "abandoned", updated_at: DateTime.utc_now()]
+      )
+
+    for post <- posts do
+      Logger.error(
+        "a slack #{kind} post was claimed and never confirmed; it may not have reached slack, and it won't be posted again",
+        [slack_post: post.id] ++ subject(kind, subject_id)
+      )
+    end
+  end
+
+  defp subject("reply", id), do: [run_id: id]
+  defp subject("task", id), do: [task_id: id]
+  defp subject("failure", id), do: [message_id: id]
 
   defp save(%Post{} = post, changes), do: post |> Ecto.Changeset.change(changes) |> Repo.update!()
 

@@ -345,7 +345,8 @@ defmodule Bree.SlackTest do
       settle()
     end
 
-    test "a reply someone may be posting waits; an abandoned one is posted", ctx do
+    test "an owed reply is posted by the sweeper; one that may have reached Slack never again",
+         ctx do
       Events.receive(event(mention("UADA", "700.1", "hi")))
       assert reply() =~ "hi"
       settle()
@@ -354,37 +355,51 @@ defmodule Bree.SlackTest do
       front = Slack.Threads.front_agent(thread)
       now = DateTime.utc_now()
 
-      run =
-        Repo.insert!(%Bree.Agents.Run{
-          org_id: front.org_id,
-          agent_id: front.id,
-          status: "completed",
-          started_at: now,
-          ended_at: now
-        })
+      [owed, claimed] =
+        for {status, n} <- [{"pending", 1}, {"posting", 2}] do
+          run =
+            Repo.insert!(%Bree.Agents.Run{
+              org_id: front.org_id,
+              agent_id: front.id,
+              status: "completed",
+              started_at: now,
+              ended_at: now
+            })
 
-      chunk_event(run, front.event_cursor + 1001, "Owed.")
+          chunk_event(run, front.event_cursor + 1000 + n, "Reply #{n}.")
 
-      post =
-        Repo.insert!(%Post{
-          org_id: thread.org_id,
-          thread_id: thread.id,
-          kind: "reply",
-          subject_id: run.id,
-          status: "posting"
-        })
+          Repo.insert!(%Post{
+            org_id: thread.org_id,
+            thread_id: thread.id,
+            kind: "reply",
+            subject_id: run.id,
+            status: status
+          })
+        end
 
+      # A fresh claim may still be on its way to Slack.
       Slack.Sweeper.sweep(0)
-      refute_receive {:slack, "chat.postMessage", _}, 300
+      assert_receive {:slack, "chat.postMessage", %{"markdown_text" => "Reply 1."}}, 5_000
+      _ = :sys.get_state(server(ctx, "700.1"))
+      assert %Post{status: "posted"} = Repo.reload!(owed)
+      assert %Post{status: "posting"} = Repo.reload!(claimed)
 
-      Repo.update_all(from(p in Post, where: p.id == ^post.id),
+      Repo.update_all(from(p in Post, where: p.id == ^claimed.id),
         set: [updated_at: DateTime.add(now, -120)]
       )
 
-      Slack.Sweeper.sweep(0)
-      assert_receive {:slack, "chat.postMessage", %{"markdown_text" => "Owed."}}, 5_000
-      _ = :sys.get_state(server(ctx, "700.1"))
-      assert %Post{status: "posted"} = Repo.reload!(post)
+      log =
+        ExUnit.CaptureLog.capture_log([metadata: [:run_id, :slack_post]], fn ->
+          Slack.Sweeper.sweep(0)
+          _ = :sys.get_state(server(ctx, "700.1"))
+        end)
+
+      assert log =~ "it won't be posted again"
+      assert log =~ "run_id=#{claimed.subject_id}"
+      assert log =~ "slack_post=#{claimed.id}"
+      refute_received {:slack, "chat.postMessage", _}
+      assert %Post{status: "abandoned", ts: nil} = Repo.reload!(claimed)
+      assert Slack.Threads.unposted(0) == []
     end
 
     @tag :capture_log
