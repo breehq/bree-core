@@ -5,6 +5,9 @@ defmodule Bree.Repo do
   only for finding out which organization something belongs to. Each call runs in
   a transaction that passes the scope to Postgres, whose row-level security
   enforces it. A call without a scope raises.
+
+  A process that holds a coordinator's claim writes only while it still holds
+  it (`Bree.Claims`).
   """
 
   alias Bree.Repo.Postgres, as: Pg
@@ -70,41 +73,49 @@ defmodule Bree.Repo do
 
   ## Calls
 
-  for {name, arity} <- [
-        all: 1,
-        one: 1,
-        one!: 1,
-        get: 2,
-        get!: 2,
-        get_by: 2,
-        get_by!: 2,
-        exists?: 1,
-        insert: 1,
-        insert!: 1,
-        insert_all: 2,
-        update: 1,
-        update!: 1,
-        update_all: 2,
-        delete: 1,
-        delete!: 1,
-        delete_all: 1,
-        preload: 2,
-        reload: 1,
-        reload!: 1
-      ] do
+  @reads [
+    all: 1,
+    one: 1,
+    one!: 1,
+    get: 2,
+    get!: 2,
+    get_by: 2,
+    get_by!: 2,
+    exists?: 1,
+    preload: 2,
+    reload: 1,
+    reload!: 1
+  ]
+
+  @writes [
+    insert: 1,
+    insert!: 1,
+    insert_all: 2,
+    update: 1,
+    update!: 1,
+    update_all: 2,
+    delete: 1,
+    delete!: 1,
+    delete_all: 1
+  ]
+
+  for {fence?, calls} <- [{false, @reads}, {true, @writes}], {name, arity} <- calls do
     args = Macro.generate_arguments(arity, __MODULE__)
 
     def unquote(name)(unquote_splicing(args), opts \\ []),
-      do: run(fn -> Pg.unquote(name)(unquote_splicing(args), opts) end)
+      do: run(fn -> Pg.unquote(name)(unquote_splicing(args), opts) end, unquote(fence?))
   end
 
   def aggregate(queryable, aggregate, field_or_opts \\ []),
-    do: run(fn -> Pg.aggregate(queryable, aggregate, field_or_opts) end)
+    do: run(fn -> Pg.aggregate(queryable, aggregate, field_or_opts) end, false)
 
   def aggregate(queryable, aggregate, field, opts),
-    do: run(fn -> Pg.aggregate(queryable, aggregate, field, opts) end)
+    do: run(fn -> Pg.aggregate(queryable, aggregate, field, opts) end, false)
 
-  def transact(fun, opts \\ []), do: run(fn -> Pg.transact(fun, opts) end)
+  def query!(sql, params \\ [], opts \\ []),
+    do: run(fn -> Pg.query!(sql, params, opts) end, true)
+
+  def transact(fun, opts \\ []), do: run(fn -> Pg.transact(fun, opts) end, true)
 
   @doc """
   Runs `fun` once the caller's transaction has committed, or at once outside
@@ -123,13 +134,24 @@ defmodule Bree.Repo do
   defdelegate rollback(value), to: Pg
   defdelegate in_transaction?, to: Pg
 
-  defp run(fun) do
+  # A process that holds claims (ADR 0028) is fenced: each transaction in
+  # which it writes checks them first.
+  defp run(fun, fence?) do
     scope =
       Process.get(@scope) || raise ScopeError, "no organization scope for this database call"
 
     case Process.get(@tx_scope) do
-      ^scope -> fun.()
-      nil -> in_scoped_transaction(scope, fun)
+      ^scope ->
+        fun.()
+
+      nil when fence? ->
+        in_scoped_transaction(scope, fn ->
+          Bree.Claims.check!()
+          fun.()
+        end)
+
+      nil ->
+        in_scoped_transaction(scope, fun)
     end
   end
 

@@ -15,6 +15,7 @@ defmodule Bree.Application do
     single_node =
       [
         Bree.SingleNode,
+        Bree.Instance,
         {Oban, Application.fetch_env!(:bree, Oban)},
         Bree.Auth.SetupCodes,
         Bree.Agents.Supervisor,

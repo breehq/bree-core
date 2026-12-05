@@ -1,0 +1,164 @@
+defmodule Bree.Claims do
+  @moduledoc """
+  Ownership of coordinators (ADR 0028). A coordinator runs on the instance
+  that holds its claim, and Postgres says which that is: a claim is acquired,
+  or taken over from an instance that's no longer live, in one statement, and
+  each time it gets a new epoch from one sequence.
+
+  A process that holds a claim (`hold/1`) is fenced: every transaction in
+  which it writes first checks the claim `FOR SHARE` (`check!/0`, called by
+  `Bree.Repo`). A takeover waits for such a transaction, so what a stale
+  owner writes commits before the takeover or not at all.
+  """
+  import Ecto.Query
+  require Logger
+  alias Bree.{Instance, Repo}
+  alias Bree.Claims.{Claim, Lost}
+  alias Bree.Repo.Postgres, as: Pg
+
+  @held :bree_claims
+
+  @doc """
+  Claims the coordinator for this instance, if no live instance holds it.
+  Returns the claim with its new epoch, or `:taken`.
+  """
+  @spec acquire(String.t(), String.t(), Ecto.UUID.t()) :: {:ok, Claim.t()} | :taken
+  def acquire(kind, key, org_id) do
+    instance = Instance.id()
+
+    %{rows: rows} =
+      Repo.query!(
+        """
+        INSERT INTO coordinator_claims AS c (kind, key, org_id, instance_id, epoch, inserted_at, updated_at)
+        VALUES ($1, $2, $3, $4, nextval('coordinator_epochs'), now(), now())
+        ON CONFLICT (kind, key) DO UPDATE
+          SET instance_id = EXCLUDED.instance_id, epoch = EXCLUDED.epoch, updated_at = now()
+          WHERE c.instance_id IS NULL OR c.instance_id = EXCLUDED.instance_id OR NOT EXISTS (
+            SELECT 1 FROM core_instances i
+            WHERE i.id = c.instance_id AND i.heartbeat_at > now() - make_interval(secs => $5)
+          )
+        RETURNING epoch
+        """,
+        [kind, key, uuid(org_id), uuid(instance), Instance.lease_s()]
+      )
+
+    case rows do
+      [[epoch]] ->
+        Logger.info("coordinator claimed", claim_meta(kind, key, epoch, org_id))
+        {:ok, %Claim{kind: kind, key: key, org_id: org_id, instance_id: instance, epoch: epoch}}
+
+      [] ->
+        :taken
+    end
+  end
+
+  @doc "Makes the calling process the claim's holder: its writes are fenced by it from now on."
+  def hold(%Claim{} = claim) do
+    Process.put(@held, [claim | held()])
+    claim
+  end
+
+  @doc "The claims the calling process holds."
+  def held, do: Process.get(@held, [])
+
+  @doc "Gives the claim up, so any instance can acquire it. Its epoch stays."
+  def release(%Claim{kind: kind, key: key, epoch: epoch} = claim) do
+    Process.put(@held, List.delete(held(), claim))
+
+    Repo.with_org(claim.org_id, fn ->
+      Repo.update_all(
+        from(c in Claim,
+          where:
+            c.kind == ^kind and c.key == ^key and c.instance_id == ^claim.instance_id and
+              c.epoch == ^epoch
+        ),
+        set: [instance_id: nil, updated_at: DateTime.utc_now()]
+      )
+    end)
+
+    Logger.info("coordinator released", claim_meta(kind, key, epoch, claim.org_id))
+    :ok
+  end
+
+  @doc """
+  Checks, inside the caller's transaction, that the calling process still
+  holds its claims, and keeps them from being taken until the transaction
+  ends. Raises `Bree.Claims.Lost` otherwise.
+  """
+  def check! do
+    for %Claim{kind: kind, key: key, epoch: epoch, instance_id: instance} = claim <- held() do
+      %{num_rows: n} =
+        Pg.query!(
+          """
+          SELECT 1 FROM coordinator_claims
+          WHERE kind = $1 AND key = $2 AND instance_id = $3 AND epoch = $4 FOR SHARE
+          """,
+          [kind, key, uuid(instance), epoch],
+          log: false
+        )
+
+      if n == 0 do
+        Logger.error(
+          "coordinator fenced: another instance owns it now",
+          claim_meta(kind, key, epoch, claim.org_id)
+        )
+
+        raise Lost, kind: kind, key: key, epoch: epoch
+      end
+    end
+
+    :ok
+  end
+
+  @doc "The coordinator's latest epoch, whether or not anyone holds it now, or nil."
+  def epoch(kind, key),
+    do: Repo.one(from c in Claim, where: c.kind == ^kind and c.key == ^key, select: c.epoch)
+
+  @doc "The node of the live instance that holds the claim, or nil."
+  def owner_node(kind, key) do
+    name =
+      Repo.one(
+        from c in Claim,
+          join: i in "core_instances",
+          as: :i,
+          on: i.id == c.instance_id,
+          where: c.kind == ^kind and c.key == ^key,
+          where: ^live(),
+          select: i.node
+      )
+
+    name && String.to_atom(name)
+  end
+
+  @doc """
+  A query condition: whether the instance bound as `i` is live. For joins
+  from a claim to `core_instances`.
+  """
+  def live do
+    dynamic(
+      [i: i],
+      i.heartbeat_at > fragment("now() - make_interval(secs => ?)", ^Instance.lease_s())
+    )
+  end
+
+  @doc "The keys of `kind` whose claims a live instance holds, across organizations: for sweeps."
+  def owned(kind) do
+    Repo.system(fn ->
+      Repo.all(
+        from c in Claim,
+          join: i in "core_instances",
+          as: :i,
+          on: i.id == c.instance_id,
+          where: c.kind == ^kind,
+          where: ^live(),
+          select: c.key
+      )
+    end)
+    |> MapSet.new()
+  end
+
+  defp uuid(id), do: Ecto.UUID.dump!(id)
+
+  defp claim_meta(kind, key, epoch, org_id),
+    do: [org_id: org_id, claim: "#{kind}:#{key}", epoch: epoch, instance: Instance.id()]
+end
