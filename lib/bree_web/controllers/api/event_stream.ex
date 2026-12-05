@@ -33,7 +33,7 @@ defmodule BreeWeb.Api.EventStream do
     else
       read? =
         receive do
-          {:event, %{seq: seq}} when seq > cursor -> true
+          {:event, seq, _run_id} when seq > cursor -> true
           _other -> false
         after
           min(remaining, Bree.recheck_ms()) -> true

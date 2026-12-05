@@ -115,7 +115,6 @@ defmodule Bree.Slack.ThreadServer do
         names: %{},
         last_user: nil,
         runs: %{},
-        seq: nil,
         stream: nil,
         flush: nil,
         idle: nil
@@ -147,20 +146,11 @@ defmodule Bree.Slack.ThreadServer do
   @impl true
   def handle_info({:told, message}, state), do: handle_cast(message, state)
 
-  # The agent's log entries arrive in order, numbered without gaps. After a
-  # gap, what the agent wrote is read from the log again.
-  def handle_info({:event, %{seq: seq} = event}, state) do
-    cond do
-      state.seq != nil and seq <= state.seq ->
-        {:noreply, state}
-
-      state.seq == seq - 1 ->
-        {:noreply, chunk(%{state | seq: seq}, event)}
-
-      true ->
-        state = %{state | seq: seq, runs: %{}}
-        {:noreply, chunk(if(state.stream, do: schedule_flush(state), else: state), event)}
-    end
+  # A log entry of a run is a hint that there may be more to post: what the
+  # agent wrote is read from the log, so a hint that's lost costs only time.
+  def handle_info({:event, _seq, run_id}, state) when is_binary(run_id) do
+    runs = Map.put_new(state.runs, run_id, {{[], %{}}, -1})
+    {:noreply, schedule_flush(%{state | runs: runs})}
   end
 
   def handle_info(:flush, state), do: {:noreply, stream(%{state | flush: nil})}
@@ -173,26 +163,11 @@ defmodule Bree.Slack.ThreadServer do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  defp chunk(state, %{run_id: run_id, payload: payload}) when is_binary(run_id) do
-    case Agents.update_of(payload) do
-      %{"sessionUpdate" => s} = update when s in ["agent_message_chunk", "agent_message"] ->
-        acc =
-          case state.runs do
-            %{^run_id => acc} -> Threads.add_chunk(acc, update)
-            _ -> written(run_id)
-          end
-
-        %{state | runs: Map.put(state.runs, run_id, acc)} |> schedule_flush()
-
-      _ ->
-        state
-    end
+  # Reads what the agent has written in a run since this server last looked.
+  defp written(state, run_id) do
+    read = Threads.reply_acc(run_id, Map.get(state.runs, run_id, {{[], %{}}, -1}))
+    {%{state | runs: Map.put(state.runs, run_id, read)}, elem(read, 0)}
   end
-
-  defp chunk(state, _event), do: state
-
-  # What the agent has written in a run, by its log.
-  defp written(run_id), do: run_id |> Threads.reply_acc() |> elem(0)
 
   ## Taking messages in
 
@@ -518,17 +493,14 @@ defmodule Bree.Slack.ThreadServer do
         state
 
       run_id ->
-        # What the agent wrote before this server was listening is in the log.
-        acc = written(run_id)
-        state = %{state | runs: Map.put(state.runs, run_id, acc)}
+        {state, acc} = written(state, run_id)
         text = acc |> Threads.joined() |> Text.outbound()
         if String.trim(text) == "", do: state, else: open_stream(state, run_id, text)
     end
   end
 
   defp stream(%{stream: %{run_id: run_id, failed: false} = s} = state) do
-    acc = Map.get_lazy(state.runs, run_id, fn -> written(run_id) end)
-    state = %{state | runs: Map.put(state.runs, run_id, acc)}
+    {state, acc} = written(state, run_id)
     current = acc |> Threads.joined() |> Text.outbound()
 
     cond do

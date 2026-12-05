@@ -615,6 +615,34 @@ defmodule Bree.CoordinatorTest do
     end
   end
 
+  test "what's broadcast about an agent is ids, for whoever follows it to read", ctx do
+    {:ok, conv} = Conversations.create(ctx.scope)
+    Agents.subscribe(conv.front_agent)
+    {:ok, m} = Conversations.say(ctx.scope, conv, "hello")
+    run = assert_run(m, "completed")
+
+    told =
+      Stream.repeatedly(fn ->
+        receive do
+          message -> message
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.take_while(& &1)
+
+    assert {:message, m.id} in told
+    assert {:run, run.id} in told
+    assert {:event, Agents.cursor(conv.front_agent.id), run.id} in told
+
+    for message <- told,
+        elem(message, 0) in [:message, :run, :event],
+        part <- Tuple.to_list(message),
+        do: assert(is_atom(part) or is_binary(part) or is_integer(part))
+
+    stop_servers()
+  end
+
   describe "ownership (ADR 0028)" do
     # Another core node's incarnation, whose last heartbeat was `age_s` ago.
     defp instance(age_s) do

@@ -246,14 +246,15 @@ defmodule Bree.Slack.Threads do
     do: Repo.one!(from a in Agent, where: a.conversation_id == ^id and a.kind == "front")
 
   @doc false
-  def reply_acc(run_id) do
+  # What the agent has written in a run, read from its log after `seq` and added to `acc`.
+  def reply_acc(run_id, {acc, seq} \\ {{[], %{}}, -1}) do
     Repo.all(
       from e in Agents.Event,
-        where: e.run_id == ^run_id and e.type == "acp",
+        where: e.run_id == ^run_id and e.type == "acp" and e.seq > ^seq,
         order_by: e.seq,
         select: {e.seq, e.payload}
     )
-    |> Enum.reduce({{[], %{}}, -1}, fn {seq, payload}, {acc, _} ->
+    |> Enum.reduce({acc, seq}, fn {seq, payload}, {acc, _} ->
       {add_chunk(acc, Agents.update_of(payload)), seq}
     end)
   end

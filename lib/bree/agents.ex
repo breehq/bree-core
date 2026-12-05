@@ -17,6 +17,11 @@ defmodule Bree.Agents do
   def topic(%Agent{id: id}), do: topic(id)
   def topic(agent_id) when is_binary(agent_id), do: "agent:" <> agent_id
 
+  @doc """
+  Subscribes the caller to what happens to the agent: `{:message, id}`,
+  `{:run, id}` and `{:event, seq, run_id}`. They're hints that say what to read,
+  and one can be lost: whoever follows an agent reads by cursor, and on a timer.
+  """
   def subscribe(agent), do: Phoenix.PubSub.subscribe(@pubsub, topic(agent))
 
   def broadcast(agent_id, message),
@@ -89,7 +94,7 @@ defmodule Bree.Agents do
           data: %{source: source}
         )
 
-        broadcast(agent.id, {:message, message})
+        broadcast(agent.id, {:message, message.id})
         Server.kick(agent)
         {:ok, message}
 
@@ -127,7 +132,7 @@ defmodule Bree.Agents do
 
   def update_message!(%Message{} = message, attrs) do
     message = message |> Ecto.Changeset.change(attrs) |> Repo.update!()
-    broadcast(message.agent_id, {:message, message})
+    broadcast(message.agent_id, {:message, message.id})
     message
   end
 
@@ -150,7 +155,7 @@ defmodule Bree.Agents do
         started_at: DateTime.utc_now()
       })
 
-    broadcast(agent.id, {:run, run})
+    broadcast(agent.id, {:run, run.id})
     run
   end
 
@@ -160,7 +165,7 @@ defmodule Bree.Agents do
       |> Ecto.Changeset.change(Keyword.put(attrs, :ended_at, DateTime.utc_now()))
       |> Repo.update!()
 
-    broadcast(run.agent_id, {:run, run})
+    broadcast(run.agent_id, {:run, run.id})
     run
   end
 
@@ -257,7 +262,7 @@ defmodule Bree.Agents do
       })
 
     Repo.update_all(from(a in Agent, where: a.id == ^agent.id), set: [event_cursor: seq])
-    broadcast(agent.id, {:event, event})
+    broadcast(agent.id, {:event, seq, run_id})
     event
   end
 

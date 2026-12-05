@@ -339,7 +339,7 @@ defmodule Bree.SlackTest do
     end
 
     @tag :capture_log
-    test "what the agent wrote is read from its log again after a missed entry", ctx do
+    test "what the agent wrote is read from its log, whichever entries were announced", ctx do
       Events.receive(event(mention("UADA", "600.1", "think aloud")))
       assert_receive {:slack, "chat.startStream", %{"markdown_text" => "Thinking."}}, 5_000
       _ = :sys.get_state(server(ctx, "600.1"))
@@ -347,7 +347,8 @@ defmodule Bree.SlackTest do
       run = Repo.one!(from r in Bree.Agents.Run, where: r.status == "running")
       cursor = Bree.Agents.cursor(run.agent_id)
       chunk_event(run, cursor + 1001, "Missed.")
-      send(server(ctx, "600.1"), {:event, chunk_event(run, cursor + 1002, "Seen.")})
+      chunk_event(run, cursor + 1002, "Seen.")
+      send(server(ctx, "600.1"), {:event, cursor + 1002, run.id})
 
       assert_receive {:slack, "chat.appendStream", %{"markdown_text" => more}}, 5_000
       assert more == "\n\nMissed.\n\nSeen."

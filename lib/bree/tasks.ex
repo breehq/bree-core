@@ -637,7 +637,7 @@ defmodule Bree.Tasks do
         Phoenix.PubSub.broadcast(
           Bree.PubSub,
           "conversation:" <> task.conversation_id,
-          {:task, task}
+          {:task, task.id}
         )
       end)
     end
