@@ -139,11 +139,6 @@ defmodule BreeWeb.ApiTest do
       c = conn |> api(auth) |> post("/api/v0/conversations", %{}) |> json_response(201)
       assert conn |> get("/readyz") |> response(200)
 
-      following =
-        Task.async(fn ->
-          conn |> api(auth) |> get("/api/v0/conversations/#{c["id"]}/events?wait=30")
-        end)
-
       # Once its sandbox is set up, the agent's server has nothing under way to give up.
       Enum.find(1..200, fn _ ->
         ready? =
@@ -157,7 +152,12 @@ defmodule BreeWeb.ApiTest do
       # With no other node, the agent's server stays where it is.
       assert %{handed: 0, cold: 0, kept: kept} = Bree.Drain.drain()
       assert kept >= 1
-      assert %{status: 200} = Task.await(following, 3_000)
+
+      # A request to follow the agent, which would be held for 30 seconds, ends at once.
+      began = System.monotonic_time(:millisecond)
+      path = "/api/v0/conversations/#{c["id"]}/events?wait=30"
+      assert conn |> api(auth) |> get(path) |> response(200)
+      assert System.monotonic_time(:millisecond) - began < 2_000
       assert conn |> get("/readyz") |> response(503)
       assert conn |> get("/livez") |> response(200)
     end
