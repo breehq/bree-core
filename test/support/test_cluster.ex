@@ -6,8 +6,13 @@ defmodule Bree.TestCluster do
   both nodes talk to the same sandboxes, as they would through the router.
   """
 
-  @doc "Starts distribution here and a peer clustered with this node. Returns `{peer, node}`."
-  def start do
+  @doc """
+  Starts distribution here and a peer clustered with this node. Returns
+  `{peer, node}`. `env` is merged into the peer's configuration.
+  """
+  def start(env \\ []) do
+    extra = env
+
     unless Node.alive?(),
       do: {:ok, _} = Node.start(:"bree-test-#{System.unique_integer([:positive])}@127.0.0.1")
 
@@ -39,21 +44,44 @@ defmodule Bree.TestCluster do
         {Bree.Instance, [heartbeat_ms: 500]},
         {:test_node, node()}
       ])
+      |> Keyword.merge(extra)
 
     {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
     :ok = :peer.call(peer, __MODULE__, :boot, [env], 30_000)
     true = Node.connect(node)
+    known_as(node())
     {peer, node}
+  end
+
+  # An instance says which node it is with each heartbeat: this node's was
+  # started before it had a name.
+  defp known_as(name, tries \\ 400) do
+    %{rows: [[recorded]]} =
+      Bree.Repo.Postgres.query!("SELECT node FROM core_instances WHERE id = $1", [
+        Ecto.UUID.dump!(Bree.Instance.id())
+      ])
+
+    cond do
+      recorded == Atom.to_string(name) -> :ok
+      tries == 0 -> raise "this node's instance never recorded its name"
+      true -> Process.sleep(25) && known_as(name, tries - 1)
+    end
   end
 
   @doc false
   def boot(env) do
     Application.put_all_env(bree: env, logger: [level: :warning])
 
-    for app <- [:logger, :postgrex, :ecto_sql, :phoenix_pubsub, :jason, :jose, :uuidv7],
+    for app <- [:logger, :postgrex, :ecto_sql, :phoenix_pubsub, :jason, :jose, :uuidv7, :req],
         do: {:ok, _} = Application.ensure_all_started(app)
 
-    owning = [Bree.Instance, Bree.Claims.Janitor, Bree.Agents.Supervisor]
+    owning = [
+      Bree.Instance,
+      Bree.Claims.Janitor,
+      Bree.Agents.Supervisor,
+      {Registry, keys: :unique, name: Bree.Builds.Runs},
+      Bree.Slack.Supervisor
+    ]
 
     children = [
       Bree.Repo.Postgres,
@@ -76,6 +104,9 @@ defmodule Bree.TestCluster do
     {:ok, conversation} = Bree.Conversations.create(Bree.Scope.new(org, principal))
     conversation
   end
+
+  @doc "Runs on the peer: takes in a Slack event, so its thread and the thread's agent are the peer's."
+  def slack_event(body), do: Bree.Slack.Events.receive(body)
 
   @doc "Runs on the peer: this node's instance id, and its server for the agent, if any."
   def state(agent_id) do

@@ -54,8 +54,12 @@ defmodule Bree.ClusterTest do
 
     scope = Scope.new(org, ada)
     {:ok, _} = Bree.Secrets.put(scope, "anthropic", "anthropic_oauth_token", "sk-ant-oat-test")
-    {peer, node} = TestCluster.start()
-    %{org: org, ada: ada, scope: scope, peer: peer, node: node}
+    %{org: org, ada: ada, scope: scope}
+  end
+
+  defp cluster(ctx, env \\ []) do
+    {peer, node} = TestCluster.start(env)
+    Map.merge(ctx, %{peer: peer, node: node})
   end
 
   # The test's organization and everything of it, and the instances of peers that are gone.
@@ -67,6 +71,14 @@ defmodule Bree.ClusterTest do
 
     Postgrex.query!(conn, "SELECT set_config('bree.system', 'on', false)", [])
     Postgrex.query!(conn, "DELETE FROM organizations WHERE slug = $1", [@slug])
+    Postgrex.query!(conn, "DELETE FROM slack_apps WHERE app_id = 'A-CLUSTER'", [])
+
+    Postgrex.query!(
+      conn,
+      "DELETE FROM users WHERE id IN (SELECT user_id FROM user_emails WHERE email LIKE $1)",
+      ["%@#{@slug}.test"]
+    )
+
     Postgrex.query!(conn, "DELETE FROM core_instances WHERE node LIKE 'bree-peer-%'", [])
     GenServer.stop(conn)
   end
@@ -90,6 +102,7 @@ defmodule Bree.ClusterTest do
 
   test "an agent's owner is reached from another node; paused past its lease, it's replaced and does nothing more",
        ctx do
+    ctx = cluster(ctx)
     # The peer starts the conversation, so the peer owns its front agent.
     conv = :peer.call(ctx.peer, TestCluster, :create_conversation, [ctx.org, ctx.ada], 30_000)
     front = conv.front_agent
@@ -160,5 +173,107 @@ defmodule Bree.ClusterTest do
 
     assert Bree.FakeRunner.epoch(target) == taken_at
     refute Repo.exists?(from c in Claims.Claim, where: c.instance_id == ^peer_instance)
+  end
+
+  test "a node that drains mid-run hands its agent and its Slack thread on, and nothing is done twice",
+       ctx do
+    # One Slack for both nodes, and a workspace connected to the organization.
+    url = Bree.TestSlack.start()
+    previous = Application.get_env(:bree, Bree.Slack.API)
+    Application.put_env(:bree, Bree.Slack.API, url: url)
+    on_exit(fn -> Application.put_env(:bree, Bree.Slack.API, previous) end)
+
+    {user, owner} = Bree.Fixtures.member!(ctx.org, "grace", "owner")
+
+    Repo.system(fn ->
+      Repo.insert!(%Bree.Slack.App{
+        app_id: "A-CLUSTER",
+        client_id: "1.2",
+        name: "Bree",
+        created_by_id: user.id
+      })
+    end)
+
+    Bree.InstanceSecrets.put("slack.client_secret", "client-secret", nil)
+
+    {:ok, connection} =
+      Bree.Slack.install(Scope.new(ctx.org, owner), "code", "https://bree.test/slack/installed")
+
+    {:ok, _} =
+      Bree.People.link_identity(user.id, %{
+        provider: "slack:T0CLUSTER",
+        subject: "UGRACE",
+        login: "grace"
+      })
+
+    ctx = cluster(ctx, [{Bree.Slack.API, [url: url]}])
+
+    mention = fn ts, text, extra ->
+      Jason.encode!(%{
+        type: "event_callback",
+        team_id: "T0CLUSTER",
+        event_id: "Ev#{ts}",
+        event:
+          Map.merge(
+            %{
+              "type" => "app_mention",
+              "user" => "UGRACE",
+              "text" => "<@UBREE> " <> text,
+              "ts" => ts,
+              "channel" => "C1",
+              "team" => "T0CLUSTER"
+            },
+            extra
+          )
+      })
+    end
+
+    # The peer takes the mention in: the thread and its front agent are the peer's.
+    :ok = :peer.call(ctx.peer, TestCluster, :slack_event, [mention.("100.1", "think aloud", %{})])
+    wait_until(fn -> Bree.TestSlack.calls("chat.startStream") != [] end)
+    thread = Repo.one!(Bree.Slack.Thread)
+    front = Bree.Slack.Threads.front_agent(thread)
+    target = {ctx.org.atespace, front.actor_name}
+    thread_key = "#{connection.id}/C1/100.1"
+    assert Claims.owner_node("agent", front.id) == ctx.node
+    assert Claims.owner_node("slack_thread", thread_key) == ctx.node
+    wait_until(fn -> match?(%{status: "streaming"}, Repo.one(Bree.Slack.Post)) end)
+    wait_until(fn -> Agents.cursor(front.id) == length(Bree.FakeRunner.log(target)) end)
+
+    # The peer drains while the agent is in the middle of its run.
+    summary = :peer.call(ctx.peer, Bree.Drain, :drain, [], 60_000)
+    assert %{handed: 2, cold: 0, kept: 0, gaps_ms: gaps} = summary
+    IO.puts("\nhandoff gaps, agent and thread: #{inspect(gaps)} ms")
+    assert Enum.max(gaps) < 2_000
+    assert Claims.owner_node("agent", front.id) == node()
+    assert Claims.owner_node("slack_thread", thread_key) == node()
+    assert {_, nil} = :peer.call(ctx.peer, TestCluster, :state, [front.id])
+    assert is_pid(Agents.Server.whereis(front.id))
+
+    # The thread goes on here: the next mention steers the run, and the reply ends in the same message.
+    :ok = Bree.Slack.Events.receive(mention.("100.2", "go on", %{"thread_ts" => "100.1"}))
+    wait_until(fn -> Bree.TestSlack.calls("chat.stopStream") != [] end)
+    wait_until(fn -> match?(%{status: "posted"}, Repo.one(Bree.Slack.Post)) end)
+
+    # Nothing was done twice.
+    assert [_, _] = Bree.FakeRunner.prompts(target)
+    assert [%Run{status: "completed"}] = Repo.all(from r in Run, where: r.agent_id == ^front.id)
+    assert Repo.aggregate(from(m in Message, where: m.source == "core"), :count) == 0
+
+    assert length(Bree.TestSlack.calls("chat.startStream")) == 1
+    assert length(Bree.TestSlack.calls("chat.stopStream")) == 1
+    assert Bree.TestSlack.calls("chat.postMessage") == []
+    [%{"ts" => stopped}] = Bree.TestSlack.calls("chat.stopStream")
+    assert %Bree.Slack.Post{status: "posted", ts: ^stopped} = Repo.one!(Bree.Slack.Post)
+
+    streamed =
+      Enum.map_join(
+        Bree.TestSlack.calls("chat.startStream") ++
+          Bree.TestSlack.calls("chat.appendStream") ++ Bree.TestSlack.calls("chat.stopStream"),
+        &(&1["markdown_text"] || "")
+      )
+
+    assert streamed =~ ~r/^Thinking\.\n\nsteered: From Grace/
+    wait_until(fn -> not Agents.busy?(front.id) end)
   end
 end
