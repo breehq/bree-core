@@ -85,7 +85,6 @@ defmodule Bree.Workspaces do
           {:ok, build, :reused}
 
         {:started, build} ->
-          report_build(agent, principal, build)
           {:ok, build, :started}
       end
     end
@@ -96,41 +95,6 @@ defmodule Bree.Workspaces do
       {:ok, %{"exit_code" => 0, "output" => out}} -> {:ok, String.trim(out)}
       {:ok, %{"output" => out}} -> {:error, "the workspace has no commit: #{String.trim(out)}"}
       error -> error
-    end
-  end
-
-  # Waits for the build's outcome and tells the agent.
-  @doc "Tells the agent of a resumed workspace build how it ends, as for a new one."
-  def report_resumed(%Build{task_id: task_id, principal_id: principal_id} = build)
-      when is_binary(task_id) do
-    Repo.with_org(build.org_id, fn ->
-      task = Repo.get!(Task, task_id)
-      report_build(Bree.Tasks.agent!(task), Repo.get!(Principal, principal_id), build)
-    end)
-  end
-
-  def report_resumed(_build), do: :ok
-
-  defp report_build(agent, principal, %Build{id: id, org_id: org_id}) do
-    background(org_id, fn ->
-      Builds.subscribe(id)
-      Agents.send_message(agent, principal, build_outcome(await_build(org_id, id)), "core")
-    end)
-  end
-
-  defp await_build(org_id, id) do
-    case Builds.get(org_id, id) do
-      %Build{status: s} = build when s in ["ready", "failed"] ->
-        build
-
-      _ ->
-        receive do
-          {:build_event, ^id, _} -> :ok
-        after
-          Bree.recheck_ms() -> :ok
-        end
-
-        await_build(org_id, id)
     end
   end
 
@@ -322,16 +286,6 @@ defmodule Bree.Workspaces do
       result ->
         result
     end
-  end
-
-  defp background(org_id, fun) do
-    {:ok, _} =
-      Elixir.Task.Supervisor.start_child(Bree.Builds.Supervisor, fn ->
-        Repo.put_org(org_id)
-        fun.()
-      end)
-
-    :ok
   end
 
   defp runner({:ok, r}), do: {:ok, r}

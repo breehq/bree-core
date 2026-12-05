@@ -91,8 +91,6 @@ defmodule Bree.Builds.Run do
       :stopped ->
         Logger.info("the build ended while it ran; stopping")
     end
-
-    Builds.follow_branch(Builds.get(build.org_id, build.id))
   end
 
   defp steps(org, build) do

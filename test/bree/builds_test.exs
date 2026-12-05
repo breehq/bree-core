@@ -1,5 +1,6 @@
 defmodule Bree.BuildsTest do
   use Bree.DataCase, async: false
+  use Oban.Testing, repo: Bree.Repo.Postgres
 
   import Mox
   import Ecto.Query
@@ -345,7 +346,13 @@ defmodule Bree.BuildsTest do
       end)
 
     Builds.subscribe(build.id)
-    :ok = Builds.resume_interrupted()
+    # A build this young may be about to get its run.
+    :ok = Builds.sweep()
+    refute_receive {:resumed, _}, 100
+
+    assert :ok = perform_job(Bree.Jobs.Sweep, %{what: "builds"}, queue: :sweeps)
+    refute_receive {:resumed, _}, 100
+    :ok = Builds.sweep(0)
     id = build.id
     assert_receive {:resumed, ^id}, 2_000
     assert %Build{status: "failed", error: "stop here"} = await(build)
@@ -380,6 +387,25 @@ defmodule Bree.BuildsTest do
       end)
 
     assert cancelled.principal_id == ctx.owner.principal.id
+  end
+
+  test "a running build with a run is left to it", ctx do
+    test = self()
+
+    stub(Bree.BuilderMock, :build, fn _org, _request, _fun ->
+      send(test, {:building, self()})
+
+      receive do
+        :go -> {:ok, %{"event" => "failed", "message" => "stop here"}}
+      end
+    end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert_receive {:building, run}, 2_000
+    :ok = Builds.sweep(0)
+    refute_receive {:building, _}, 200
+    send(run, :go)
+    await(build)
   end
 
   test "a build that was cancelled while it ran can't become ready", ctx do

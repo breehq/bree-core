@@ -12,10 +12,11 @@ defmodule Bree.Builds do
   """
   import Ecto.Query
   require Logger
-  alias Bree.{Audit, Repo, Scope}
+  alias Bree.{Audit, Jobs, Repo, Scope}
   alias Bree.Accounts.{Organization, Principal}
   alias Bree.Builds.{Build, Run}
   alias Bree.Git.Repository
+  alias Bree.Jobs.{BuildReport, FollowBranch}
 
   @doc """
   Builds an environment of a repository at `ref` (its default branch when
@@ -212,7 +213,7 @@ defmodule Bree.Builds do
       :ok
     else
       false -> :ok
-      {:error, e} -> Logger.warning("following the default branch failed: #{inspect(e)}")
+      {:error, e} -> {:error, "following #{branch} of #{repo.path} failed: #{inspect(e)}"}
     end
   end
 
@@ -462,43 +463,69 @@ defmodule Bree.Builds do
   def mark_ready(%Build{} = build, changes) do
     changes = Keyword.merge(changes, status: "ready", error: nil, finished_at: now())
 
-    with {:ok, build} <- advance(build, changes) do
+    finish(build, changes, fn build ->
       Audit.record!(build.org_id, "build.ready",
         principal_id: build.principal_id,
         subject: build,
         data: %{template: build.template, warm_tag: build.warm_tag, image: build.image}
       )
-
-      {:ok, build}
-    end
+    end)
   end
 
   @doc false
   def mark_failed(%Build{} = build, error) do
-    with {:ok, build} <- advance(build, status: "failed", error: error, finished_at: now()) do
+    finish(build, [status: "failed", error: error, finished_at: now()], fn build ->
       Audit.record!(build.org_id, "build.failed",
         principal_id: build.principal_id,
         subject: build,
         outcome: "error",
         data: %{error: error}
       )
-
-      {:ok, build}
-    end
+    end)
   end
 
+  # A build's end, its audit event and what's owed because of it commit together.
+  defp finish(%Build{org_id: org_id} = build, changes, audit) do
+    Repo.with_org(org_id, fn ->
+      {:ok, result} =
+        Repo.transact(fn ->
+          with {:ok, build} <- advance(build, changes) do
+            audit.(build)
+            if report?(build), do: Jobs.enqueue(BuildReport.for(build))
+            if follow?(build), do: Jobs.enqueue(FollowBranch.for(build))
+            {:ok, {:ok, build}}
+          else
+            :stopped -> {:ok, :stopped}
+          end
+        end)
+
+      result
+    end)
+  end
+
+  # A task's agent hears how a build it asked for ended; not one an owner approved.
+  defp report?(%Build{task_id: task_id, options: options}),
+    do: is_binary(task_id) and not is_map_key(options, "secrets")
+
+  defp follow?(%Build{behind: true, task_id: nil, ref: "refs/heads/" <> _}), do: true
+  defp follow?(_build), do: false
+
   @doc """
-  Resumes builds a restart interrupted. A build still running in the builder
-  is reattached to; one the builder lost runs again, its finished steps
-  cached; one warming starts its warm stage again.
+  Starts a run for each build that's building or warming without one, as
+  after a restart. A build still running in the builder is reattached to; one
+  the builder lost runs again, its finished steps cached; one warming starts
+  its warm stage again. Builds younger than `older_than_s` are left alone:
+  their run may be starting.
   """
-  def resume_interrupted do
+  def sweep(older_than_s \\ 30) do
+    cutoff = DateTime.add(now(), -older_than_s)
+
     builds =
       Repo.system(fn ->
-        Repo.all(from b in Build, where: b.status in ["building", "warming"])
+        Repo.all(from b in Build, where: b.status in @running and b.inserted_at <= ^cutoff)
       end)
 
-    for build <- builds do
+    for build <- builds, Registry.lookup(Bree.Builds.Runs, build.id) == [] do
       org = Repo.system(fn -> Repo.get!(Organization, build.org_id) end)
 
       Logger.info("resuming build #{build.id} (#{build.status})",
@@ -507,7 +534,6 @@ defmodule Bree.Builds do
       )
 
       {:ok, _} = Run.start(org, build, resume: true)
-      Bree.Workspaces.report_resumed(build)
     end
 
     :ok

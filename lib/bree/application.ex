@@ -22,7 +22,6 @@ defmodule Bree.Application do
         {Task.Supervisor, name: Bree.Builds.Supervisor},
         {Registry, keys: :unique, name: Bree.Builds.Runs},
         {Registry, keys: :unique, name: Bree.Builds.Warming},
-        {Task, &Bree.Builds.resume_interrupted/0},
         Bree.Slack.Supervisor,
         BreeWeb.Endpoint
       ] ++ webhook_listener()

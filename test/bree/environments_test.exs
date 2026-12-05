@@ -1,5 +1,6 @@
 defmodule Bree.EnvironmentsTest do
   use Bree.DataCase, async: false
+  use Oban.Testing, repo: Bree.Repo.Postgres
 
   import Mox
   alias Bree.{Agents, Builds, FakeRunner, Repo, Scope, Tasks}
@@ -19,6 +20,7 @@ defmodule Bree.EnvironmentsTest do
   setup do
     Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, {:shared, self()})
     start_supervised!(FakeRunner)
+    start_supervised!(Bree.TestJobs)
     previous = Application.get_env(:bree, Bree.Runner)
     Application.put_env(:bree, Bree.Runner, impl: FakeRunner)
     on_exit(fn -> Application.put_env(:bree, Bree.Runner, previous) end)
@@ -314,7 +316,7 @@ defmodule Bree.EnvironmentsTest do
         })
       end)
 
-    :ok = Builds.resume_interrupted()
+    :ok = Builds.sweep(0)
     wait_until(fn -> Builds.get(ctx.org.id, build.id).status == "failed" end)
 
     wait_until(fn ->
@@ -327,31 +329,39 @@ defmodule Bree.EnvironmentsTest do
     stop_servers()
   end
 
-  test "an agent hears how its build ended even when nobody announced it", ctx do
+  test "a build's end owes its agent the outcome, once; not a build an owner approved", ctx do
     {task, agent} = start_task(ctx)
+    stop_supervised!(Bree.TestJobs)
 
-    build =
-      Repo.insert!(%Build{
-        org_id: ctx.org.id,
-        repository_id: task.repository_id,
-        environment: "demo",
-        principal_id: ctx.ada.id,
-        task_id: task.id,
-        tree: String.duplicate("e", 64),
-        digest: "d-demo",
-        commit: String.duplicate("c", 40),
-        status: "building"
-      })
+    [asked, approved] =
+      for options <- [%{}, %{"secrets" => ["npm"]}] do
+        Repo.insert!(%Build{
+          org_id: ctx.org.id,
+          repository_id: task.repository_id,
+          environment: "demo",
+          principal_id: ctx.ada.id,
+          task_id: task.id,
+          tree: String.duplicate("e", 64),
+          digest: "d-demo",
+          commit: String.duplicate("c", 40),
+          options: options,
+          status: "building"
+        })
+      end
 
-    :ok = Bree.Workspaces.report_resumed(build)
-    {:ok, _} = Builds.mark_failed(build, "step tools failed")
+    {:ok, _} = Builds.mark_failed(asked, "step tools failed")
+    {:ok, _} = Builds.mark_failed(approved, "step tools failed")
+    assert [job] = all_enqueued(worker: Bree.Jobs.BuildReport)
+    assert job.args == %{"org_id" => ctx.org.id, "build_id" => asked.id}
 
-    wait_until(fn ->
-      Enum.any?(
-        FakeRunner.prompts(target(ctx, agent.actor_name)),
-        &(&1 =~ "you built from your workspace failed")
-      )
-    end)
+    assert :ok = perform_job(Bree.Jobs.BuildReport, job.args)
+    assert :ok = perform_job(Bree.Jobs.BuildReport, job.args)
+
+    told =
+      from m in Message, where: m.agent_id == ^agent.id and m.key == ^"build-ended:#{asked.id}"
+
+    assert [%Message{source: "core", body: "The demo environment you built" <> _}] =
+             Repo.all(told)
 
     stop_servers()
   end

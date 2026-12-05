@@ -22,7 +22,8 @@ config :bree, Oban,
   queues: [events: 10, provisioning: 5, sweeps: 1],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 7 * 86_400},
-    {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)}
+    {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)},
+    {Oban.Plugins.Cron, crontab: [{"* * * * *", Bree.Jobs.Sweep, args: %{what: "builds"}}]}
   ]
 
 config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC
