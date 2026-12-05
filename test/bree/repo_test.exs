@@ -3,7 +3,7 @@ defmodule Bree.RepoTest do
 
   setup do
     {:ok, org} =
-      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+      Bree.Fixtures.create_organization(%{name: "Repo", slug: "repo-test", atespace: "repo-test"})
 
     Repo.put_org(org.id)
     :ok

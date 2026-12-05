@@ -1,5 +1,6 @@
 defmodule Bree.GitTest do
   use Bree.DataCase, async: false
+  use Oban.Testing, repo: Bree.Repo.Postgres
 
   import Mox
 
@@ -177,6 +178,43 @@ defmodule Bree.GitTest do
 
       assert results == [{:ok, "new"}, {:ok, "new"}]
       assert Agent.get(used, & &1) == ["ghr_1"]
+    end
+  end
+
+  describe "a push" do
+    test "is owed to each repository it moved, once, and tried until it's handled", ctx do
+      repo = Fixtures.github!(ctx.org, ctx.owner.principal)
+      Fixtures.stub_github([])
+
+      Repo.with_org(ctx.org.id, fn ->
+        Repo.insert!(%Bree.Accounts.Principal{
+          org_id: ctx.org.id,
+          kind: "bree",
+          handle: "bree",
+          name: "Bree"
+        })
+      end)
+
+      push = ~s({"ref":"refs/heads/main","deleted":false,"repository":{"id":555}})
+      delivery = %{id: Ecto.UUID.generate(), event: "push"}
+      assert :accepted = Bree.GitWebhooks.receive(GitHub, delivery, push)
+      assert :duplicate = Bree.GitWebhooks.receive(GitHub, delivery, push)
+
+      args = %{org_id: ctx.org.id, repository_id: repo.id, branch: "main", delivery: delivery.id}
+      assert [job] = all_enqueued(worker: Bree.Jobs.Push, args: args)
+
+      expect(Bree.BuilderMock, :fetch_git, fn _, _, "main", _ ->
+        {:error, %{status: 503, error: "unavailable", message: "the builder is down"}}
+      end)
+
+      assert {:error, "fetching main of acme/api failed" <> _} =
+               perform_job(Bree.Jobs.Push, job.args)
+
+      expect(Bree.BuilderMock, :fetch_git, fn _, _, "main", _ ->
+        {:ok, %{tree: "t", commit: "c", ref: "refs/heads/main", environments: [], digests: %{}}}
+      end)
+
+      assert :ok = perform_job(Bree.Jobs.Push, job.args)
     end
   end
 

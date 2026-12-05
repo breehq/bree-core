@@ -7,7 +7,7 @@ defmodule Bree.JobsTest do
 
   setup do
     {:ok, org} =
-      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+      Bree.Fixtures.create_organization(%{name: "Jobs", slug: "jobs-test", atespace: "jobs-test"})
 
     %{org: org}
   end

@@ -1,12 +1,9 @@
 defmodule BreeWeb.WebhooksTest do
   use Bree.DataCase, async: true
-  use Oban.Testing, repo: Bree.Repo.Postgres
-  import Mox
   import Plug.Test
   import Plug.Conn
 
-  alias Bree.{Fixtures, InstanceSecrets}
-  alias Bree.Jobs.Push
+  alias Bree.InstanceSecrets
 
   @secret "whsec-test"
   @body ~s({"action":"opened","installation":{"id":1}})
@@ -48,42 +45,6 @@ defmodule BreeWeb.WebhooksTest do
       h = headers(@body)
       assert deliver(@body, h).status == 202
       assert deliver(@body, h).status == 200
-    end
-
-    test "a push is owed to each repository it moved, once, and tried until it's handled" do
-      {:ok, org} = Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
-      {_, owner} = Fixtures.member!(org, "ada", "owner")
-      repo = Fixtures.github!(org, owner)
-      Fixtures.stub_github([])
-
-      Repo.with_org(org.id, fn ->
-        Repo.insert!(%Bree.Accounts.Principal{
-          org_id: org.id,
-          kind: "bree",
-          handle: "bree",
-          name: "Bree"
-        })
-      end)
-
-      push = ~s({"ref":"refs/heads/main","deleted":false,"repository":{"id":555}})
-      h = headers(push, "x-github-event": "push")
-      assert deliver(push, h).status == 202
-      assert deliver(push, h).status == 200
-
-      args = %{org_id: org.id, repository_id: repo.id, branch: "main"}
-      assert [job] = all_enqueued(worker: Push, args: args)
-
-      expect(Bree.BuilderMock, :fetch_git, fn _, _, "main", _ ->
-        {:error, %{status: 503, error: "unavailable", message: "the builder is down"}}
-      end)
-
-      assert {:error, "fetching main of acme/api failed" <> _} = perform_job(Push, job.args)
-
-      expect(Bree.BuilderMock, :fetch_git, fn _, _, "main", _ ->
-        {:ok, %{tree: "t", commit: "c", ref: "refs/heads/main", environments: [], digests: %{}}}
-      end)
-
-      assert :ok = perform_job(Push, job.args)
     end
 
     test "an unsigned, missigned or tampered delivery is refused" do
