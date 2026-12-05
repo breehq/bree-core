@@ -327,6 +327,35 @@ defmodule Bree.EnvironmentsTest do
     stop_servers()
   end
 
+  test "an agent hears how its build ended even when nobody announced it", ctx do
+    {task, agent} = start_task(ctx)
+
+    build =
+      Repo.insert!(%Build{
+        org_id: ctx.org.id,
+        repository_id: task.repository_id,
+        environment: "demo",
+        principal_id: ctx.ada.id,
+        task_id: task.id,
+        tree: String.duplicate("e", 64),
+        digest: "d-demo",
+        commit: String.duplicate("c", 40),
+        status: "building"
+      })
+
+    :ok = Bree.Workspaces.report_resumed(build)
+    {:ok, _} = Builds.mark_failed(build, "step tools failed")
+
+    wait_until(fn ->
+      Enum.any?(
+        FakeRunner.prompts(target(ctx, agent.actor_name)),
+        &(&1 =~ "you built from your workspace failed")
+      )
+    end)
+
+    stop_servers()
+  end
+
   test "build_environment reuses a ready build of the same digest, or builds and tells the agent",
        ctx do
     {task, agent} = start_task(ctx)

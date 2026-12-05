@@ -31,16 +31,20 @@ defmodule BreeWeb.Api.EventStream do
     if remaining <= 0 do
       conn
     else
-      receive do
-        {:event, %{seq: seq}} when seq > cursor ->
-          {conn, cursor} = send_events(conn, Agents.list_events(agent_id, cursor), cursor)
-          loop(conn, agent_id, cursor, deadline)
+      read? =
+        receive do
+          {:event, %{seq: seq}} when seq > cursor -> true
+          _other -> false
+        after
+          min(remaining, Bree.recheck_ms()) -> true
+        end
 
-        _other ->
-          loop(conn, agent_id, cursor, deadline)
-      after
-        remaining -> conn
-      end
+      {conn, cursor} =
+        if read?,
+          do: send_events(conn, Agents.list_events(agent_id, cursor), cursor),
+          else: {conn, cursor}
+
+      loop(conn, agent_id, cursor, deadline)
     end
   end
 

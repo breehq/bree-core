@@ -178,20 +178,31 @@ defmodule Bree.Auth.DeviceFlow do
   defp await(auth, wait) when wait > 0 do
     Phoenix.PubSub.subscribe(Bree.PubSub, topic(auth.id))
 
-    deadline =
+    wait_ms =
       min(wait * 1000, max(DateTime.diff(auth.expires_at, DateTime.utc_now(), :millisecond), 0))
+
+    auth = decided(auth, System.monotonic_time(:millisecond) + wait_ms)
+    Phoenix.PubSub.unsubscribe(Bree.PubSub, topic(auth.id))
+    conclude(auth)
+  end
+
+  defp await(_auth, _wait), do: {:error, :authorization_pending}
+
+  # The authorization once it's decided, or as it is at the deadline.
+  defp decided(auth, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
       :decided -> :ok
     after
-      deadline -> :ok
+      min(remaining, Bree.recheck_ms()) -> :ok
     end
 
-    Phoenix.PubSub.unsubscribe(Bree.PubSub, topic(auth.id))
-    auth |> reload() |> conclude()
+    case reload(auth) do
+      %{status: "pending"} = auth when remaining > 0 -> decided(auth, deadline)
+      auth -> auth
+    end
   end
-
-  defp await(_auth, _wait), do: {:error, :authorization_pending}
 
   defp conclude(%{status: "pending"} = auth),
     do: if(expired?(auth), do: {:error, :expired_token}, else: {:error, :authorization_pending})

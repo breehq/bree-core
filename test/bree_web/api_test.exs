@@ -66,6 +66,86 @@ defmodule BreeWeb.ApiTest do
              conn |> api(auth) |> get("/api/v0/conversations/#{c["id"]}") |> json_response(200)
   end
 
+  describe "following, when nobody announces what happened" do
+    setup do
+      stub(Bree.RunnerMock, :send_acp, fn _, _ -> {:ok, %{}} end)
+      stub(Bree.RunnerMock, :stream_log, fn _, _, _, _ -> Process.sleep(20) && :ok end)
+      :ok
+    end
+
+    defp later(fun) do
+      Task.start(fn ->
+        Process.sleep(100)
+        fun.()
+      end)
+    end
+
+    test "an agent's events are still sent", %{conn: conn, auth: auth} do
+      c = conn |> api(auth) |> post("/api/v0/conversations", %{}) |> json_response(201)
+
+      agent =
+        Bree.Repo.system(fn -> Bree.Repo.get!(Bree.Agents.Agent, c["front_agent"]["id"]) end)
+
+      later(fn ->
+        Bree.Repo.with_org(agent.org_id, fn ->
+          Bree.Repo.insert!(%Bree.Agents.Event{
+            org_id: agent.org_id,
+            agent_id: agent.id,
+            seq: 1,
+            type: "wake",
+            payload: %{"type" => "wake", "seq" => 1}
+          })
+        end)
+      end)
+
+      body =
+        conn
+        |> api(auth)
+        |> get("/api/v0/conversations/#{c["id"]}/events?wait=1")
+        |> response(200)
+
+      assert [%{"seq" => 1, "type" => "wake"}] =
+               body |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
+    end
+
+    test "a build's end is still sent", %{conn: conn, auth: auth} do
+      {org, ada} =
+        Bree.Repo.system(fn ->
+          org = Bree.Repo.get_by!(Bree.Accounts.Organization, slug: "acme")
+          {org, Bree.Repo.get_by!(Bree.Accounts.Principal, org_id: org.id, handle: "ada")}
+        end)
+
+      repo = Fixtures.github!(org, ada)
+
+      build =
+        Bree.Repo.with_org(org.id, fn ->
+          Bree.Repo.insert!(%Bree.Builds.Build{
+            org_id: org.id,
+            repository_id: repo.id,
+            environment: "demo",
+            principal_id: ada.id,
+            tree: String.duplicate("a", 64),
+            digest: "d-demo",
+            ref: "refs/heads/main",
+            commit: String.duplicate("c", 40),
+            status: "building"
+          })
+        end)
+
+      later(fn ->
+        Bree.Repo.with_org(org.id, fn ->
+          {:ok, _} = Bree.Builds.mark_failed(build, "stop here")
+        end)
+      end)
+
+      body =
+        conn |> api(auth) |> get("/api/v0/builds/#{build.id}/events") |> response(200)
+
+      assert %{"event" => "build", "build" => %{"status" => "failed"}} =
+               body |> String.split("\n", trim: true) |> List.last() |> Jason.decode!()
+    end
+  end
+
   test "tasks are started and listed directly; a task names its repository", %{
     conn: conn,
     auth: auth

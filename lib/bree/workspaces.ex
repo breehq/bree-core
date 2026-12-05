@@ -114,21 +114,23 @@ defmodule Bree.Workspaces do
   defp report_build(agent, principal, %Build{id: id, org_id: org_id}) do
     background(org_id, fn ->
       Builds.subscribe(id)
-
-      build =
-        case Builds.get(org_id, id) do
-          %Build{status: s} = b when s in ["ready", "failed"] -> b
-          _ -> await_build(org_id, id)
-        end
-
-      Agents.send_message(agent, principal, build_outcome(build), "core")
+      Agents.send_message(agent, principal, build_outcome(await_build(org_id, id)), "core")
     end)
   end
 
   defp await_build(org_id, id) do
-    receive do
-      {:build_event, ^id, %{event: e}} when e in ["ready", "failed"] -> Builds.get(org_id, id)
-      {:build_event, ^id, _} -> await_build(org_id, id)
+    case Builds.get(org_id, id) do
+      %Build{status: s} = build when s in ["ready", "failed"] ->
+        build
+
+      _ ->
+        receive do
+          {:build_event, ^id, _} -> :ok
+        after
+          Bree.recheck_ms() -> :ok
+        end
+
+        await_build(org_id, id)
     end
   end
 

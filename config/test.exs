@@ -68,6 +68,7 @@ config :bree, Bree.Agents.Provisioner,
 
 config :bree, Bree.Agents.Server, idle_ms: 50, provision_retry_ms: 20, provision_wait_ms: 0
 config :bree, Bree.Agents.Sweeper, enabled: false
+config :bree, recheck_ms: 50
 config :bree, Bree.Runtimes.Sweeper, enabled: false
 
 config :bree, Bree.Runtimes,

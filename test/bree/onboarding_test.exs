@@ -129,6 +129,21 @@ defmodule Bree.OnboardingTest do
       assert {:error, :invalid_grant} = DeviceFlow.exchange(dc)
     end
 
+    test "a held request returns on the decision even when nobody announced it", %{user: user} do
+      {:ok, auth, %{device_code: dc}} = DeviceFlow.start(%{"client_label" => "x"})
+      test = self()
+      Task.start(fn -> send(test, {:result, DeviceFlow.exchange(dc, 20)}) end)
+      Process.sleep(100)
+
+      Repo.system(fn ->
+        Repo.update_all(from(a in Bree.Auth.DeviceAuthorization, where: a.id == ^auth.id),
+          set: [status: "denied", user_id: user.id, decided_at: DateTime.utc_now()]
+        )
+      end)
+
+      assert_receive {:result, {:error, :access_denied}}, 2_000
+    end
+
     test "a denial is final", %{user: user} do
       {:ok, auth, %{device_code: dc}} = DeviceFlow.start(%{"client_label" => "x"})
       {:ok, _} = DeviceFlow.deny(auth, user)
