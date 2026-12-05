@@ -643,6 +643,48 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
+  describe "a sandbox being evicted" do
+    setup do
+      test = self()
+
+      stub(Bree.SubstrateMock, :suspend_actor, fn _, name, mode ->
+        send(test, {:suspended, name, mode})
+        {:ok, %{}}
+      end)
+
+      previous = Application.get_env(:bree, Bree.Agents.Server)
+      Application.put_env(:bree, Bree.Agents.Server, Keyword.put(previous, :idle_ms, 5_000))
+      on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
+    end
+
+    test "is suspended at once, and stored, when its agent has nothing in flight", ctx do
+      {front, _} = front(ctx)
+      name = front.actor_name
+      refute_received {:suspended, _, _}
+
+      Bree.FakeRunner.signal({ctx.org.atespace, name})
+      assert_receive {:suspended, ^name, :sync}, 2_000
+      wait_until(fn -> Bree.Agents.Server.whereis(front.id) == nil end)
+    end
+
+    @tag :capture_log
+    test "waits for its agent's run to end", ctx do
+      {front, _} = front(ctx)
+      name = front.actor_name
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
+      wait_until(fn -> Repo.reload(held).status == "inserted" end)
+
+      Bree.FakeRunner.signal({ctx.org.atespace, name})
+      refute_receive {:suspended, _, _}, 300
+
+      {:ok, m} = Conversations.say(ctx.scope, conv, "finish up")
+      assert_run(m, "completed")
+      assert_receive {:suspended, ^name, :sync}, 2_000
+      wait_until(fn -> Bree.Agents.Server.whereis(front.id) == nil end)
+    end
+  end
+
   describe "ownership (ADR 0028)" do
     # Another core node's incarnation, whose last heartbeat was `age_s` ago.
     defp instance(age_s) do
@@ -765,6 +807,7 @@ defmodule Bree.CoordinatorTest do
       wait_until(fn -> Agents.cursor(front.id) == length(Bree.FakeRunner.log(target)) end)
       server = Bree.Agents.Server.whereis(front.id)
       ref = Process.monitor(server)
+      %{follower: follower} = :sys.get_state(server)
       cursor = Agents.cursor(front.id)
 
       # Another instance takes the agent, and its requests reach the runner.
@@ -775,6 +818,8 @@ defmodule Bree.CoordinatorTest do
       assert_receive {:DOWN, ^ref, :process, ^server, _}, 2_000
       Process.sleep(100)
 
+      # Its stream of the runner's log is closed with it.
+      refute Process.alive?(follower)
       assert Bree.Agents.Server.whereis(front.id) == nil
       assert Repo.reload(late).status == "queued"
       assert Agents.cursor(front.id) == cursor

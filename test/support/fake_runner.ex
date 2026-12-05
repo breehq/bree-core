@@ -58,6 +58,9 @@ defmodule Bree.FakeRunner do
     end)
   end
 
+  @doc "Logs that the actor's runner got SIGTERM, as when Substrate evicts its sandbox."
+  def signal({_, actor}), do: append(actor, [%{"type" => "signal", "signal" => "SIGTERM"}])
+
   @doc "The features every runner reports from now on."
   def features(list), do: Agent.update(__MODULE__, &Map.put(&1, :features, list))
 

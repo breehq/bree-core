@@ -124,7 +124,8 @@ defmodule Bree.Agents.Server do
       follower: nil,
       idle: nil,
       unreachable_since: nil,
-      failed_at: nil
+      failed_at: nil,
+      evicting: false
     }
   end
 
@@ -174,7 +175,21 @@ defmodule Bree.Agents.Server do
       {:noreply, %{state | idle: nil}}
     else
       state = stop_following(state)
-      suspend(state)
+      suspend(state, if(state.evicting, do: :sync, else: :async))
+      {:stop, :normal, state}
+    end
+  end
+
+  # Substrate is taking the sandbox's worker away. A sandbox with nothing in
+  # flight is suspended at once, and its snapshot stored before this returns,
+  # so it resumes on another worker.
+  def handle_info(:evicted, state) do
+    if Agents.busy?(state.agent.id) do
+      {:noreply, wait_out_eviction(state)}
+    else
+      Logger.info("#{state.agent.actor_name} is being evicted; suspending it")
+      state = stop_following(state)
+      suspend(state, :sync)
       {:stop, :normal, state}
     end
   end
@@ -564,6 +579,9 @@ defmodule Bree.Agents.Server do
   defp handle_event(state, %{"type" => "harness_started", "resumed" => true}, nil),
     do: {%{state | restarted: state.run != nil}, nil}
 
+  defp handle_event(state, %{"type" => "signal", "signal" => "SIGTERM"}, nil),
+    do: {%{state | evicting: true}, nil}
+
   defp handle_event(state, _event, nil), do: {state, nil}
 
   defp answered(state, id, response) do
@@ -751,7 +769,21 @@ defmodule Bree.Agents.Server do
 
   # Suspend once there's nothing in flight.
   defp settle(state) do
+    if state.evicting, do: send(self(), :evicted)
     if Agents.busy?(state.agent.id), do: cancel_idle(state), else: schedule_idle(state)
+  end
+
+  # What to do with an agent that's working when its sandbox is evicted isn't
+  # decided: suspending now would cut its model call off. Until it is, its run
+  # ends first, and Substrate's own deadline is the limit.
+  defp wait_out_eviction(%{evicting: :waiting} = state), do: state
+
+  defp wait_out_eviction(state) do
+    Logger.warning(
+      "#{state.agent.actor_name} is being evicted while its agent works; it's suspended when the run ends"
+    )
+
+    %{state | evicting: :waiting}
   end
 
   ## Following the log
@@ -820,16 +852,16 @@ defmodule Bree.Agents.Server do
     %{state | idle: nil}
   end
 
-  defp suspend(%{agent: %{status: "ready"} = agent, org: org}) do
+  defp suspend(%{agent: %{status: "ready"} = agent, org: org}, mode) do
     Claims.check_now!()
 
-    case Substrate.suspend_actor(org.atespace, agent.actor_name, :async) do
+    case Substrate.suspend_actor(org.atespace, agent.actor_name, mode) do
       {:ok, _} -> :ok
       {:error, e} -> Logger.warning("suspending #{agent.actor_name} failed: #{e.message}")
     end
   end
 
-  defp suspend(_state), do: :ok
+  defp suspend(_state, _mode), do: :ok
 
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 30_000
 
