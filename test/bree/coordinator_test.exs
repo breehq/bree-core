@@ -867,6 +867,68 @@ defmodule Bree.CoordinatorTest do
       refute_received {:suspended, _}
     end
 
+    test "a server handed an agent waits until the claim is its own, then carries on", ctx do
+      {front, _} = front(ctx)
+      idle(front)
+      owner = instance(1)
+
+      held = %Bree.Claims.Claim{
+        kind: "agent",
+        key: front.id,
+        org_id: ctx.org.id,
+        instance_id: owner,
+        epoch: give(front, owner)
+      }
+
+      key = {front.org_id, front.id}
+      target = {ctx.org.atespace, front.actor_name}
+      before = length(Bree.FakeRunner.log(target))
+
+      assert :cold = Bree.Agents.Server.adopt(key, %{"v" => 99})
+      assert :ok = Bree.Agents.Server.adopt(key, %{"v" => 1, "restarted" => false})
+      standby = Bree.Agents.Server.whereis(front.id)
+
+      # In standby it sends nothing, whatever it's told.
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, m} = Conversations.say(ctx.scope, conv, "for the next owner")
+      GenServer.cast(standby, :kick)
+      _ = :sys.get_state(standby)
+      assert Repo.reload(m).status == "queued"
+      assert length(Bree.FakeRunner.log(target)) == before
+
+      # The owner moves the claim here, which is what a handoff commits.
+      {:ok, epoch} = Bree.Claims.transfer(held, Bree.Instance.id())
+      assert :lost = Bree.Claims.transfer(held, Bree.Instance.id())
+      assert :ok = Bree.Agents.Server.activate(key, epoch)
+      assert_run(m, "completed")
+      assert Bree.FakeRunner.epoch(target) == epoch
+      stop_servers()
+    end
+
+    test "a server in standby finds out by itself whose the claim is", ctx do
+      previous = Application.get_env(:bree, Bree.Agents.Server)
+      Application.put_env(:bree, Bree.Agents.Server, Keyword.put(previous, :adopt_ms, 100))
+      on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
+
+      {front, _} = front(ctx)
+      idle(front)
+      key = {front.org_id, front.id}
+
+      # Never handed the claim: it stops.
+      give(front, instance(1))
+      assert :ok = Bree.Agents.Server.adopt(key, %{"v" => 1})
+      ref = Process.monitor(Bree.Agents.Server.whereis(front.id))
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 2_000
+
+      # Handed the claim, but never told: it carries on.
+      assert :ok = Bree.Agents.Server.adopt(key, %{"v" => 1})
+      give(front, Bree.Instance.id())
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, m} = Conversations.say(ctx.scope, conv, "nobody told it")
+      assert_run(m, "completed")
+      stop_servers()
+    end
+
     defp prompts_text(ctx, front) do
       {ctx.org.atespace, front.actor_name}
       |> Bree.FakeRunner.prompts()

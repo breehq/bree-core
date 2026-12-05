@@ -473,13 +473,16 @@ defmodule Bree.SlackTest do
         INSERT INTO coordinator_claims AS c (kind, key, org_id, instance_id, epoch, inserted_at, updated_at)
         VALUES ('slack_thread', $1, $2, $3, nextval('coordinator_epochs'), now(), now())
         ON CONFLICT (kind, key) DO UPDATE SET instance_id = EXCLUDED.instance_id, epoch = EXCLUDED.epoch
+        RETURNING epoch
         """,
         [
           "#{ctx.connection.id}/C1/#{thread_ts}",
           Ecto.UUID.dump!(ctx.org.id),
           Ecto.UUID.dump!(instance_id)
         ]
-      )
+      ).rows
+      |> hd()
+      |> hd()
     end
 
     test "a thread another live instance owns is its to handle; one whose owner is gone is taken",
@@ -495,6 +498,33 @@ defmodule Bree.SlackTest do
       give_thread(ctx, "950.1", instance(60))
       Slack.Sweeper.sweep(0)
       assert reply() =~ "who has this?"
+      settle()
+    end
+
+    test "a server handed a thread waits until the claim is its own, then handles what it was told",
+         ctx do
+      owner = instance(1)
+
+      held = %Bree.Claims.Claim{
+        kind: "slack_thread",
+        key: "#{ctx.connection.id}/C1/980.1",
+        org_id: ctx.org.id,
+        instance_id: owner,
+        epoch: give_thread(ctx, "980.1", owner)
+      }
+
+      key = {ctx.org.id, ctx.connection.id, "C1", "980.1"}
+      assert :cold = ThreadServer.adopt(key, %{"v" => 99})
+      assert :ok = ThreadServer.adopt(key, %{"v" => 1, "names" => %{}, "runs" => []})
+
+      Events.receive(event(mention("UADA", "980.1", "are you there?")))
+      _ = :sys.get_state(server(ctx, "980.1"))
+      refute_received {:slack, _, _}
+      assert %Message{status: "received", attempts: 0} = Repo.one!(Message)
+
+      {:ok, epoch} = Bree.Claims.transfer(held, Bree.Instance.id())
+      assert :ok = ThreadServer.activate(key, epoch)
+      assert reply() =~ "are you there?"
       settle()
     end
 

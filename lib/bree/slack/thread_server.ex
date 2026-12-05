@@ -13,7 +13,7 @@ defmodule Bree.Slack.ThreadServer do
   require Logger
 
   import Ecto.Query
-  alias Bree.{Agents, Audit, Claims, Conversations, Repo, Scope, Slack}
+  alias Bree.{Agents, Audit, Claims, Conversations, Handoff, Repo, Scope, Slack}
   alias Bree.Accounts.Organization
   alias Bree.Slack.{API, Connection, Message, Post, Text, Thread, Threads}
 
@@ -66,17 +66,73 @@ defmodule Bree.Slack.ThreadServer do
   defp claim_key(connection_id, channel, thread_ts),
     do: Enum.join([connection_id, channel, thread_ts], "/")
 
-  def start_link({_org, connection_id, channel, thread_ts} = key),
-    do: GenServer.start_link(__MODULE__, key, name: via({connection_id, channel, thread_ts}))
+  @handoff_version 1
 
-  def child_spec(key),
-    do: %{id: {__MODULE__, key}, start: {__MODULE__, :start_link, [key]}, restart: :transient}
+  def start_link(arg) do
+    {_org, connection_id, channel, thread_ts} = key(arg)
+    GenServer.start_link(__MODULE__, arg, name: via({connection_id, channel, thread_ts}))
+  end
+
+  def child_spec(arg),
+    do: %{
+      id: {__MODULE__, key(arg)},
+      start: {__MODULE__, :start_link, [arg]},
+      restart: :transient
+    }
+
+  defp key({key, handed}) when is_map(handed), do: key
+  defp key(key), do: key
+
+  @doc """
+  Hands the thread's server here to another node (`Bree.Handoff`). Returns
+  `{:ok, node, gap_ms}`, `{:cold, node}` when the other node starts it from
+  the database, or `:none` when there's no other node: the server then runs on.
+  """
+  def hand_off(pid), do: GenServer.call(pid, :hand_off, 60_000)
+
+  @doc false
+  # Starts the thread's server here in standby, with the state its owner offers.
+  def adopt(key, %{"v" => @handoff_version} = handed) do
+    case DynamicSupervisor.start_child(@supervisor, {__MODULE__, {key, handed}}) do
+      {:ok, _pid} -> :ok
+      _ -> :cold
+    end
+  end
+
+  def adopt(_key, _handed), do: :cold
+
+  @doc false
+  def activate({_org, connection_id, channel, thread_ts}, epoch) do
+    case Registry.lookup(@registry, {connection_id, channel, thread_ts}) do
+      [{pid, _}] -> GenServer.call(pid, {:activate, epoch})
+      [] -> :ok
+    end
+  end
+
+  @doc false
+  def start_cold(key) do
+    with {:ok, pid} <- ensure_started(key), do: send(pid, :recheck)
+    :ok
+  end
 
   defp via(key), do: {:via, Registry, {@registry, key}}
 
   ## Server
 
+  # In standby the server owns nothing and posts nothing, until it's told the
+  # thread's claim is its own, or finds that out, or finds it isn't.
   @impl true
+  def init({{org_id, _, _, _} = key, handed}) when is_map(handed) do
+    Repo.put_org(org_id)
+
+    if Bree.Instance.draining?() do
+      {:stop, :draining}
+    else
+      Process.send_after(self(), :adopted?, adopt_ms())
+      {:ok, %{start(key) | standby: handed}}
+    end
+  end
+
   def init({org_id, connection_id, channel, thread_ts} = key) do
     Repo.put_org(org_id)
 
@@ -85,14 +141,48 @@ defmodule Bree.Slack.ThreadServer do
         Claims.hold(claim)
         Phoenix.PubSub.subscribe(Bree.PubSub, topic(key))
         Process.send_after(self(), :recheck, recheck_ms())
-        {:ok, start(key)}
+        {:ok, follow(%{start(key) | claim: claim})}
 
       :taken ->
         :ignore
     end
   end
 
-  defp start({org_id, connection_id, channel, thread_ts}) do
+  # The claim is this server's now: it goes on from where its last owner stopped.
+  defp carry_on(%{standby: handed, key: key} = state, claim) do
+    Claims.hold(claim)
+    Phoenix.PubSub.subscribe(Bree.PubSub, topic(key))
+    Process.send_after(self(), :recheck, recheck_ms())
+    {_org, connection_id, channel, thread_ts} = key
+
+    thread =
+      Repo.get_by(Thread, connection_id: connection_id, channel: channel, thread_ts: thread_ts)
+
+    told = Enum.reverse(state.told)
+
+    state =
+      follow(%{
+        state
+        | claim: claim,
+          standby: nil,
+          told: [],
+          thread: thread,
+          last_user: handed["last_user"],
+          names: handed["names"] || %{},
+          runs: Map.new(handed["runs"] || [], &{&1, {{[], %{}}, -1}})
+      })
+
+    # What it was told while it waited, in the order it was told.
+    told
+    |> Enum.reduce(state, fn message, state ->
+      {:noreply, state} = handle_cast(message, state)
+      state
+    end)
+    |> schedule_flush()
+    |> quiet()
+  end
+
+  defp start({org_id, connection_id, channel, thread_ts} = key) do
     connection = Repo.get!(Connection, connection_id)
 
     thread =
@@ -112,6 +202,10 @@ defmodule Bree.Slack.ThreadServer do
         channel: channel,
         thread_ts: thread_ts,
         thread: thread,
+        key: key,
+        claim: nil,
+        standby: nil,
+        told: [],
         agent_id: nil,
         names: %{},
         last_user: nil,
@@ -120,7 +214,6 @@ defmodule Bree.Slack.ThreadServer do
         flush: nil,
         idle: nil
       }
-      |> follow()
 
     state
   end
@@ -134,6 +227,9 @@ defmodule Bree.Slack.ThreadServer do
   end
 
   @impl true
+  def handle_cast(message, %{standby: handed} = state) when is_map(handed),
+    do: {:noreply, %{state | told: [message | state.told]}}
+
   def handle_cast({:inbound, id}, state), do: {:noreply, state |> take_in(id) |> quiet()}
 
   def handle_cast({:run_ended, run_id}, state),
@@ -145,7 +241,64 @@ defmodule Bree.Slack.ThreadServer do
     do: {:noreply, state |> message_failed(id) |> quiet()}
 
   @impl true
+  def handle_call({:activate, epoch}, _from, %{standby: handed, key: key} = state)
+      when is_map(handed) do
+    {org_id, connection_id, channel, thread_ts} = key
+
+    claim = %Claims.Claim{
+      kind: "slack_thread",
+      key: claim_key(connection_id, channel, thread_ts),
+      org_id: org_id,
+      instance_id: Bree.Instance.id(),
+      epoch: epoch
+    }
+
+    {:reply, :ok, carry_on(state, claim)}
+  end
+
+  def handle_call({:activate, _epoch}, _from, state), do: {:reply, :ok, state}
+
+  def handle_call(:hand_off, _from, %{standby: handed} = state) when is_map(handed),
+    do: {:reply, :none, state}
+
+  def handle_call(:hand_off, _from, state) do
+    if state.flush, do: Process.cancel_timer(state.flush)
+
+    handed = %{
+      "v" => @handoff_version,
+      "last_user" => state.last_user,
+      "names" => state.names,
+      "runs" => Map.keys(state.runs)
+    }
+
+    case Handoff.offer(__MODULE__, state.key, state.claim, handed) do
+      {:ok, _node, _gap} = handed_off ->
+        {:stop, :normal, handed_off, state}
+
+      {:cold, node} = cold ->
+        for claim <- Claims.held(), do: Claims.release(claim)
+        Handoff.cold(node, __MODULE__, state.key)
+        {:stop, :normal, cold, state}
+
+      :none ->
+        {:reply, :none, schedule_flush(%{state | flush: nil})}
+    end
+  end
+
+  @impl true
   def handle_info({:told, message}, state), do: handle_cast(message, state)
+
+  # Nobody said the claim was handed over: the database knows whether it was.
+  def handle_info(:adopted?, %{standby: handed, key: key} = state) when is_map(handed) do
+    {_org, connection_id, channel, thread_ts} = key
+
+    case Claims.mine("slack_thread", claim_key(connection_id, channel, thread_ts)) do
+      %Claims.Claim{} = claim -> {:noreply, carry_on(state, claim)}
+      nil -> {:stop, :normal, state}
+    end
+  end
+
+  def handle_info(:adopted?, state), do: {:noreply, state}
 
   # A log entry of a run is a hint that there may be more to post: what the
   # agent wrote is read from the log, so a hint that's lost costs only time.
@@ -978,4 +1131,5 @@ defmodule Bree.Slack.ThreadServer do
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 600_000
   defp claim_ms, do: Application.get_env(:bree, __MODULE__, [])[:claim_ms] || 60_000
   defp recheck_ms, do: Application.get_env(:bree, __MODULE__, [])[:recheck_ms] || 30_000
+  defp adopt_ms, do: Application.get_env(:bree, __MODULE__, [])[:adopt_ms] || 2_000
 end

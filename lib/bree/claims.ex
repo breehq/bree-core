@@ -98,6 +98,42 @@ defmodule Bree.Claims do
   end
 
   @doc """
+  Makes another instance the claim's owner, at a new epoch: the commit point
+  of a handoff. The calling process holds it no more. Returns the new epoch,
+  or `:lost` when the claim wasn't the caller's to give.
+  """
+  def transfer(%Claim{kind: kind, key: key, epoch: epoch} = claim, to_instance) do
+    Process.put(@held, List.delete(held(), claim))
+    Bree.Claims.Janitor.unwatch(self(), claim)
+
+    %{rows: rows} =
+      Repo.with_org(claim.org_id, fn ->
+        Repo.query!(
+          """
+          UPDATE coordinator_claims
+          SET instance_id = $1, epoch = nextval('coordinator_epochs'), updated_at = now()
+          WHERE kind = $2 AND key = $3 AND instance_id = $4 AND epoch = $5
+          RETURNING epoch
+          """,
+          [uuid(to_instance), kind, key, uuid(claim.instance_id), epoch]
+        )
+      end)
+
+    case rows do
+      [[epoch]] -> {:ok, epoch}
+      [] -> :lost
+    end
+  end
+
+  @doc "The claim, if this instance owns it: as after it was handed here."
+  def mine(kind, key) do
+    Repo.one(
+      from c in Claim,
+        where: c.kind == ^kind and c.key == ^key and c.instance_id == ^Instance.id()
+    )
+  end
+
+  @doc """
   Checks, inside the caller's transaction, that the calling process still
   holds its claims, and keeps them from being taken until the transaction
   ends. Raises `Bree.Claims.Lost` otherwise.

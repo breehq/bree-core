@@ -19,7 +19,7 @@ defmodule Bree.Agents.Server do
   use GenServer, restart: :transient
   require Logger
 
-  alias Bree.{Agents, Audit, Claims, Policy, Repo, Runner, Substrate}
+  alias Bree.{Agents, Audit, Claims, Handoff, Policy, Repo, Runner, Substrate}
   alias Bree.Accounts.{Organization, Principal}
   alias Bree.Agents.{Instructions, Provisioner}
 
@@ -27,15 +27,43 @@ defmodule Bree.Agents.Server do
   @supervisor Bree.Agents.ServerSupervisor
   @poll_wait 25
 
-  def start_link({_org_id, agent_id} = key),
-    do: GenServer.start_link(__MODULE__, key, name: via(agent_id))
+  @handoff_version 1
 
-  def child_spec({_org_id, agent_id} = key),
+  def start_link(arg),
+    do: GenServer.start_link(__MODULE__, arg, name: via(elem(arg, 1)))
+
+  def child_spec(arg),
     do: %{
-      id: {__MODULE__, agent_id},
-      start: {__MODULE__, :start_link, [key]},
+      id: {__MODULE__, elem(arg, 1)},
+      start: {__MODULE__, :start_link, [arg]},
       restart: :transient
     }
+
+  @doc """
+  Hands the agent's server here to another node (`Bree.Handoff`). Returns
+  `{:ok, node, gap_ms}`, `{:cold, node}` when the other node starts it from
+  the database, or `:none` when there's no other node: the server then runs on.
+  """
+  def hand_off(pid), do: GenServer.call(pid, :hand_off, 30_000)
+
+  @doc false
+  # Starts the agent's server here in standby, with the state its owner offers.
+  def adopt({org_id, agent_id}, %{"v" => @handoff_version} = handed) do
+    case DynamicSupervisor.start_child(@supervisor, {__MODULE__, {org_id, agent_id, handed}}) do
+      {:ok, _pid} -> :ok
+      _ -> :cold
+    end
+  end
+
+  def adopt(_key, _handed), do: :cold
+
+  @doc false
+  def activate({_org_id, agent_id}, epoch) do
+    with pid when is_pid(pid) <- whereis(agent_id), do: GenServer.call(pid, {:activate, epoch})
+  end
+
+  @doc false
+  def start_cold({org_id, agent_id}), do: kick(%{id: agent_id, org_id: org_id})
 
   defp via(agent_id), do: {:via, Registry, {@registry, agent_id}}
 
@@ -101,7 +129,30 @@ defmodule Bree.Agents.Server do
 
   ## Server
 
+  # In standby the server owns nothing and does nothing, until it's told the
+  # agent's claim is its own, or finds that out, or finds it isn't.
   @impl true
+  def init({org_id, agent_id, handed}) do
+    Process.flag(:trap_exit, true)
+    Repo.put_org(org_id)
+
+    if Bree.Instance.draining?() do
+      {:stop, :draining}
+    else
+      agent = Repo.get!(Agents.Agent, agent_id)
+      Logger.metadata(org_id: agent.org_id, agent_id: agent.id, actor: agent.actor_name)
+      Process.send_after(self(), :adopted?, adopt_ms())
+
+      {:ok,
+       %{
+         state(agent_id, nil)
+         | agent: agent,
+           org: Repo.get!(Organization, agent.org_id),
+           standby: handed
+       }}
+    end
+  end
+
   def init({org_id, agent_id}) do
     Process.flag(:trap_exit, true)
     Repo.put_org(org_id)
@@ -131,7 +182,8 @@ defmodule Bree.Agents.Server do
       unreachable_since: nil,
       failed_at: nil,
       evicting: false,
-      step: nil
+      step: nil,
+      standby: nil
     }
   end
 
@@ -144,6 +196,28 @@ defmodule Bree.Agents.Server do
     {:noreply, state |> resume() |> follow() |> deliver()}
   end
 
+  # The claim is this server's now: it goes on from where its last owner stopped.
+  defp carry_on(%{standby: handed} = state, claim) do
+    Claims.hold(claim)
+    Runner.put_epoch(claim.epoch)
+    Phoenix.PubSub.subscribe(Bree.PubSub, topic(state.agent_id))
+    agent = Repo.get!(Agents.Agent, state.agent_id)
+
+    %{
+      state
+      | claim: claim,
+        standby: nil,
+        agent: agent,
+        run: Agents.open_run(agent.id),
+        restarted: handed["restarted"] == true,
+        evicting: handed["evicting"] == true
+    }
+    |> resume()
+    |> follow()
+    |> deliver()
+    |> settle()
+  end
+
   # What a server before this one was in the middle of.
   defp resume(%{agent: %{status: "pending"}} = state), do: provision(state)
 
@@ -154,9 +228,54 @@ defmodule Bree.Agents.Server do
   defp resume(state), do: state
 
   @impl true
-  def handle_cast(:kick, state), do: {:noreply, deliver(state)}
+  def handle_cast(:kick, %{standby: nil} = state), do: {:noreply, deliver(state)}
+  def handle_cast(:kick, state), do: {:noreply, state}
 
   @impl true
+  def handle_call({:activate, epoch}, _from, %{standby: handed} = state) when is_map(handed) do
+    claim = %Claims.Claim{
+      kind: "agent",
+      key: state.agent_id,
+      org_id: state.org.id,
+      instance_id: Bree.Instance.id(),
+      epoch: epoch
+    }
+
+    {:reply, :ok, carry_on(state, claim)}
+  end
+
+  def handle_call({:activate, _epoch}, _from, state), do: {:reply, :ok, state}
+
+  def handle_call(:hand_off, _from, %{standby: handed} = state) when is_map(handed),
+    do: {:reply, :none, state}
+
+  def handle_call(:hand_off, _from, state) do
+    key = {state.org.id, state.agent_id}
+    state = state |> stop_step() |> stop_following() |> flush_events() |> cancel_idle()
+
+    handed = %{
+      "v" => @handoff_version,
+      "restarted" => state.restarted,
+      "evicting" => state.evicting != false
+    }
+
+    case Handoff.offer(__MODULE__, key, state.claim, handed) do
+      {:ok, _node, _gap} = handed_off ->
+        {:stop, :normal, handed_off, state}
+
+      {:cold, node} = cold ->
+        for claim <- Claims.held(), do: Claims.release(claim)
+        Handoff.cold(node, __MODULE__, key)
+        {:stop, :normal, cold, state}
+
+      :none ->
+        {:reply, :none, state |> resume() |> follow() |> deliver()}
+    end
+  end
+
+  def handle_call(:stop, _from, %{standby: handed} = state) when is_map(handed),
+    do: {:reply, {:error, "the agent's coordinator is changing nodes; try again"}, state}
+
   def handle_call(:stop, _from, %{agent: %{status: "ready"}} = state) do
     cancel = %{
       jsonrpc: "2.0",
@@ -176,7 +295,18 @@ defmodule Bree.Agents.Server do
   def handle_call(:stop, _from, state), do: {:reply, :ok, state}
 
   @impl true
-  def handle_info(:kick, state), do: {:noreply, deliver(state)}
+  def handle_info(:kick, %{standby: nil} = state), do: {:noreply, deliver(state)}
+  def handle_info(:kick, state), do: {:noreply, state}
+
+  # Nobody said the claim was handed over: the database knows whether it was.
+  def handle_info(:adopted?, %{standby: handed} = state) when is_map(handed) do
+    case Claims.mine("agent", state.agent_id) do
+      %Claims.Claim{} = claim -> {:noreply, carry_on(state, claim)}
+      nil -> {:stop, :normal, state}
+    end
+  end
+
+  def handle_info(:adopted?, state), do: {:noreply, state}
 
   def handle_info(:provision, %{agent: %{status: "pending"}, step: nil} = state),
     do: {:noreply, provision(state)}
@@ -240,6 +370,15 @@ defmodule Bree.Agents.Server do
   end
 
   ## Steps
+
+  # A step under way is given up: whoever owns the agent next makes it again.
+  defp stop_step(%{step: nil} = state), do: state
+
+  defp stop_step(%{step: %{pid: pid}} = state) do
+    Process.unlink(pid)
+    Process.exit(pid, :kill)
+    %{state | step: nil}
+  end
 
   # Runs `fun` beside the server, as the server: in its organization, fenced
   # by its claims, with its epoch. Its result comes back as `{:step, name, result}`.
@@ -918,6 +1057,7 @@ defmodule Bree.Agents.Server do
   defp suspend(_state, _mode), do: :ok
 
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 30_000
+  defp adopt_ms, do: Application.get_env(:bree, __MODULE__, [])[:adopt_ms] || 2_000
 
   defp provision_wait_ms,
     do: Application.get_env(:bree, __MODULE__, [])[:provision_wait_ms] || 120_000
