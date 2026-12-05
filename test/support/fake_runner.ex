@@ -94,8 +94,25 @@ defmodule Bree.FakeRunner do
     end
   end
 
+  @doc "Copies of workspace files wait from now on, until `release_copies/0`."
+  def hold_copies, do: Agent.update(__MODULE__, &Map.put(&1, :hold_copies, true))
+  def release_copies, do: Agent.update(__MODULE__, &Map.delete(&1, :hold_copies))
+
+  defp held_copy(actor) do
+    if Agent.get(__MODULE__, &Map.get(&1, :hold_copies)) do
+      Agent.update(__MODULE__, &Map.put(&1, :copying, actor))
+      Process.sleep(10)
+      held_copy(actor)
+    end
+  end
+
+  @doc "The sandbox a held copy is waiting to write to."
+  def copying, do: Agent.get(__MODULE__, &Map.get(&1, :copying))
+
   @impl true
   def copy_files({_, actor_from} = from, {_, actor}, body) do
+    held_copy(actor)
+
     Agent.update(
       __MODULE__,
       &Map.update(&1, :copies, [{actor_from, actor, body}], fn c ->

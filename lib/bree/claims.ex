@@ -62,6 +62,13 @@ defmodule Bree.Claims do
     claim
   end
 
+  @doc """
+  Fences the calling process by claims another process holds: it writes only
+  while they're held, and they aren't given up when it stops. For work a
+  claim's holder does in a process beside its own.
+  """
+  def fence(claims) when is_list(claims), do: Process.put(@held, claims)
+
   @doc "The claims the calling process holds."
   def held, do: Process.get(@held, [])
 

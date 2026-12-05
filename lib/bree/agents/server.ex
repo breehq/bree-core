@@ -10,6 +10,11 @@ defmodule Bree.Agents.Server do
   holds the claim, and stops after suspending; `Bree.Agents.Sweeper` starts
   one for any agent that has work and no live owner. Other nodes reach it
   with a broadcast, which is only a hint: the work is in the database.
+
+  Setting a sandbox up and moving into another take a while, so each runs as
+  a step in a process beside the server, which goes on answering. A step can
+  be done again from the start: a server that stops in the middle of one, or
+  its successor, picks it up from what the database says.
   """
   use GenServer, restart: :transient
   require Logger
@@ -125,7 +130,8 @@ defmodule Bree.Agents.Server do
       idle: nil,
       unreachable_since: nil,
       failed_at: nil,
-      evicting: false
+      evicting: false,
+      step: nil
     }
   end
 
@@ -134,9 +140,18 @@ defmodule Bree.Agents.Server do
     agent = Repo.get!(Agents.Agent, state.agent_id)
     Logger.metadata(org_id: agent.org_id, agent_id: agent.id, actor: agent.actor_name)
     state = %{state | agent: agent, org: Repo.get!(Organization, agent.org_id)}
-    state = if agent.status == "pending", do: provision(state), else: state
-    {:noreply, %{state | run: Agents.open_run(agent.id)} |> follow() |> deliver()}
+    state = %{state | run: Agents.open_run(agent.id)}
+    {:noreply, state |> resume() |> follow() |> deliver()}
   end
+
+  # What a server before this one was in the middle of.
+  defp resume(%{agent: %{status: "pending"}} = state), do: provision(state)
+
+  defp resume(%{agent: %{status: "ready", pending_move: move}, run: nil} = state)
+       when is_map(move),
+       do: move(state, move)
+
+  defp resume(state), do: state
 
   @impl true
   def handle_cast(:kick, state), do: {:noreply, deliver(state)}
@@ -163,15 +178,18 @@ defmodule Bree.Agents.Server do
   @impl true
   def handle_info(:kick, state), do: {:noreply, deliver(state)}
 
-  def handle_info(:provision, %{agent: %{status: "pending"}} = state),
-    do: {:noreply, state |> provision() |> follow() |> deliver()}
+  def handle_info(:provision, %{agent: %{status: "pending"}, step: nil} = state),
+    do: {:noreply, provision(state)}
 
   def handle_info(:provision, state), do: {:noreply, state}
+
+  def handle_info({:step, name, result}, %{step: %{name: name}} = state),
+    do: {:noreply, %{state | step: nil} |> stepped(name, result) |> follow() |> deliver()}
 
   def handle_info({:runner_event, event}, state), do: {:noreply, runner_event(event, state)}
 
   def handle_info(:idle, state) do
-    if Agents.busy?(state.agent.id) do
+    if state.step != nil or Agents.busy?(state.agent.id) do
       {:noreply, %{state | idle: nil}}
     else
       state = stop_following(state)
@@ -184,7 +202,7 @@ defmodule Bree.Agents.Server do
   # flight is suspended at once, and its snapshot stored before this returns,
   # so it resumes on another worker.
   def handle_info(:evicted, state) do
-    if Agents.busy?(state.agent.id) do
+    if state.step != nil or Agents.busy?(state.agent.id) do
       {:noreply, wait_out_eviction(state)}
     else
       Logger.info("#{state.agent.actor_name} is being evicted; suspending it")
@@ -205,6 +223,12 @@ defmodule Bree.Agents.Server do
     {:noreply, follow(%{state | follower: nil})}
   end
 
+  def handle_info({:EXIT, pid, :normal}, %{step: %{pid: pid}} = state), do: {:noreply, state}
+
+  # A step that failed takes the server with it: its next start does the step again.
+  def handle_info({:EXIT, pid, reason}, %{step: %{pid: pid}} = state),
+    do: {:stop, reason, state}
+
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
   # Whoever needs the agent next can take it at once.
@@ -215,22 +239,67 @@ defmodule Bree.Agents.Server do
     _, _ -> :ok
   end
 
+  ## Steps
+
+  # Runs `fun` beside the server, as the server: in its organization, fenced
+  # by its claims, with its epoch. Its result comes back as `{:step, name, result}`.
+  defp step(%{step: nil} = state, name, fun) do
+    server = self()
+    claims = Claims.held()
+    epoch = Runner.epoch()
+    org_id = state.org.id
+    metadata = Logger.metadata()
+
+    pid =
+      spawn_link(fn ->
+        Repo.put_org(org_id)
+        Claims.fence(claims)
+        Runner.put_epoch(epoch)
+        Logger.metadata(metadata)
+        send(server, {:step, name, fun.()})
+      end)
+
+    %{state | step: %{name: name, pid: pid}}
+  end
+
   ## Provisioning
 
-  defp provision(%{agent: agent, org: org} = state) do
-    case template_for(agent, org) do
-      {:ok, template} ->
-        provision(state, template)
+  defp provision(%{agent: agent, org: org} = state),
+    do: step(state, :provision, fn -> set_up(agent, org) end)
 
-      {:wait, why} ->
-        Logger.info("#{agent.actor_name} waits: #{why}")
-        Process.send_after(self(), :provision, provision_retry_ms())
-        state
+  defp set_up(agent, org) do
+    with {:ok, source} <- template_for(agent, org) do
+      target = {org.atespace, agent.actor_name}
 
-      {:error, why} ->
-        provision_failed(state, why)
+      with {:ok, rules, session} <- Provisioner.plan(agent),
+           :ok <- create_actor(org.atespace, agent.actor_name, source),
+           {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
+           {:ok, info} <- put_session(target, session, now_ms() + provision_wait_ms()),
+           :ok <- checkout(target, agent) do
+        {:ok, info["acp_session_id"]}
+      else
+        {:error, error} -> {:error, error_message(error)}
+      end
     end
   end
+
+  defp stepped(%{agent: agent, org: org} = state, :provision, {:ok, session_id}) do
+    Audit.record!(org.id, "agent.provisioned", agent_id: agent.id, subject: agent)
+
+    agent =
+      Agents.update_agent!(agent, status: "ready", last_error: nil, acp_session_id: session_id)
+
+    %{state | agent: agent}
+  end
+
+  defp stepped(state, :provision, {:wait, why}) do
+    Logger.info("#{state.agent.actor_name} waits: #{why}")
+    Process.send_after(self(), :provision, provision_retry_ms())
+    state
+  end
+
+  defp stepped(state, :provision, {:error, why}), do: provision_failed(state, why)
+  defp stepped(state, :move, {move, result}), do: moved(state, move, result)
 
   # Task agents start from their task's build; front agents, and tasks in the generic environment, from the organization's runtime.
   defp template_for(%{kind: "task"} = agent, org) do
@@ -241,36 +310,6 @@ defmodule Bree.Agents.Server do
   end
 
   defp template_for(_agent, org), do: Bree.Runtimes.for_agent(org)
-
-  defp provision(%{agent: agent, org: org} = state, source) do
-    target = {org.atespace, agent.actor_name}
-
-    result =
-      with {:ok, rules, session} <- Provisioner.plan(agent),
-           :ok <- create_actor(org.atespace, agent.actor_name, source),
-           {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
-           {:ok, info} <- put_session(target, session, now_ms() + provision_wait_ms()),
-           :ok <- checkout(target, agent) do
-        {:ok, info["acp_session_id"]}
-      end
-
-    case result do
-      {:ok, session_id} ->
-        Audit.record!(org.id, "agent.provisioned", agent_id: agent.id, subject: agent)
-
-        agent =
-          Agents.update_agent!(agent,
-            status: "ready",
-            last_error: nil,
-            acp_session_id: session_id
-          )
-
-        %{state | agent: agent}
-
-      {:error, error} ->
-        provision_failed(state, error_message(error))
-    end
-  end
 
   defp provision_failed(%{agent: agent, org: org} = state, message) do
     Logger.error("provisioning #{agent.actor_name} failed: #{message}")
@@ -353,14 +392,14 @@ defmodule Bree.Agents.Server do
     queued = Agents.queued_messages(agent.id)
 
     if queued != [] and retry_provision?(state) do
-      %{state | agent: Agents.update_agent!(agent, status: "pending")}
-      |> provision()
-      |> follow()
-      |> deliver()
+      provision(%{state | agent: Agents.update_agent!(agent, status: "pending")})
     else
       fail_queued(state, queued)
     end
   end
+
+  # Nothing is sent while the agent moves: its messages go to where it ends up.
+  defp deliver(%{step: %{name: :move}} = state), do: state
 
   defp deliver(%{agent: %{status: "ready"}} = state) do
     state = cancel_idle(state)
@@ -643,8 +682,8 @@ defmodule Bree.Agents.Server do
     state = settle_previous(state, run)
 
     case state.agent.pending_move do
-      nil -> state
-      move -> move(state, move)
+      move when is_map(move) and state.step == nil -> move(state, move)
+      _ -> state
     end
   end
 
@@ -676,17 +715,26 @@ defmodule Bree.Agents.Server do
     %{state | agent: Agents.update_agent!(agent, previous_actor: nil)}
   end
 
+  # The move stays pending until it's made or has failed, so a server that
+  # stops in the middle of one leaves it to the next.
   defp move(%{agent: agent, org: org} = state, move) do
-    principal = Repo.get!(Principal, move["principal_id"])
-    carry = move["carry"] || []
-    agent = Agents.update_agent!(agent, pending_move: nil)
-    state = %{state | agent: agent}
     Logger.info("moving to build #{move["build_id"]}")
 
-    case Bree.Workspaces.move(agent, org, move, fn -> Provisioner.plan(agent) end) do
+    step(state, :move, fn ->
+      {move, Bree.Workspaces.move(agent, org, move, fn -> Provisioner.plan(agent) end)}
+    end)
+  end
+
+  defp moved(%{org: org} = state, move, result) do
+    agent = Repo.get!(Agents.Agent, state.agent.id)
+    state = %{state | agent: agent}
+    principal = Repo.get!(Principal, move["principal_id"])
+    carry = move["carry"] || []
+
+    case result do
       {:ok, build, actor, services, repository} ->
         old = agent.actor_name
-        state = switch(state, actor, agent.event_cursor, old)
+        state = switch(state, actor, agent.event_cursor, old, pending_move: nil, next_actor: nil)
         Bree.Tasks.moved(agent, build)
         Substrate.suspend_actor(org.atespace, old, :async)
 
@@ -698,10 +746,17 @@ defmodule Bree.Agents.Server do
         )
 
         Logger.info("moved to #{actor}", actor: actor)
-        notify(state, principal, Bree.Workspaces.moved_message(build, carry, services))
+
+        notify(
+          state,
+          principal,
+          Bree.Workspaces.moved_message(build, carry, services),
+          "moved:" <> actor
+        )
 
       {:error, message} ->
         Logger.warning("moving failed: #{message}")
+        agent = Agents.update_agent!(agent, pending_move: nil, next_actor: nil)
 
         Audit.record!(org.id, "agent.moved",
           principal_id: principal.id,
@@ -710,7 +765,7 @@ defmodule Bree.Agents.Server do
           data: %{build_id: move["build_id"], error: message}
         )
 
-        notify(state, principal, """
+        notify(%{state | agent: agent}, principal, """
         Moving to build #{move["build_id"]} failed: #{message}
         You're still in the same sandbox, with everything as it was.
         """)
@@ -718,15 +773,14 @@ defmodule Bree.Agents.Server do
   end
 
   # Points the agent at another actor and follows that actor's log.
-  defp switch(state, actor, seq_offset, previous) do
+  defp switch(state, actor, seq_offset, previous, also \\ []) do
     state = stop_following(state)
     state = flush_events(state)
 
     agent =
-      Agents.update_agent!(state.agent,
-        actor_name: actor,
-        seq_offset: seq_offset,
-        previous_actor: previous
+      Agents.update_agent!(
+        state.agent,
+        [actor_name: actor, seq_offset: seq_offset, previous_actor: previous] ++ also
       )
 
     Logger.metadata(actor: actor)
@@ -741,8 +795,8 @@ defmodule Bree.Agents.Server do
     end
   end
 
-  defp notify(state, principal, body) do
-    {:ok, _} = Agents.send_message(state.agent, principal, body, "core")
+  defp notify(state, principal, body, key \\ nil) do
+    {:ok, _} = Agents.send_message(state.agent, principal, body, "core", key: key)
     state
   end
 

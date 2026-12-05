@@ -209,6 +209,39 @@ defmodule Bree.EnvironmentsTest do
     stop_servers()
   end
 
+  @tag :capture_log
+  test "a move its server stopped in the middle of is made by the next", ctx do
+    {task, agent} = start_task(ctx)
+    old = agent.actor_name
+
+    {:ok, _} =
+      MoveToEnvironment.call(tool(ctx, agent), %{"build_id" => ctx.next.id, "carry" => []})
+
+    FakeRunner.hold_copies()
+    {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
+    wait_until(fn -> FakeRunner.copying() != nil end)
+    making = FakeRunner.copying()
+    assert %{next_actor: ^making, actor_name: ^old, pending_move: %{}} = Repo.reload(agent)
+
+    server = Bree.Agents.Server.whereis(agent.id)
+    # The server answers while the move is under way.
+    assert %{step: %{name: :move}} = :sys.get_state(server)
+    ref = Process.monitor(server)
+    Process.exit(server, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^server, :killed}
+
+    FakeRunner.release_copies()
+    wait_until(fn -> Repo.reload(agent).actor_name == making end)
+    assert %{next_actor: nil, pending_move: nil, previous_actor: ^old} = Repo.reload(agent)
+
+    wait_until(fn ->
+      Enum.any?(FakeRunner.prompts(target(ctx, making)), &(&1 =~ "You've moved"))
+    end)
+
+    assert [_] = FakeRunner.prompts(target(ctx, making))
+    stop_servers()
+  end
+
   test "a move carries the whole repository when its own work can't be restored", ctx do
     {task, agent} = start_task(ctx)
     old = agent.actor_name

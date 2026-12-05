@@ -187,6 +187,28 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
+  test "an agent's server answers while its sandbox is being set up", ctx do
+    test = self()
+
+    stub(Bree.SubstrateMock, :create_actor, fn _, name, _ ->
+      send(test, {:creating, self()})
+
+      receive do
+        :go -> {:ok, %{name: name}}
+      end
+    end)
+
+    {:ok, conv} = Conversations.create(ctx.scope)
+    {:ok, m} = Conversations.say(ctx.scope, conv, "hello")
+    assert_receive {:creating, step}, 2_000
+    server = Bree.Agents.Server.whereis(conv.front_agent.id)
+    assert %{step: %{name: :provision, pid: ^step}} = :sys.get_state(server)
+
+    send(step, :go)
+    assert_run(m, "completed")
+    stop_servers()
+  end
+
   @tag :capture_log
   test "a sandbox that can't be set up fails its messages loudly", ctx do
     stub(Bree.SubstrateMock, :create_actor, fn _, _, _ ->

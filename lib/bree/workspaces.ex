@@ -178,14 +178,17 @@ defmodule Bree.Workspaces do
   end
 
   @doc """
-  Moves the agent into a new sandbox of its pending move's build. Called by its
-  server when a run ends. Returns the new actor once the new sandbox has
-  resumed the session, or why it couldn't; on error, the agent is untouched.
+  Moves the agent into a new sandbox of its pending move's build. Called for
+  its server when a run ends. Returns the new actor once the new sandbox has
+  resumed the session, or why it couldn't. The sandbox it's making is the
+  agent's `next_actor` until its server settles the move, and every step can
+  be made again, so a move that was interrupted is made from the start.
   """
   def move(agent, org, %{"build_id" => build_id, "carry" => carry}, session) do
     task = Repo.get_by!(Task, agent_id: agent.id)
     old = {org.atespace, agent.actor_name}
-    actor = Agents.actor_name("task", Runner.epoch())
+    # A move begun before goes on into the sandbox it made.
+    actor = agent.next_actor || Agents.actor_name("task", Runner.epoch())
     new = {org.atespace, actor}
     Agents.update_agent!(agent, next_actor: actor)
 
@@ -208,7 +211,6 @@ defmodule Bree.Workspaces do
         {:ok, build, actor, services(build), repository}
       end
 
-    Agents.update_agent!(Repo.get!(Agents.Agent, agent.id), next_actor: nil)
     with {:error, _} <- result, do: Substrate.delete_actor(org.atespace, actor)
     result
   end
