@@ -1,0 +1,75 @@
+# Deploying the core
+
+What whatever runs the core must give it, so that a deploy, a node drain or a
+failure doesn't disturb agents at work
+([ADR 0028](https://github.com/breehq/bree/blob/main/docs/decisions/0028-coordinator-ownership.md)).
+There's no manifest in this repository; these are the settings one needs.
+
+## What the core does by itself
+
+- **Each node is an instance,** with a heartbeat in Postgres. Coordinators
+  (an agent's, a Slack thread's, a build's) run on the node that holds their
+  claim, and a claim is taken over once its node's heartbeat is 15 seconds old.
+- **On SIGTERM the node drains** (`Bree.Drain`), before anything else stops:
+  1. it stops being ready (`/readyz` answers 503);
+  2. it waits 10 seconds for traffic to stop reaching it (`endpoints_ms`);
+  3. it starts no more jobs;
+  4. it hands every agent's and thread's server to another ready node, and
+     gives its builds up for another node to resume;
+  5. it ends the requests it holds open to follow something, so their clients
+     ask another node from where they were;
+  6. the rest stops: requests in flight finish, running jobs get a minute,
+     and what's left is released.
+- **A handoff takes tens of milliseconds** per coordinator. With no other
+  ready node there's nobody to hand to: coordinators stop with the node and
+  start again, from the database, wherever the core next runs.
+
+## What the pod needs
+
+| Setting | Value | Why |
+|---|---|---|
+| Replicas | 2 or more, spread across nodes | A draining node needs somewhere to hand its work, and credentials, tools and git need a ready node at every moment |
+| Update strategy | `RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1` | A new node is ready before an old one drains |
+| PodDisruptionBudget | `maxUnavailable: 1` | Node maintenance drains one core node at a time |
+| `readinessProbe` | `GET /readyz` on the API port, every few seconds | False as soon as the node drains, or its instance is no longer live |
+| `livenessProbe` | `GET /livez` on the API port | Answers while the node serves HTTP |
+| `terminationGracePeriodSeconds` | 1500 | Above the drain's own limit (`grace_ms`, 20 minutes), which covers handing off under load and the few things that must finish where they are |
+| `preStop` | none needed | The drain waits for traffic to move itself. A hook only delays SIGTERM, and its time counts against the grace period |
+
+## Clustering
+
+Nodes find each other and talk over Erlang distribution. It carries hints
+and handoffs; ownership never depends on it. A node that can't reach the
+others still works, and hands nothing over.
+
+| Setting | Value |
+|---|---|
+| A headless Service over the core's pods | `clusterIP: None`, **`publishNotReadyAddresses: true`**: a draining node isn't ready, and must stay in the cluster to hand its work over |
+| `BREE_CLUSTER_QUERY` | That Service's DNS name |
+| `BREE_NODE_ADDRESS` | The pod's address (`status.podIP`) |
+| `BREE_DIST_PORT` | The one port distribution uses (9100) |
+| `BREE_DIST_CERT_FILE`, `BREE_DIST_KEY_FILE`, `BREE_DIST_CA_FILE` | This node's certificate and key, and a CA that signs core nodes only. Distribution is TLS with certificates both ways unless `BREE_DIST_TLS=off` |
+| NetworkPolicy | Only core pods reach the distribution port, and the port mapper's (4369) |
+
+A node in the cluster can run code on the others, and the core holds every
+credential: treat the CA's key and that port as you treat the database's
+password.
+
+## Rollouts
+
+- **Migrations run once, before the rollout,** as a Job or a release command.
+  Two versions of the core share the database while it rolls, so a migration
+  only adds; what an old version still reads is removed a release later.
+- **Two versions share the cluster too.** What nodes say to each other is ids
+  and versioned maps, and a node that's handed state it doesn't know starts
+  that coordinator from the database.
+
+## What still interrupts
+
+- **A node that dies without draining** costs its coordinators up to 15
+  seconds of inattention. Agents keep working in their sandboxes meanwhile.
+- **A build's run isn't moved,** it's resumed: the builder goes on with the
+  build, and a warm command goes on in its sandbox where the sandbox's runner
+  keeps keyed execs.
+- **Setting a sandbox up, or moving into another,** is started over by the
+  node that takes the agent.

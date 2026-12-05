@@ -132,7 +132,16 @@ defmodule BreeWeb.ApiTest do
           conn |> api(auth) |> get("/api/v0/conversations/#{c["id"]}/events?wait=30")
         end)
 
-      Process.sleep(100)
+      # Once its sandbox is set up, the agent's server has nothing under way to give up.
+      Enum.find(1..200, fn _ ->
+        ready? =
+          Bree.Repo.system(fn ->
+            Bree.Repo.get!(Bree.Agents.Agent, c["front_agent"]["id"]).status == "ready"
+          end)
+
+        ready? || (Process.sleep(10) && false)
+      end)
+
       # With no other node, the agent's server stays where it is.
       assert %{handed: 0, cold: 0, kept: kept} = Bree.Drain.drain()
       assert kept >= 1

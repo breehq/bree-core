@@ -20,6 +20,8 @@ config :bree, Oban,
   repo: Bree.Repo.Postgres,
   engine: Oban.Engines.Basic,
   queues: [events: 10, provisioning: 5, sweeps: 1],
+  # How long a stopping node lets its running jobs finish.
+  shutdown_grace_period: 60_000,
   plugins: [
     {Oban.Plugins.Pruner, max_age: 7 * 86_400},
     {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)},
