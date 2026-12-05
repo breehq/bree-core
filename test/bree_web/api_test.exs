@@ -124,6 +124,18 @@ defmodule BreeWeb.ApiTest do
         GenServer.stop(db)
       end)
 
+      # An instance of an earlier run may not have lapsed yet: this node is alone.
+      {:ok, db} =
+        Bree.Repo.Postgres.config()
+        |> Keyword.take(~w(hostname port username password database)a)
+        |> Postgrex.start_link()
+
+      Postgrex.query!(db, "DELETE FROM core_instances WHERE id <> $1", [
+        Ecto.UUID.dump!(Bree.Instance.id())
+      ])
+
+      GenServer.stop(db)
+
       c = conn |> api(auth) |> post("/api/v0/conversations", %{}) |> json_response(201)
       assert conn |> get("/readyz") |> response(200)
 

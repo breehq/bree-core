@@ -29,35 +29,55 @@ defmodule Bree.Handoff do
   nobody to hand it to.
   """
   def offer(module, key, %Claims.Claim{} = claim, state) do
-    case Instance.successors() do
-      [] ->
+    began = System.monotonic_time(:millisecond)
+
+    case adopter(Instance.successors(), module, key, state) do
+      :none ->
         :none
 
-      [successor | _] ->
-        began = System.monotonic_time(:millisecond)
+      {:cold, successor, why} ->
+        Logger.info(
+          "#{successor.node} starts the coordinator from the database: #{inspect(why)}",
+          claim: "#{claim.kind}:#{claim.key}"
+        )
 
-        with :ok <- call(successor.node, module, :adopt, [key, state]),
-             {:ok, epoch} <- Claims.transfer(claim, successor.id) do
-          # The successor carries on by itself if this never arrives.
-          call(successor.node, module, :activate, [key, epoch])
-          gap = System.monotonic_time(:millisecond) - began
+        {:cold, successor.node}
 
-          Logger.info("coordinator handed to #{successor.node} in #{gap} ms",
-            claim: "#{claim.kind}:#{claim.key}",
-            epoch: epoch,
-            instance: successor.id
-          )
+      {:ok, successor} ->
+        case Claims.transfer(claim, successor.id) do
+          {:ok, epoch} ->
+            # The successor carries on by itself if this never arrives.
+            call(successor.node, module, :activate, [key, epoch])
+            gap = System.monotonic_time(:millisecond) - began
 
-          {:ok, successor.node, gap}
-        else
-          declined ->
-            Logger.info(
-              "#{successor.node} starts the coordinator from the database: #{inspect(declined)}",
-              claim: "#{claim.kind}:#{claim.key}"
+            Logger.info("coordinator handed to #{successor.node} in #{gap} ms",
+              claim: "#{claim.kind}:#{claim.key}",
+              epoch: epoch,
+              instance: successor.id
             )
 
+            {:ok, successor.node, gap}
+
+          :lost ->
             {:cold, successor.node}
         end
+    end
+  end
+
+  # The first successor that takes the state. One that can't be reached is
+  # passed over: its instance may be live in the database and gone in fact.
+  defp adopter([], _module, _key, _state), do: :none
+
+  defp adopter([successor | rest], module, key, state) do
+    case call(successor.node, module, :adopt, [key, state]) do
+      :ok ->
+        {:ok, successor}
+
+      {:unreachable, _, _} = why ->
+        with :none <- adopter(rest, module, key, state), do: {:cold, successor, why}
+
+      declined ->
+        {:cold, successor, declined}
     end
   end
 

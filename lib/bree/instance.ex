@@ -38,18 +38,8 @@ defmodule Bree.Instance do
   `%{id, node, version}`. Never this one, nor one that's draining.
   """
   def successors do
-    %{rows: rows} =
-      Bree.Repo.Postgres.query!(
-        """
-        SELECT id, node, version FROM core_instances
-        WHERE id <> $1 AND NOT draining AND heartbeat_at > now() - make_interval(secs => $2)
-        ORDER BY started_at DESC
-        """,
-        [Ecto.UUID.dump!(id()), lease_s()],
-        log: false
-      )
-
-    rows
+    __MODULE__
+    |> GenServer.call(:successors)
     |> Enum.map(fn [id, node, version] ->
       %{id: Ecto.UUID.load!(id), node: String.to_atom(node), version: version}
     end)
@@ -103,6 +93,21 @@ defmodule Bree.Instance do
   end
 
   @impl true
+  def handle_call(:successors, _from, state) do
+    %{rows: rows} =
+      Postgrex.query!(
+        state.conn,
+        """
+        SELECT id, node, version FROM core_instances
+        WHERE id <> $1 AND NOT draining AND heartbeat_at > now() - make_interval(secs => $2)
+        ORDER BY started_at DESC
+        """,
+        [Ecto.UUID.dump!(state.id), lease_s()]
+      )
+
+    {:reply, rows, state}
+  end
+
   def handle_call(:drain, _from, state) do
     if state.own?, do: :persistent_term.put({__MODULE__, :draining}, true)
 
