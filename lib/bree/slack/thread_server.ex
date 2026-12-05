@@ -84,6 +84,7 @@ defmodule Bree.Slack.ThreadServer do
         names: %{},
         last_user: nil,
         runs: %{},
+        seq: nil,
         stream: nil,
         flush: nil,
         idle: nil
@@ -104,19 +105,20 @@ defmodule Bree.Slack.ThreadServer do
   def handle_cast({:message_failed, id}, state),
     do: {:noreply, state |> message_failed(id) |> quiet()}
 
+  # The agent's log entries arrive in order, numbered without gaps. After a
+  # gap, what the agent wrote is read from the log again.
   @impl true
-  def handle_info({:event, %{run_id: run_id, seq: seq, payload: payload}}, state)
-      when is_binary(run_id) do
-    run = Map.get(state.runs, run_id, %{acc: {[], %{}}, seq: -1})
-
-    case Agents.update_of(payload) do
-      %{"sessionUpdate" => s} = update
-      when s in ["agent_message_chunk", "agent_message"] and seq > run.seq ->
-        run = %{acc: Threads.add_chunk(run.acc, update), seq: seq}
-        {:noreply, %{state | runs: Map.put(state.runs, run_id, run)} |> schedule_flush()}
-
-      _ ->
+  def handle_info({:event, %{seq: seq} = event}, state) do
+    cond do
+      state.seq != nil and seq <= state.seq ->
         {:noreply, state}
+
+      state.seq == seq - 1 ->
+        {:noreply, chunk(%{state | seq: seq}, event)}
+
+      true ->
+        state = %{state | seq: seq, runs: %{}}
+        {:noreply, chunk(if(state.stream, do: schedule_flush(state), else: state), event)}
     end
   end
 
@@ -129,6 +131,27 @@ defmodule Bree.Slack.ThreadServer do
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  defp chunk(state, %{run_id: run_id, payload: payload}) when is_binary(run_id) do
+    case Agents.update_of(payload) do
+      %{"sessionUpdate" => s} = update when s in ["agent_message_chunk", "agent_message"] ->
+        acc =
+          case state.runs do
+            %{^run_id => acc} -> Threads.add_chunk(acc, update)
+            _ -> written(run_id)
+          end
+
+        %{state | runs: Map.put(state.runs, run_id, acc)} |> schedule_flush()
+
+      _ ->
+        state
+    end
+  end
+
+  defp chunk(state, _event), do: state
+
+  # What the agent has written in a run, by its log.
+  defp written(run_id), do: run_id |> Threads.reply_acc() |> elem(0)
 
   ## Taking messages in
 
@@ -191,8 +214,6 @@ defmodule Bree.Slack.ThreadServer do
 
   defp route(state, row, event, scope) do
     {state, text} = inbound_text(state, event["text"])
-    state = ensure_thread(state, scope, text, event)
-    {:ok, conversation} = Conversations.get(scope, state.thread.conversation_id)
     {state, context} = catch_up(state, event, scope.principal.name)
 
     body =
@@ -200,17 +221,25 @@ defmodule Bree.Slack.ThreadServer do
       |> Enum.reject(&(&1 in [nil, ""]))
       |> Enum.join("\n\n")
 
-    {:ok, message} = Conversations.say(scope, conversation, body)
-    state = seen(state, row.ts)
+    # The message is said and marked routed together, so trying again never says it twice.
+    {:ok, {state, conversation}} =
+      Repo.transact(fn ->
+        state = ensure_thread(state, scope, text, event)
+        {:ok, conversation} = Conversations.get(scope, state.thread.conversation_id)
+        {:ok, message} = Conversations.say(scope, conversation, body)
+        state = seen(state, row.ts)
 
-    row
-    |> Ecto.Changeset.change(
-      status: "routed",
-      event: nil,
-      principal_id: scope.principal.id,
-      message_id: message.id
-    )
-    |> Repo.update!()
+        row
+        |> Ecto.Changeset.change(
+          status: "routed",
+          event: nil,
+          principal_id: scope.principal.id,
+          message_id: message.id
+        )
+        |> Repo.update!()
+
+        {:ok, {state, conversation}}
+      end)
 
     Logger.info("slack message routed to conversation #{conversation.id}",
       conversation_id: conversation.id,
@@ -262,7 +291,7 @@ defmodule Bree.Slack.ThreadServer do
     if Threads.direct?(event) do
       {state, nil}
     else
-      since = state.thread.seen_ts
+      since = state.thread && state.thread.seen_ts
 
       case replies(state, %{ts: thread_ts, oldest: since, latest: ts}, nil, [], @catch_up_pages) do
         {:ok, messages, more?} ->
@@ -443,24 +472,23 @@ defmodule Bree.Slack.ThreadServer do
 
   # Streams the open run's reply while the agent writes.
   defp stream(%{stream: nil} = state) do
-    case open_run(state) do
-      {run_id, text} ->
-        if streamable?(text) and not posted?(run_id) do
-          # What the agent wrote before this server was listening is in the log.
-          {acc, seq} = Threads.reply_acc(run_id)
-          state = %{state | runs: Map.put(state.runs, run_id, %{acc: acc, seq: seq})}
-          start_stream(state, run_id, Threads.joined(acc))
-        else
-          state
-        end
-
+    case Enum.find(Map.keys(state.runs), &(not replied?(&1))) do
       nil ->
         state
+
+      run_id ->
+        # What the agent wrote before this server was listening is in the log.
+        acc = written(run_id)
+        state = %{state | runs: Map.put(state.runs, run_id, acc)}
+        text = acc |> Threads.joined() |> Text.outbound()
+        if String.trim(text) == "", do: state, else: open_stream(state, run_id, text)
     end
   end
 
   defp stream(%{stream: %{run_id: run_id, failed: false} = s} = state) do
-    current = state.runs[run_id].acc |> Threads.joined() |> Text.outbound()
+    acc = Map.get_lazy(state.runs, run_id, fn -> written(run_id) end)
+    state = %{state | runs: Map.put(state.runs, run_id, acc)}
+    current = acc |> Threads.joined() |> Text.outbound()
 
     cond do
       byte_size(current) >= Text.limit() ->
@@ -474,8 +502,13 @@ defmodule Bree.Slack.ThreadServer do
                ts: s.ts,
                markdown_text: delta
              }) do
-          {:ok, _} -> %{state | stream: %{s | sent: current}}
-          {:error, e} -> stream_failed(state, e)
+          {:ok, _} ->
+            save(s.post, sent: byte_size(current))
+            %{state | stream: %{s | sent: current}}
+
+          {:error, e} ->
+            Logger.warning("appending to a slack stream failed: #{inspect(e)}")
+            %{state | stream: %{s | failed: true}}
         end
 
       true ->
@@ -485,17 +518,41 @@ defmodule Bree.Slack.ThreadServer do
 
   defp stream(state), do: state
 
-  defp open_run(state) do
-    state.runs
-    |> Enum.map(fn {run_id, run} -> {run_id, Threads.joined(run.acc)} end)
-    |> Enum.find(fn {run_id, _} -> not posted?(run_id) end)
+  defp replied?(run_id) do
+    Repo.exists?(
+      from p in Post,
+        where:
+          p.kind == "reply" and p.subject_id == ^run_id and
+            p.status in ["posted", "empty", "failed"]
+    )
   end
 
-  defp streamable?(text), do: String.trim(text) != ""
+  # A stream another server of this thread opened is carried on from what it
+  # had sent, not opened again.
+  defp open_stream(state, run_id, text) do
+    case Repo.get_by(Post, kind: "reply", subject_id: run_id) do
+      %Post{status: "streaming"} = post ->
+        sent = sent(text, post)
+        stream = %{run_id: run_id, post: post, ts: post.ts, sent: sent || "", failed: sent == nil}
+        stream(%{state | stream: stream})
 
-  defp start_stream(state, run_id, text) do
-    text = Text.outbound(text)
+      _ ->
+        case claim(state, "reply", run_id) do
+          {:ok, post} -> start_stream(state, post, text)
+          :taken -> %{state | stream: %{run_id: run_id, failed: true}}
+        end
+    end
+  end
 
+  # The part of `text` a stream has sent, or nil when it isn't how `text` begins.
+  defp sent(text, %Post{sent: sent}) when is_integer(sent) and byte_size(text) >= sent do
+    prefix = binary_part(text, 0, sent)
+    if String.valid?(prefix), do: prefix
+  end
+
+  defp sent(_text, _post), do: nil
+
+  defp start_stream(state, post, text) do
     params = %{
       channel: state.channel,
       thread_ts: state.thread_ts,
@@ -506,95 +563,109 @@ defmodule Bree.Slack.ThreadServer do
 
     case slack(state, "chat.startStream", params) do
       {:ok, %{"ts" => ts}} ->
-        Logger.info("streaming a reply", run_id: run_id)
-        %{state | stream: %{run_id: run_id, ts: ts, sent: text, failed: false}}
+        Logger.info("streaming a reply", run_id: post.subject_id)
+        post = save(post, status: "streaming", ts: ts, sent: byte_size(text))
+        stream = %{run_id: post.subject_id, post: post, ts: ts, sent: text, failed: false}
+        %{state | stream: stream}
 
       {:error, e} ->
         Logger.warning(
           "starting a slack stream failed: #{inspect(e)}; the reply is posted when done"
         )
 
-        %{state | stream: %{run_id: run_id, ts: nil, sent: "", failed: true}}
+        save(post, status: "pending")
+        %{state | stream: %{run_id: post.subject_id, failed: true}}
     end
-  end
-
-  defp stream_failed(state, e) do
-    Logger.warning("appending to a slack stream failed: #{inspect(e)}")
-    %{state | stream: %{state.stream | failed: true}}
   end
 
   defp run_ended(state, run_id) do
     run = Repo.get!(Agents.Run, run_id)
+    state = follow(state)
 
-    if posted?(run_id) do
-      state
-    else
-      final = Agents.run_text(run_id)
-      state = state |> follow() |> deliver(run, final)
-      unreact(state, run_id)
-      %{state | runs: Map.delete(state.runs, run_id), stream: nil}
-    end
-  end
-
-  defp deliver(state, run, final) do
-    text =
-      cond do
-        final == "" and run.status == "failed" ->
-          "Something went wrong on my side, so I couldn't finish that. (Run `#{run.id}`.)"
-
-        final == "" ->
-          nil
-
-        true ->
-          Text.outbound(final)
+    posted? =
+      case Repo.get_by(Post, kind: "reply", subject_id: run_id) do
+        %Post{status: status} when status in ["posted", "empty", "failed"] -> false
+        %Post{status: "streaming"} = post -> stop_stream(state, run, post)
+        _ -> post_reply(state, run)
       end
 
-    case {state.stream, text} do
-      {%{run_id: id, ts: ts, failed: false} = s, _} when id == run.id ->
-        rest =
-          cond do
-            text && String.starts_with?(text, s.sent) ->
-              binary_part(text, byte_size(s.sent), byte_size(text) - byte_size(s.sent))
-
-            true ->
-              Logger.warning("the streamed reply differs from the run's output", run_id: run.id)
-              ""
-          end
-
-        stop = if rest == "", do: %{}, else: %{markdown_text: rest}
-
-        case slack(state, "chat.stopStream", Map.merge(%{channel: state.channel, ts: ts}, stop)) do
-          {:ok, _} -> :ok
-          {:error, e} -> Logger.warning("stopping a slack stream failed: #{inspect(e)}")
-        end
-
-        posted(state, run, ts)
-
-      {_, nil} ->
-        record_post(state, "reply", run.id, nil, "empty")
-        Logger.info("the front agent's run wrote nothing to post", run_id: run.id)
-
-      {_, text} ->
-        case slack(state, "chat.postMessage", %{
-               channel: state.channel,
-               thread_ts: state.thread_ts,
-               markdown_text: text,
-               unfurl_links: false
-             }) do
-          {:ok, %{"ts" => ts}} ->
-            posted(state, run, ts)
-
-          {:error, e} ->
-            Logger.error("posting the reply to slack failed: #{inspect(e)}", run_id: run.id)
-            record_post(state, "reply", run.id, nil, "failed")
-        end
-    end
-
-    state
+    if posted?, do: unreact(state, run_id)
+    %{state | runs: Map.delete(state.runs, run_id), stream: nil}
   end
 
-  defp posted(state, run, ts) do
-    post = record_post(state, "reply", run.id, ts, "posted")
+  defp reply_text(run) do
+    case Agents.run_text(run.id) do
+      "" when run.status == "failed" ->
+        "Something went wrong on my side, so I couldn't finish that. (Run `#{run.id}`.)"
+
+      "" ->
+        nil
+
+      final ->
+        Text.outbound(final)
+    end
+  end
+
+  defp stop_stream(state, run, post) do
+    text = reply_text(run)
+
+    sent =
+      case state.stream do
+        %{run_id: id, failed: false, sent: sent} when id == run.id -> sent
+        _ -> text && sent(text, post)
+      end
+
+    rest =
+      if text && sent && String.starts_with?(text, sent) do
+        binary_part(text, byte_size(sent), byte_size(text) - byte_size(sent))
+      else
+        Logger.warning("the streamed reply differs from the run's output", run_id: run.id)
+        ""
+      end
+
+    stop = if rest == "", do: %{}, else: %{markdown_text: rest}
+
+    case slack(state, "chat.stopStream", Map.merge(%{channel: state.channel, ts: post.ts}, stop)) do
+      {:ok, _} -> :ok
+      {:error, e} -> Logger.warning("stopping a slack stream failed: #{inspect(e)}")
+    end
+
+    posted(state, post, run, post.ts)
+    true
+  end
+
+  # False when another server of this thread may be posting it.
+  defp post_reply(state, run) do
+    with {:ok, post} <- claim(state, "reply", run.id) do
+      case reply_text(run) do
+        nil ->
+          save(post, status: "empty")
+          Logger.info("the front agent's run wrote nothing to post", run_id: run.id)
+
+        text ->
+          case slack(state, "chat.postMessage", %{
+                 channel: state.channel,
+                 thread_ts: state.thread_ts,
+                 markdown_text: text,
+                 unfurl_links: false
+               }) do
+            {:ok, %{"ts" => ts}} ->
+              posted(state, post, run, ts)
+
+            {:error, e} ->
+              Logger.error("posting the reply to slack failed: #{inspect(e)}", run_id: run.id)
+              save(post, status: "failed")
+          end
+      end
+
+      true
+    else
+      :taken -> false
+    end
+  end
+
+  defp posted(state, post, run, ts) do
+    post = save(post, status: "posted", ts: ts)
 
     Audit.record!(state.org.id, "slack.posted",
       agent_id: state.agent_id,
@@ -605,10 +676,14 @@ defmodule Bree.Slack.ThreadServer do
     Logger.info("reply posted to slack", run_id: run.id, ts: ts)
   end
 
-  defp record_post(state, kind, subject_id, ts, status) do
+  # Takes the post for `{kind, subject}` before Slack is called, so it's posted
+  # once: a post nobody has, one only owed, or one whose claim is older than
+  # any call to Slack lasts, which a server that stopped left behind.
+  defp claim(state, kind, subject_id) do
     now = DateTime.utc_now()
+    abandoned = DateTime.add(now, -claim_ms(), :millisecond)
 
-    {_, [post]} =
+    {_, posts} =
       Repo.insert_all(
         Post,
         [
@@ -618,27 +693,34 @@ defmodule Bree.Slack.ThreadServer do
             thread_id: state.thread.id,
             kind: kind,
             subject_id: subject_id,
-            ts: ts,
-            status: status,
+            status: "posting",
             inserted_at: now,
             updated_at: now
           }
         ],
-        on_conflict: {:replace, [:ts, :status, :updated_at]},
+        on_conflict:
+          from(p in Post,
+            update: [set: [status: "posting", updated_at: ^now]],
+            where:
+              p.status == "pending" or
+                (p.status == "posting" and is_nil(p.ts) and p.updated_at < ^abandoned)
+          ),
         conflict_target: [:kind, :subject_id],
         returning: true
       )
 
-    post
+    case posts do
+      [post] -> {:ok, post}
+      [] -> :taken
+    end
   end
 
-  defp posted?(run_id),
-    do: Repo.exists?(from p in Post, where: p.kind == "reply" and p.subject_id == ^run_id)
+  defp save(%Post{} = post, changes), do: post |> Ecto.Changeset.change(changes) |> Repo.update!()
 
   defp message_failed(state, id) do
     message = Repo.get!(Conversations.Message, id)
 
-    unless Repo.exists?(from p in Post, where: p.kind == "failure" and p.subject_id == ^id) do
+    with {:ok, post} <- claim(state, "failure", id) do
       text = "I couldn't take that in because of a problem on my side: #{message.error}"
 
       case slack(state, "chat.postMessage", %{
@@ -648,11 +730,11 @@ defmodule Bree.Slack.ThreadServer do
              unfurl_links: false
            }) do
         {:ok, %{"ts" => ts}} ->
-          record_post(state, "failure", id, ts, "posted")
+          save(post, status: "posted", ts: ts)
 
         {:error, e} ->
           Logger.error("posting a failure to slack failed: #{inspect(e)}", message_id: id)
-          record_post(state, "failure", id, nil, "failed")
+          save(post, status: "failed")
       end
 
       for row <- Repo.all(from m in Message, where: m.message_id == ^id) do
@@ -680,38 +762,42 @@ defmodule Bree.Slack.ThreadServer do
     task = Repo.get!(Bree.Tasks.Task, task_id)
     repo = Repo.get!(Bree.Git.Repository, task.repository_id)
     {text, blocks} = task_message(task, repo)
-    existing = Repo.get_by(Post, kind: "task", subject_id: task.id)
 
-    result =
-      case existing do
-        %Post{ts: ts} when is_binary(ts) ->
-          slack(state, "chat.update", %{
-            channel: state.channel,
-            ts: ts,
-            text: text,
-            blocks: blocks
-          })
+    case Repo.get_by(Post, kind: "task", subject_id: task.id) do
+      %Post{ts: ts} when is_binary(ts) ->
+        with {:error, e} <-
+               slack(state, "chat.update", %{
+                 channel: state.channel,
+                 ts: ts,
+                 text: text,
+                 blocks: blocks
+               }),
+             do: task_post_failed(task, e)
 
-        _ ->
-          slack(state, "chat.postMessage", %{
-            channel: state.channel,
-            thread_ts: state.thread_ts,
-            text: text,
-            blocks: blocks,
-            unfurl_links: false
-          })
-      end
+      _ ->
+        with {:ok, post} <- claim(state, "task", task.id) do
+          case slack(state, "chat.postMessage", %{
+                 channel: state.channel,
+                 thread_ts: state.thread_ts,
+                 text: text,
+                 blocks: blocks,
+                 unfurl_links: false
+               }) do
+            {:ok, %{"ts" => ts}} ->
+              save(post, status: "posted", ts: ts)
 
-    case result do
-      {:ok, %{"ts" => ts}} ->
-        record_post(state, "task", task.id, ts, "posted")
-
-      {:error, e} ->
-        Logger.error("posting a task's status to slack failed: #{inspect(e)}", task_id: task.id)
+            {:error, e} ->
+              save(post, status: "pending")
+              task_post_failed(task, e)
+          end
+        end
     end
 
     state
   end
+
+  defp task_post_failed(task, e),
+    do: Logger.error("posting a task's status to slack failed: #{inspect(e)}", task_id: task.id)
 
   @doc false
   def task_message(task, repo) do
@@ -810,4 +896,5 @@ defmodule Bree.Slack.ThreadServer do
   end
 
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 600_000
+  defp claim_ms, do: Application.get_env(:bree, __MODULE__, [])[:claim_ms] || 60_000
 end

@@ -4,7 +4,8 @@ defmodule Bree.FakeRunner do
   agent. A prompt is answered with a `messageId`; while idle it starts a run
   that replies `echo: <text>` and goes idle, in two messages for one containing
   `two parts`. A prompt containing `hold` keeps
-  the run going until another prompt arrives, which steers it and ends it.
+  the run going until another prompt arrives, which steers it and ends it;
+  one containing `think aloud` writes `Thinking.` first.
   `session/cancel` ends a held run as cancelled. The log streams by `seq`.
   """
   @behaviour Bree.Runner
@@ -202,6 +203,10 @@ defmodule Bree.FakeRunner do
         running = update(%{"sessionUpdate" => "state_update", "state" => "running"})
 
         cond do
+          String.contains?(text, "think aloud") ->
+            set_held(actor, text)
+            append(actor, [answer, running, chunk("Thinking.")])
+
           String.contains?(text, "hold") ->
             set_held(actor, text)
             append(actor, [answer, running])

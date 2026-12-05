@@ -15,7 +15,7 @@ defmodule Bree.Slack.Threads do
   alias Bree.{Agents, Repo}
   alias Bree.Agents.Agent
   alias Bree.Conversations.Message, as: ConversationMessage
-  alias Bree.Slack.{Connection, Message, Thread, ThreadServer}
+  alias Bree.Slack.{Connection, Message, Post, Thread, ThreadServer}
 
   @routable_subtypes [nil, "file_share", "thread_broadcast"]
 
@@ -153,8 +153,30 @@ defmodule Bree.Slack.Threads do
 
   @doc "A front agent's run ended: its reply goes to the conversation's thread, if it has one."
   def run_ended(%Agent{kind: "front", conversation_id: id}, run) when is_binary(id) do
-    with %Thread{} = thread <- for_conversation(id),
-         do: ThreadServer.notify(thread, {:run_ended, run.id})
+    with %Thread{} = thread <- for_conversation(id) do
+      now = DateTime.utc_now()
+
+      # The reply is owed from here on, whatever becomes of the thread's server.
+      Repo.insert_all(
+        Post,
+        [
+          %{
+            id: UUIDv7.generate(),
+            org_id: thread.org_id,
+            thread_id: thread.id,
+            kind: "reply",
+            subject_id: run.id,
+            status: "pending",
+            inserted_at: now,
+            updated_at: now
+          }
+        ],
+        on_conflict: :nothing,
+        conflict_target: [:kind, :subject_id]
+      )
+
+      ThreadServer.notify(thread, {:run_ended, run.id})
+    end
 
     :ok
   end
@@ -194,6 +216,27 @@ defmodule Bree.Slack.Threads do
           order_by: m.inserted_at,
           limit: 200,
           select: {c, m}
+      )
+    end)
+  end
+
+  @doc "Replies to runs that have ended, still not posted after `older_than_s`: for the sweeper."
+  def unposted(older_than_s) do
+    cutoff = DateTime.add(DateTime.utc_now(), -older_than_s)
+
+    Repo.system(fn ->
+      Repo.all(
+        from p in Post,
+          join: t in Thread,
+          on: t.id == p.thread_id,
+          join: r in Agents.Run,
+          on: r.id == p.subject_id,
+          where:
+            p.kind == "reply" and p.status in ["pending", "posting", "streaming"] and
+              r.status != "running" and p.updated_at < ^cutoff,
+          order_by: p.inserted_at,
+          limit: 200,
+          select: {t, r.id}
       )
     end)
   end

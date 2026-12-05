@@ -270,6 +270,157 @@ defmodule Bree.SlackTest do
     assert Repo.aggregate(Message, :count) == 2
   end
 
+  describe "after a thread's server stopped" do
+    setup do
+      stub_slack(%{"conversations.replies" => %{ok: true, messages: []}})
+      :ok
+    end
+
+    defp server(ctx, thread_ts) do
+      [{pid, _}] = Registry.lookup(Bree.Slack.Registry, {ctx.connection.id, "C1", thread_ts})
+      pid
+    end
+
+    defp chunk_event(run, seq, text) do
+      Repo.insert!(%Bree.Agents.Event{
+        org_id: run.org_id,
+        agent_id: run.agent_id,
+        run_id: run.id,
+        seq: seq,
+        type: "acp",
+        payload: %{
+          "type" => "acp",
+          "from" => "agent",
+          "message" => %{
+            "method" => "session/update",
+            "params" => %{
+              "update" => %{
+                "sessionUpdate" => "agent_message_chunk",
+                "messageId" => "m-#{seq}",
+                "content" => %{"type" => "text", "text" => text}
+              }
+            }
+          }
+        }
+      })
+    end
+
+    test "a reply's stream is carried on in the same message", ctx do
+      Events.receive(event(mention("UADA", "500.1", "think aloud")))
+      assert_receive {:slack, "chat.startStream", %{"markdown_text" => "Thinking."}}, 5_000
+      assert %Post{status: "streaming", ts: ts, sent: 9} = Repo.one!(Post)
+
+      old = server(ctx, "500.1")
+      ref = Process.monitor(old)
+      Process.exit(old, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^old, _}
+
+      Events.receive(event(mention("UADA", "500.2", "go on", %{"thread_ts" => "500.1"})))
+      assert stream_rest("", 5_000) =~ "steered: From Ada"
+      assert_receive {:slack, "reactions.remove", %{"timestamp" => "500.2"}}, 5_000
+      refute_received {:slack, "chat.startStream", _}
+      refute_received {:slack, "chat.postMessage", _}
+      assert %Post{status: "posted", ts: ^ts} = Repo.one!(Post)
+      settle()
+    end
+
+    @tag :capture_log
+    test "what the agent wrote is read from its log again after a missed entry", ctx do
+      Events.receive(event(mention("UADA", "600.1", "think aloud")))
+      assert_receive {:slack, "chat.startStream", %{"markdown_text" => "Thinking."}}, 5_000
+
+      run = Repo.one!(from r in Bree.Agents.Run, where: r.status == "running")
+      cursor = Bree.Agents.cursor(run.agent_id)
+      chunk_event(run, cursor + 1001, "Missed.")
+      send(server(ctx, "600.1"), {:event, chunk_event(run, cursor + 1002, "Seen.")})
+
+      assert_receive {:slack, "chat.appendStream", %{"markdown_text" => more}}, 5_000
+      assert more == "\n\nMissed.\n\nSeen."
+
+      Events.receive(event(mention("UADA", "600.2", "go on", %{"thread_ts" => "600.1"})))
+      assert_receive {:slack, "chat.stopStream", _}, 5_000
+      settle()
+    end
+
+    test "a reply someone may be posting waits; an abandoned one is posted", _ctx do
+      Events.receive(event(mention("UADA", "700.1", "hi")))
+      assert reply() =~ "hi"
+      settle()
+
+      thread = Repo.one!(Thread)
+      front = Slack.Threads.front_agent(thread)
+      now = DateTime.utc_now()
+
+      run =
+        Repo.insert!(%Bree.Agents.Run{
+          org_id: front.org_id,
+          agent_id: front.id,
+          status: "completed",
+          started_at: now,
+          ended_at: now
+        })
+
+      chunk_event(run, front.event_cursor + 1001, "Owed.")
+
+      post =
+        Repo.insert!(%Post{
+          org_id: thread.org_id,
+          thread_id: thread.id,
+          kind: "reply",
+          subject_id: run.id,
+          status: "posting"
+        })
+
+      Slack.Sweeper.sweep(0)
+      refute_receive {:slack, "chat.postMessage", _}, 300
+
+      Repo.update_all(from(p in Post, where: p.id == ^post.id),
+        set: [updated_at: DateTime.add(now, -120)]
+      )
+
+      Slack.Sweeper.sweep(0)
+      assert_receive {:slack, "chat.postMessage", %{"markdown_text" => "Owed."}}, 5_000
+      assert_receive {:slack, "reactions.remove", _}, 5_000
+      assert %Post{status: "posted"} = Repo.reload!(post)
+    end
+
+    @tag :capture_log
+    test "a message whose take-in failed halfway is said once when it's tried again", ctx do
+      Events.receive(event(mention("UADA", "800.1", "hello")))
+      assert reply() =~ "hello"
+      settle()
+
+      for sql <- [
+            "CREATE SEQUENCE failing_routes",
+            """
+            CREATE FUNCTION fail_first_route() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              IF nextval('failing_routes') = 1 THEN RAISE EXCEPTION 'not routed yet'; END IF;
+              RETURN NEW;
+            END $$
+            """,
+            """
+            CREATE TRIGGER fail_first_route BEFORE UPDATE ON slack_messages
+              FOR EACH ROW WHEN (NEW.status = 'routed') EXECUTE FUNCTION fail_first_route()
+            """
+          ],
+          do: Bree.Repo.Postgres.query!(sql)
+
+      Events.receive(event(mention("UADA", "800.2", "once only", %{"thread_ts" => "800.1"})))
+      _ = :sys.get_state(server(ctx, "800.1"))
+      row = Repo.get_by!(Message, ts: "800.2")
+      assert %Message{status: "received", attempts: 1} = row
+
+      ThreadServer.inbound(ctx.connection, row)
+      assert reply() =~ "once only"
+      settle()
+
+      assert %Message{status: "routed"} = Repo.reload!(row)
+      said = from m in Bree.Conversations.Message, where: m.source == "human"
+      assert Repo.aggregate(said, :count) == 2
+    end
+  end
+
   test "a message that never reaches the agent gets a reply saying why, once", _ctx do
     stub(Bree.SubstrateMock, :create_actor, fn _, _, _ ->
       {:error, Bree.Substrate.Error.new(:unauthenticated, "invalid bearer token")}

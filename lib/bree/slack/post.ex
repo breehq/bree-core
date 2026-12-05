@@ -4,6 +4,12 @@ defmodule Bree.Slack.Post do
   (`kind: "reply"`, subject: the run), why a message never reached
   the agent (`kind: "failure"`, subject: the message), or a task's status message
   (`kind: "task"`, subject: the task, edited as it changes).
+
+  A post is claimed before Slack is called. `status`: `pending` while it's
+  owed and nothing was sent, `posting` while a call may be under way,
+  `streaming` once a reply's stream is open (`ts` is its message, `sent` the
+  bytes of the reply streamed so far), then `posted`, `empty` (a run that
+  wrote nothing) or `failed`.
   """
   use Bree.Schema
 
@@ -15,6 +21,7 @@ defmodule Bree.Slack.Post do
     field :kind, :string
     field :subject_id, :binary_id
     field :ts, :string
+    field :sent, :integer
     field :status, :string
     timestamps()
   end
