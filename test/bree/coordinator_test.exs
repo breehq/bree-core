@@ -782,6 +782,24 @@ defmodule Bree.CoordinatorTest do
       refute "too late for the old owner" in prompts_text(ctx, front)
     end
 
+    @tag :capture_log
+    test "a server whose agent was taken over doesn't suspend its sandbox", ctx do
+      previous = Application.get_env(:bree, Bree.Agents.Server)
+      Application.put_env(:bree, Bree.Agents.Server, Keyword.put(previous, :idle_ms, 400))
+      on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
+
+      {:ok, conv} = Conversations.create(ctx.scope)
+      {:ok, m} = Conversations.say(ctx.scope, conv, "hello")
+      assert_run(m, "completed")
+      front = Repo.reload(conv.front_agent)
+      server = Bree.Agents.Server.whereis(front.id)
+      ref = Process.monitor(server)
+      give(front, instance(1))
+
+      assert_receive {:DOWN, ^ref, :process, ^server, {%Bree.Claims.Lost{}, _}}, 2_000
+      refute_received {:suspended, _}
+    end
+
     defp prompts_text(ctx, front) do
       {ctx.org.atespace, front.actor_name}
       |> Bree.FakeRunner.prompts()

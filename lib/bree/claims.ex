@@ -117,6 +117,15 @@ defmodule Bree.Claims do
     :ok
   end
 
+  @doc """
+  `check!/0` in a transaction of its own: for before a process changes
+  something that can't check for itself, such as a sandbox.
+  """
+  def check_now! do
+    {:ok, :ok} = Repo.transact(fn -> {:ok, :ok} end)
+    :ok
+  end
+
   @doc "The coordinator's latest epoch, whether or not anyone holds it now, or nil."
   def epoch(kind, key),
     do: Repo.one(from c in Claim, where: c.kind == ^kind and c.key == ^key, select: c.epoch)

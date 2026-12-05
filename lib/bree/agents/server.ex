@@ -653,6 +653,7 @@ defmodule Bree.Agents.Server do
   end
 
   defp settle_previous(%{agent: agent, org: org} = state, _run) do
+    Claims.check_now!()
     Substrate.delete_actor(org.atespace, agent.previous_actor)
     %{state | agent: Agents.update_agent!(agent, previous_actor: nil)}
   end
@@ -820,6 +821,8 @@ defmodule Bree.Agents.Server do
   end
 
   defp suspend(%{agent: %{status: "ready"} = agent, org: org}) do
+    Claims.check_now!()
+
     case Substrate.suspend_actor(org.atespace, agent.actor_name, :async) do
       {:ok, _} -> :ok
       {:error, e} -> Logger.warning("suspending #{agent.actor_name} failed: #{e.message}")
