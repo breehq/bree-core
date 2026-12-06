@@ -6,7 +6,7 @@ defmodule BreeWeb.WebhooksTest do
   alias Bree.InstanceSecrets
 
   @secret "whsec-test"
-  @body ~s({"action":"opened","installation":{"id":1}})
+  @body ~s({"action":"opened","installation":{"id":7}})
 
   defp sign(body, secret \\ @secret),
     do: "sha256=" <> Base.encode16(:crypto.mac(:hmac, :sha256, secret, body), case: :lower)
@@ -37,8 +37,23 @@ defmodule BreeWeb.WebhooksTest do
 
   describe "with a secret" do
     setup do
+      {:ok, org} =
+        Bree.Fixtures.create_organization(%{name: "Hooks", slug: "hooks", atespace: "bree-hooks"})
+
+      {_, owner} = Bree.Fixtures.member!(org, "ada", "owner")
+      Bree.Fixtures.github!(org, owner)
       configure()
       :ok
+    end
+
+    defp deliveries, do: Repo.system(fn -> Repo.aggregate("git_webhook_deliveries", :count) end)
+
+    test "a delivery through no connection is ignored without a write" do
+      for body <- [~s({"action":"opened","installation":{"id":1}}), ~s({"zen":"hi"})] do
+        assert deliver(body, headers(body)).status == 202
+      end
+
+      assert deliveries() == 0
     end
 
     test "a signed delivery is accepted once; its replay is dropped" do

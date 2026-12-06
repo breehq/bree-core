@@ -24,6 +24,9 @@ defmodule Bree.GitProvider do
               {:ok, delivery}
               | {:error, :not_configured | :unsigned | :bad_signature | :malformed}
 
+  @doc "The connection a verified delivery came through, as the provider's id for it, or `:none`."
+  @callback delivered_through(payload :: map) :: {:ok, String.t()} | :none
+
   @doc "The branch a verified push delivery moved, or `:ignore` for anything else."
   @callback pushed_branch(event :: String.t(), payload :: map) ::
               {:ok, %{repository: String.t(), branch: String.t()}} | :ignore

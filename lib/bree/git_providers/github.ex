@@ -191,6 +191,12 @@ defmodule Bree.GitProviders.GitHub do
   end
 
   @impl true
+  def delivered_through(%{"installation" => %{"id" => id}}) when is_integer(id),
+    do: {:ok, Integer.to_string(id)}
+
+  def delivered_through(_payload), do: :none
+
+  @impl true
   def pushed_branch("push", %{
         "ref" => "refs/heads/" <> branch,
         "deleted" => false,

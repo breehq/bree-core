@@ -195,10 +195,13 @@ defmodule Bree.GitTest do
         })
       end)
 
-      push = ~s({"ref":"refs/heads/main","deleted":false,"repository":{"id":555}})
+      push = fn installation ->
+        ~s({"ref":"refs/heads/main","deleted":false,"repository":{"id":555},"installation":{"id":#{installation}}})
+      end
+
       delivery = %{id: Ecto.UUID.generate(), event: "push"}
-      assert :accepted = Bree.GitWebhooks.receive(GitHub, delivery, push)
-      assert :duplicate = Bree.GitWebhooks.receive(GitHub, delivery, push)
+      assert :accepted = Bree.GitWebhooks.receive(GitHub, delivery, push.(7))
+      assert :duplicate = Bree.GitWebhooks.receive(GitHub, delivery, push.(7))
 
       args = %{org_id: ctx.org.id, repository_id: repo.id, branch: "main", delivery: delivery.id}
       assert [job] = all_enqueued(worker: Bree.Jobs.Push, args: args)
@@ -215,6 +218,42 @@ defmodule Bree.GitTest do
       end)
 
       assert :ok = perform_job(Bree.Jobs.Push, job.args)
+    end
+
+    test "is owed only through the connection its repository was added under", ctx do
+      Fixtures.github!(ctx.org, ctx.owner.principal)
+
+      {:ok, other} =
+        Bree.Fixtures.create_organization(%{name: "Other", slug: "other", atespace: "bree-other"})
+
+      {_, mallory} = Fixtures.member!(other, "mallory", "owner")
+
+      Repo.with_org(other.id, fn ->
+        Repo.insert!(%Bree.Git.Connection{
+          org_id: other.id,
+          provider: "github",
+          host: "github.com",
+          external_id: "8",
+          account: "mallory",
+          created_by_id: mallory.id
+        })
+      end)
+
+      push =
+        ~s({"ref":"refs/heads/main","deleted":false,"repository":{"id":555},"installation":{"id":8}})
+
+      delivery = %{id: Ecto.UUID.generate(), event: "push"}
+      assert :accepted = Bree.GitWebhooks.receive(GitHub, delivery, push)
+      assert [] = all_enqueued(worker: Bree.Jobs.Push)
+
+      unconnected = String.replace(push, ~s("id":8), ~s("id":9))
+
+      assert :ignored =
+               Bree.GitWebhooks.receive(
+                 GitHub,
+                 %{delivery | id: Ecto.UUID.generate()},
+                 unconnected
+               )
     end
   end
 

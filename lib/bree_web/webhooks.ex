@@ -52,6 +52,7 @@ defmodule BreeWeb.Webhooks do
          {:ok, delivery} <- provider.verify_webhook(conn.req_headers, body) do
       case GitWebhooks.receive(provider, delivery, body) do
         :accepted -> send_resp(conn, 202, "")
+        :ignored -> send_resp(conn, 202, "")
         :duplicate -> send_resp(conn, 200, "")
         {:error, :malformed} -> send_resp(conn, 400, "")
       end

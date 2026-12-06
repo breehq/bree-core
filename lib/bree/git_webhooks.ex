@@ -2,65 +2,96 @@ defmodule Bree.GitWebhooks do
   @moduledoc """
   Verified webhook deliveries from git providers (ADR 0017). Each delivery is
   taken once: providers sign the body but not a timestamp, so a replayed
-  delivery is recognized by its id and dropped. A push to a branch of a
-  connected repository builds the environments it changed.
+  delivery is recognized by its id and dropped. A delivery through an
+  installation no organization connected is ignored before anything is written:
+  anyone can install a public app. A push to a branch of a connected repository
+  builds the environments it changed.
   """
   require Logger
   import Ecto.Query
   alias Bree.{Jobs, Repo}
-  alias Bree.Git.Repository
+  alias Bree.Git.{Connection, Repository}
   alias Bree.Jobs.Push
 
   @spec receive(module, Bree.GitProvider.delivery(), binary) ::
-          :accepted | :duplicate | {:error, :malformed}
+          :accepted | :duplicate | :ignored | {:error, :malformed}
   def receive(provider, %{id: id, event: event}, body) do
     with {:ok, payload} when is_map(payload) <- Jason.decode(body) do
       meta = [provider: provider.id(), event: event, delivery: id]
 
-      # The delivery and the work it asks for are recorded together: a
-      # delivery is never taken without its work being owed.
-      {:ok, new?} =
-        Repo.system(fn ->
-          Repo.transact(fn ->
-            {count, _} =
-              Repo.insert_all(
-                "git_webhook_deliveries",
-                [
-                  %{
-                    provider: provider.id(),
-                    delivery_id: id,
-                    event: event,
-                    received_at: DateTime.utc_now()
-                  }
-                ],
-                on_conflict: :nothing
-              )
+      case connection(provider, payload) do
+        nil ->
+          Logger.info("webhook #{event} came through no connection; ignored", meta)
+          :ignored
 
-            if count == 1, do: enqueue(provider, id, event, payload)
-            {:ok, count == 1}
-          end)
-        end)
-
-      if new? do
-        Logger.info("webhook #{event}#{action(payload)} received", meta)
-        :accepted
-      else
-        Logger.warning("webhook #{id} was already received; dropped", meta)
-        :duplicate
+        connection ->
+          record(provider, connection, id, event, payload, meta)
       end
     else
       _ -> {:error, :malformed}
     end
   end
 
+  defp connection(provider, payload) do
+    with {:ok, external_id} <- provider.delivered_through(payload) do
+      Repo.system(fn ->
+        Repo.one(
+          from c in Connection,
+            where:
+              c.provider == ^provider.id() and c.host == ^provider.host() and
+                c.external_id == ^external_id,
+            select: c.id
+        )
+      end)
+    else
+      :none -> nil
+    end
+  end
+
+  defp record(provider, connection, id, event, payload, meta) do
+    # The delivery and the work it asks for are recorded together: a
+    # delivery is never taken without its work being owed.
+    {:ok, new?} =
+      Repo.system(fn ->
+        Repo.transact(fn ->
+          {count, _} =
+            Repo.insert_all(
+              "git_webhook_deliveries",
+              [
+                %{
+                  provider: provider.id(),
+                  delivery_id: id,
+                  event: event,
+                  received_at: DateTime.utc_now()
+                }
+              ],
+              on_conflict: :nothing
+            )
+
+          if count == 1, do: enqueue(provider, connection, id, event, payload)
+          {:ok, count == 1}
+        end)
+      end)
+
+    if new? do
+      Logger.info("webhook #{event}#{action(payload)} received", meta)
+      :accepted
+    else
+      Logger.warning("webhook #{id} was already received; dropped", meta)
+      :duplicate
+    end
+  end
+
   # A push builds what changed for the branch's tasks (ADR 0022).
-  defp enqueue(provider, delivery_id, event, payload) do
+  defp enqueue(provider, connection, delivery_id, event, payload) do
     with {:ok, %{repository: external_id, branch: branch}} <-
            provider.pushed_branch(event, payload) do
       repos =
         Repo.all(
           from r in Repository,
-            where: r.provider == ^provider.id() and r.external_id == ^external_id
+            where:
+              r.provider == ^provider.id() and r.external_id == ^external_id and
+                r.connection_id == ^connection
         )
 
       for repo <- repos,
