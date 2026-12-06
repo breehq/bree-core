@@ -50,10 +50,19 @@ others still works, and hands nothing over.
 | `BREE_DIST_PORT` | The one port distribution uses (9100) |
 | `BREE_DIST_CERT_FILE`, `BREE_DIST_KEY_FILE`, `BREE_DIST_CA_FILE` | This node's certificate and key, and a CA that signs core nodes only. Distribution is TLS with certificates both ways unless `BREE_DIST_TLS=off` |
 | NetworkPolicy | Only core pods reach the distribution port, and the port mapper's (4369) |
+| `RELEASE_TMP` | A writable directory, such as an `emptyDir`, if the root filesystem is read-only. The release writes its runtime configuration and distribution's TLS options there |
 
 A node in the cluster can run code on the others, and the core holds every
 credential: treat the CA's key and that port as you treat the database's
 password.
+
+Each node's certificate serves as both server and client: if it names an
+extended key usage, it names both `serverAuth` and `clientAuth`. It must be
+signed with SHA-256 or stronger, since TLS 1.3 refuses SHA-1. Peers are
+checked against the CA, not by name, so the names in a certificate don't
+matter. `bin/bree remote` and `rpc` connect over TLS with the pod's own
+certificate. `bin/test-dist-tls` runs the cluster tests over TLS
+distribution.
 
 ## Rollouts
 
