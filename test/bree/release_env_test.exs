@@ -4,10 +4,12 @@ defmodule Bree.ReleaseEnvTest do
   @script Path.expand("../../rel/env.sh.eex", __DIR__)
 
   # What the release's environment script exports, or why it refused to start.
+  # It's sourced as the release script sources it: RELEASE_TMP isn't set yet.
   defp env(vars) do
-    tmp = Path.join(System.tmp_dir!(), "bree-rel-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(tmp)
-    on_exit(fn -> File.rm_rf(tmp) end)
+    root = Path.join(System.tmp_dir!(), "bree-rel-#{System.unique_integer([:positive])}")
+    tmp = Path.join(root, "tmp")
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf(root) end)
 
     {out, status} =
       System.cmd(
@@ -16,7 +18,7 @@ defmodule Bree.ReleaseEnvTest do
           "-c",
           ~s(. "#{@script}"; echo "$RELEASE_DISTRIBUTION|$RELEASE_NODE|$ELIXIR_ERL_OPTIONS")
         ],
-        env: [{"RELEASE_TMP", tmp}, {"ELIXIR_ERL_OPTIONS", ""} | vars],
+        env: [{"RELEASE_ROOT", root}, {"RELEASE_TMP", nil}, {"ELIXIR_ERL_OPTIONS", ""} | vars],
         stderr_to_stdout: true
       )
 
@@ -50,6 +52,7 @@ defmodule Bree.ReleaseEnvTest do
     assert options =~ "inet_dist_listen_min 9100 inet_dist_listen_max 9100"
     assert options =~ "-proto_dist inet_tls -ssl_dist_optfile #{tmp}/bree_dist_tls.conf"
 
+    assert File.ls!(tmp) == ["bree_dist_tls.conf"]
     {:ok, [conf]} = :file.consult(Path.join(tmp, "bree_dist_tls.conf"))
     assert conf[:server][:verify] == :verify_peer
     assert conf[:server][:fail_if_no_peer_cert] == true
