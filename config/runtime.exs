@@ -33,6 +33,36 @@ if config_env() == :prod do
 
   if url = System.get_env("BREE_BUILDER_URL"), do: config(:bree, Bree.Builder, url: url)
 
+  # Runners are reached through Substrate's router, by way of the pod's router
+  # bridge: OTP can't present the router's Ed25519-signed client certificates.
+  config :bree, Bree.Runner,
+    impl: Bree.Runner.HTTP,
+    router_url: System.get_env("BREE_ROUTER_URL", "http://127.0.0.1:18446"),
+    router_server_name: System.get_env("BREE_ROUTER_SERVER_NAME", "atenet-router.ate-system.svc"),
+    signing_key_file:
+      System.get_env("BREE_SIGNING_KEY_FILE") ||
+        raise("BREE_SIGNING_KEY_FILE is required: the key the core signs runner requests with")
+
+  config :bree, Bree.Agents.Provisioner,
+    tool_gateway_url:
+      System.get_env("BREE_TOOL_GATEWAY_URL") ||
+        raise("BREE_TOOL_GATEWAY_URL is required: the core's MCP endpoint as sandboxes reach it"),
+    git_gateway_url:
+      System.get_env("BREE_GIT_GATEWAY_URL") ||
+        raise("BREE_GIT_GATEWAY_URL is required: the git gateway as sandboxes reach it"),
+    tool_gateway_audience: System.get_env("BREE_TOOL_GATEWAY_AUDIENCE", "bree-core")
+
+  # Gateways prove themselves with projected service-account tokens, checked by TokenReview.
+  service_account = "/var/run/secrets/kubernetes.io/serviceaccount"
+  namespace = System.get_env("BREE_NAMESPACE", "bree-system")
+
+  config :bree, Bree.Kube,
+    api_url: System.get_env("BREE_KUBE_API_URL", "https://kubernetes.default.svc"),
+    ca_file: System.get_env("BREE_KUBE_CA_FILE", Path.join(service_account, "ca.crt")),
+    token_file: System.get_env("BREE_KUBE_TOKEN_FILE", Path.join(service_account, "token")),
+    egress_service_account: "system:serviceaccount:#{namespace}:bree-egress",
+    gitgw_service_account: "system:serviceaccount:#{namespace}:bree-gitgw"
+
   config :bree, Bree.Secrets.Keyring,
     impl: Bree.Secrets.Keyring.Local,
     key_file:

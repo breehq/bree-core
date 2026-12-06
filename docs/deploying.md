@@ -3,7 +3,11 @@
 What whatever runs the core must give it, so that a deploy, a node drain or a
 failure doesn't disturb agents at work
 ([ADR 0028](https://github.com/breehq/bree/blob/main/docs/decisions/0028-coordinator-ownership.md)).
-There's no manifest in this repository; these are the settings one needs.
+The image is built from this repository's `Dockerfile` and published as
+`ghcr.io/breehq/bree-core`; the install that runs it, with its manifests, is
+[bree-infra](https://github.com/breehq/bree-infra)'s Helm chart
+([ADR 0029](https://github.com/breehq/bree/blob/main/docs/decisions/0029-installs.md)).
+These are the settings any install needs.
 
 ## What the core does by itself
 
@@ -42,6 +46,39 @@ There's no manifest in this repository; these are the settings one needs.
 | `livenessProbe` | `GET /livez` on the API port | Answers while the node serves HTTP |
 | `terminationGracePeriodSeconds` | 1500 | Above the drain's own limit (`grace_ms`, 20 minutes), which covers handing off under load and the few things that must finish where they are |
 | `preStop` | none needed | The drain waits for traffic to move itself. A hook only delays SIGTERM, and its time counts against the grace period |
+
+## What it needs from the cluster
+
+- **Substrate's API, router and identity server,** as the pod's own identity:
+  - a projected service-account token for the audience `api.ate-system.svc`
+    (`BREE_SUBSTRATE_TOKEN_FILE`), its service account among Substrate's
+    bootstrap owners (`ateapi.authz.bootstrapOwners`), and its namespace
+    labelled `ate.dev/api-access=true`, which Substrate's network policy
+    requires;
+  - the `servicedns.podcert.ate.dev` trust bundle, which Substrate's servers'
+    certificates chain to (`BREE_SUBSTRATE_CA_FILE`, `BREE_ACTOR_JWT_CA_FILE`);
+  - a `podidentity.podcert.ate.dev` pod certificate for the router, whose
+    SPIFFE ID (`spiffe://cluster.local/ns/<namespace>/sa/<service account>`)
+    is in the router's `ingressAllowedSPIFFEIDs`. Erlang/OTP won't present
+    that Ed25519-signed certificate, so `bree-router-bridge` (from
+    `bree-egress`'s image) runs beside the core in its pod and the core
+    reaches runners through it on loopback (`BREE_ROUTER_URL`).
+- **Its own keys,** from Secrets: the install key (`BREE_INSTALL_KEY_FILE`),
+  the Ed25519 key that signs runner requests (`BREE_SIGNING_KEY_FILE`),
+  `SECRET_KEY_BASE`, `RELEASE_COOKIE` (an image's own cookie is public), and
+  the certificates for distribution over TLS.
+- **TokenReviews,** to check the gateways' tokens: its service account bound
+  to `system:auth-delegator`.
+- **The gateways' and builder's addresses** (`BREE_TOOL_GATEWAY_URL`,
+  `BREE_GIT_GATEWAY_URL`, `BREE_BUILDER_URL`) and the sandbox spec
+  (`BREE_SANDBOX_SPEC_FILE`).
+- **TLS at the ingress.** The core serves plain HTTP: gateways and sandboxes
+  call it by its Service name inside the cluster. The ingress terminates TLS
+  for people and providers, and keeps `/internal` inside.
+
+Two commands run from the release, beside a live server: `bin/bree eval
+Bree.Release.migrate` before each rollout, and `bin/bree eval
+Bree.Release.setup_code` for a fresh install's first admin.
 
 ## Clustering
 

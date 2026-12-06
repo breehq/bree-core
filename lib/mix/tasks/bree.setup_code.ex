@@ -3,7 +3,7 @@ defmodule Mix.Tasks.Bree.SetupCode do
   @moduledoc """
   Issues a one-time setup code (ADR 0011) and retires unused ones. Whoever signs
   up with it becomes an admin of this install. In a release:
-  `bin/bree eval "IO.puts Bree.Auth.SetupCodes.issue()"`.
+  `bin/bree eval Bree.Release.setup_code`.
   """
   use Mix.Task
 

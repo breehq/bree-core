@@ -1,14 +1,7 @@
 import Config
 
-# HTTPS only, set at compile time.
-config :bree, BreeWeb.Endpoint,
-  force_ssl: [
-    rewrite_on: [:x_forwarded_proto],
-    exclude: [
-      hosts: ["localhost", "127.0.0.1"]
-    ]
-  ]
-
+# TLS ends at the install's ingress, which redirects to HTTPS: in the cluster,
+# gateways and sandboxes reach the core over plain HTTP by its Service name.
 config :logger, level: :info
 
 # How long a stopping node waits for traffic to stop reaching it (ADR 0028).

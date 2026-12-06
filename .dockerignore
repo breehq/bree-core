@@ -1,0 +1,9 @@
+_build
+deps
+.elixir_ls
+erl_crash.dump
+test
+docs
+dev
+*.md
+!README.md

@@ -24,7 +24,7 @@ defmodule Bree.Auth.SetupCodes do
       # Restarting mustn't retire a code someone is signing up with.
       outstanding?() ->
         Logger.warning(
-          "This install has no organizations and an unused setup code. Lost it? Issue a new one: mix bree.setup_code"
+          "This install has no organizations and an unused setup code. Lost it? Issue a new one: mix bree.setup_code, or in a release, bin/bree eval Bree.Release.setup_code"
         )
 
       true ->
