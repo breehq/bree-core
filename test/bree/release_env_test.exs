@@ -47,7 +47,7 @@ defmodule Bree.ReleaseEnvTest do
       cluster ++
         [{"BREE_DIST_CERT_FILE", cert}, {"BREE_DIST_KEY_FILE", key}, {"BREE_DIST_CA_FILE", ca}]
 
-    assert {0, out, tmp} = env(tls)
+    assert {0, out, tmp} = env([{"RELEASE_COMMAND", "start"} | tls])
     assert ["name", "bree@10.0.0.7", options] = String.split(out, "|")
     assert options =~ "inet_dist_listen_min 9100 inet_dist_listen_max 9100"
     assert options =~ "-proto_dist inet_tls -ssl_dist_optfile #{tmp}/bree_dist_tls.conf"
@@ -57,6 +57,13 @@ defmodule Bree.ReleaseEnvTest do
     assert conf[:server][:verify] == :verify_peer
     assert conf[:server][:fail_if_no_peer_cert] == true
     assert conf[:client][:cacertfile] == String.to_charlist(ca)
+
+    # Reaching the running node takes TLS too, from a VM that can't have its port.
+    for command <- ~w(remote rpc stop) do
+      assert {0, out, _} = env([{"RELEASE_COMMAND", command} | tls])
+      assert out =~ "-proto_dist inet_tls"
+      refute out =~ "inet_dist_listen"
+    end
 
     assert {0, plain, _} = env(cluster ++ [{"BREE_DIST_TLS", "off"}, {"BREE_DIST_PORT", "9200"}])
     assert plain =~ "inet_dist_listen_min 9200"
