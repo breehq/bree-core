@@ -4,6 +4,7 @@ defmodule Bree.LogFormatter do
   `msg`, `service`, `node`, and the correlation keys in the event's metadata. Only
   listed keys are written, so metadata can never carry a secret into the logs.
   A message logged with `secret: true` is withheld: only the console sees it.
+  An event that can't be formatted still gets a line, so a crash report is never lost.
   """
 
   @keys ~w(request_id org_id principal_id agent_id actor run_id task_id environment build_id
@@ -11,7 +12,17 @@ defmodule Bree.LogFormatter do
            team_id channel thread_ts slack_message slack_post message_id conversation_id
            job worker queue attempt claim epoch instance)a
 
-  def format(%{level: level, msg: msg, meta: meta}, _config) do
+  def format(%{level: level, msg: msg, meta: meta} = event, _config) do
+    line(level, msg, meta)
+  rescue
+    e ->
+      msg =
+        if event.meta[:secret], do: {:string, "(withheld)"}, else: {:string, inspect(event.msg)}
+
+      line(event.level, msg, Map.put(%{}, :formatter_error, Exception.message(e)))
+  end
+
+  defp line(level, msg, meta) do
     msg = if meta[:secret], do: {:string, "(withheld: this message carries a secret)"}, else: msg
 
     fields =
@@ -31,16 +42,24 @@ defmodule Bree.LogFormatter do
           service: "bree-core",
           node: Atom.to_string(node())
         })
+        |> Map.merge(Map.take(meta, [:formatter_error]))
       ),
       ?\n
     ]
   end
 
-  defp message({:string, s}), do: IO.chardata_to_string(s)
+  defp message({:string, s}), do: text(s)
   defp message({:report, report}), do: inspect(report)
 
   defp message({format, args}) when is_list(args),
-    do: format |> :io_lib.format(args) |> IO.chardata_to_string()
+    do: format |> :io_lib.format(args) |> text()
+
+  defp text(chardata) do
+    case :unicode.characters_to_binary(chardata) do
+      text when is_binary(text) -> text
+      {_, good, rest} -> good <> String.replace_invalid(IO.iodata_to_binary(rest))
+    end
+  end
 
   defp scalar(v) when is_binary(v) or is_number(v) or is_boolean(v), do: v
   defp scalar(v) when is_atom(v), do: Atom.to_string(v)

@@ -47,4 +47,33 @@ defmodule Bree.LogFormatterTest do
 
     refute line =~ "ABCD"
   end
+
+  test "a message with invalid UTF-8 is still a line of JSON" do
+    line =
+      Bree.LogFormatter.format(
+        %{level: :error, msg: {:string, ["bad ", <<0xFF, 0xFE>>]}, meta: %{}},
+        %{}
+      )
+      |> IO.iodata_to_binary()
+
+    assert %{"msg" => "bad " <> _, "level" => "error"} = Jason.decode!(line)
+  end
+
+  test "an event that can't be formatted still gets a line, without its secret" do
+    for {secret, shown} <- [{false, "nope"}, {true, nil}] do
+      line =
+        Bree.LogFormatter.format(
+          %{level: :error, msg: {:nope, "nope"}, meta: %{secret: secret, org_id: "o1"}},
+          %{}
+        )
+        |> IO.iodata_to_binary()
+
+      decoded = Jason.decode!(line)
+      assert decoded["level"] == "error"
+
+      if shown,
+        do: assert(decoded["formatter_error"] && decoded["msg"] =~ shown),
+        else: refute(line =~ "nope")
+    end
+  end
 end
