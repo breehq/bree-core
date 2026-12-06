@@ -19,7 +19,8 @@ defmodule Bree.Agents do
 
   @doc """
   Subscribes the caller to what happens to the agent: `{:message, id}`,
-  `{:run, id}` and `{:event, seq, run_id}`. They're hints that say what to read,
+  `{:run, id}`, `{:event, seq, run_id}` and `{:waiting, reason}` while a
+  message waits for its sandbox (`:setting_up`, `:waking` or `:no_room`). They're hints that say what to read,
   and one can be lost: whoever follows an agent reads by cursor, and on a timer.
   """
   def subscribe(agent), do: Phoenix.PubSub.subscribe(@pubsub, topic(agent))

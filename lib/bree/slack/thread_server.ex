@@ -215,7 +215,8 @@ defmodule Bree.Slack.ThreadServer do
         runs: %{},
         stream: nil,
         flush: nil,
-        idle: nil
+        idle: nil,
+        waiting: nil
       }
 
     state
@@ -311,6 +312,11 @@ defmodule Bree.Slack.ThreadServer do
   end
 
   def handle_info(:flush, state), do: {:noreply, stream(%{state | flush: nil})}
+
+  def handle_info({:waiting, reason}, state), do: {:noreply, waiting(state, reason)}
+
+  def handle_info({:still_waiting, id}, %{waiting: %{message_id: id}} = state),
+    do: {:noreply, still_waiting(state)}
 
   # What another node told this server may never have arrived: the thread's
   # messages and replies that have waited are in the database.
@@ -434,7 +440,7 @@ defmodule Bree.Slack.ThreadServer do
       |> Enum.join("\n\n")
 
     # The message is said and marked routed together, so trying again never says it twice.
-    {:ok, {state, conversation}} =
+    {:ok, {state, conversation, message}} =
       Repo.transact(fn ->
         state = ensure_thread(state, scope, text, event)
         {:ok, conversation} = Conversations.get(scope, state.thread.conversation_id)
@@ -450,7 +456,7 @@ defmodule Bree.Slack.ThreadServer do
         )
         |> Repo.update!()
 
-        {:ok, {state, conversation}}
+        {:ok, {state, conversation, message}}
       end)
 
     Logger.info("slack message routed to conversation #{conversation.id}",
@@ -459,7 +465,7 @@ defmodule Bree.Slack.ThreadServer do
     )
 
     slack(state, "reactions.add", %{channel: state.channel, timestamp: row.ts, name: "eyes"})
-    %{state | last_user: row.slack_user} |> follow()
+    %{state | last_user: row.slack_user} |> follow() |> wait(message.id)
   end
 
   defp ensure_thread(%{thread: %Thread{}} = state, _scope, _text, _event), do: state
@@ -773,6 +779,7 @@ defmodule Bree.Slack.ThreadServer do
     case slack(state, "chat.startStream", params) do
       {:ok, %{"ts" => ts}} ->
         Logger.info("streaming a reply", run_id: post.subject_id)
+        state = answered(state)
         post = save(post, status: "streaming", ts: ts, sent: byte_size(text))
         stream = %{run_id: post.subject_id, post: post, ts: ts, sent: text, failed: false}
         %{state | stream: stream}
@@ -799,6 +806,7 @@ defmodule Bree.Slack.ThreadServer do
       end
 
     if posted?, do: unreact(state, run_id)
+    state = if posted?, do: answered(state), else: state
     %{state | runs: Map.delete(state.runs, run_id), stream: nil}
   end
 
@@ -950,6 +958,7 @@ defmodule Bree.Slack.ThreadServer do
   defp subject("reply", id), do: [run_id: id]
   defp subject("task", id), do: [task_id: id]
   defp subject("failure", id), do: [message_id: id]
+  defp subject("waiting", id), do: [message_id: id]
 
   defp save(%Post{} = post, changes), do: post |> Ecto.Changeset.change(changes) |> Repo.update!()
 
@@ -975,10 +984,11 @@ defmodule Bree.Slack.ThreadServer do
 
       for row <- Repo.all(from m in Message, where: m.message_id == ^id) do
         slack(state, "reactions.remove", %{channel: row.channel, timestamp: row.ts, name: "eyes"})
+        slack(state, "reactions.add", %{channel: row.channel, timestamp: row.ts, name: "warning"})
       end
     end
 
-    state
+    answered(state)
   end
 
   # Bree has answered (or chosen not to): the messages the run took in lose their 👀.
@@ -988,6 +998,72 @@ defmodule Bree.Slack.ThreadServer do
     for row <- Repo.all(from m in Message, where: m.message_id in ^ids) do
       slack(state, "reactions.remove", %{channel: row.channel, timestamp: row.ts, name: "eyes"})
     end
+  end
+
+  ## Waiting
+
+  # From a message's 👀 until its reply starts, the thread shows that Bree is
+  # at work, and why it's slow when it is. Slack clears the status when Bree
+  # posts, and on its own after two minutes, so a long wait gets a message.
+  defp wait(state, message_id) do
+    if state.waiting, do: Process.cancel_timer(state.waiting.timer)
+    timer = Process.send_after(self(), {:still_waiting, message_id}, still_waiting_ms())
+    state = %{state | waiting: %{message_id: message_id, reason: nil, timer: timer}}
+    set_status(state, status(nil))
+  end
+
+  defp waiting(%{waiting: %{reason: reason}} = state, reason), do: state
+  defp waiting(%{waiting: nil} = state, _reason), do: state
+
+  defp waiting(state, reason) do
+    state = put_in(state.waiting.reason, reason)
+    set_status(state, status(reason))
+  end
+
+  defp still_waiting(%{waiting: waiting} = state) do
+    with {:ok, post} <- claim(state, "waiting", waiting.message_id) do
+      text = "Still on it: #{note(waiting.reason)}. I'll answer here as soon as I can."
+
+      case slack(state, "chat.postMessage", %{
+             channel: state.channel,
+             thread_ts: state.thread_ts,
+             markdown_text: text,
+             unfurl_links: false
+           }) do
+        {:ok, %{"ts" => ts}} -> save(post, status: "posted", ts: ts)
+        {:error, _} -> save(post, status: "failed")
+      end
+    end
+
+    set_status(state, status(waiting.reason))
+  end
+
+  defp answered(%{waiting: nil} = state), do: state
+
+  defp answered(state) do
+    Process.cancel_timer(state.waiting.timer)
+    %{state | waiting: nil}
+  end
+
+  # Slack shows a status after the app's name: "Bree is waking up…".
+  defp status(:setting_up), do: "is setting up its workspace…"
+  defp status(:waking), do: "is waking up…"
+  defp status(:no_room), do: "is waiting for room to work…"
+  defp status(nil), do: "is thinking…"
+
+  defp note(:setting_up), do: "I'm setting up my workspace"
+  defp note(:waking), do: "my workspace is waking up"
+  defp note(:no_room), do: "I'm waiting for room to work"
+  defp note(nil), do: "this is taking longer than usual"
+
+  defp set_status(state, status) do
+    slack(state, "assistant.threads.setStatus", %{
+      channel_id: state.channel,
+      thread_ts: state.thread_ts,
+      status: status
+    })
+
+    state
   end
 
   ## Tasks
@@ -1132,6 +1208,10 @@ defmodule Bree.Slack.ThreadServer do
   end
 
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 600_000
+
+  defp still_waiting_ms,
+    do: Application.get_env(:bree, __MODULE__, [])[:still_waiting_ms] || 90_000
+
   defp claim_ms, do: Application.get_env(:bree, __MODULE__, [])[:claim_ms] || 60_000
   defp recheck_ms, do: Application.get_env(:bree, __MODULE__, [])[:recheck_ms] || 30_000
   defp adopt_ms, do: Application.get_env(:bree, __MODULE__, [])[:adopt_ms] || 2_000

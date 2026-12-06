@@ -597,6 +597,10 @@ defmodule Bree.SlackTest do
              "problem on my side: the agent's sandbox could not be set up: invalid bearer token"
 
     assert_receive {:slack, "reactions.remove", %{"timestamp" => "400.1"}}, 5_000
+
+    assert_receive {:slack, "reactions.add", %{"timestamp" => "400.1", "name" => "warning"}},
+                   5_000
+
     assert [%Post{kind: "failure", status: "posted"}] = Repo.all(Post)
 
     # Once the cause is fixed, the next mention sets the sandbox up again.
@@ -614,6 +618,49 @@ defmodule Bree.SlackTest do
     stub_slack(%{"conversations.replies" => %{ok: true, messages: []}})
     Events.receive(event(mention("UADA", "400.2", "try again?", %{"thread_ts" => "400.1"})))
     assert reply() =~ "try again?"
+    settle()
+  end
+
+  test "the thread shows Bree at work until it answers, why it's slow, and a long wait gets a message once",
+       _ctx do
+    config = Application.get_env(:bree, ThreadServer, [])
+    Application.put_env(:bree, ThreadServer, Keyword.put(config, :still_waiting_ms, 1_000))
+    agents = Application.get_env(:bree, Bree.Agents.Server)
+
+    Application.put_env(
+      :bree,
+      Bree.Agents.Server,
+      Keyword.put(agents, :provision_wait_ms, 30_000)
+    )
+
+    on_exit(fn ->
+      Application.put_env(:bree, ThreadServer, config)
+      Application.put_env(:bree, Bree.Agents.Server, agents)
+    end)
+
+    Events.receive(event(mention("UADA", "450.1", "hello")))
+
+    assert_receive {:slack, "assistant.threads.setStatus",
+                    %{"status" => "is thinking…", "channel_id" => "C1", "thread_ts" => "450.1"}},
+                   5_000
+
+    assert reply() =~ "hello"
+    settle()
+
+    # The sandbox can't be reached for a while.
+    Bree.FakeRunner.unreachable(2)
+    stub_slack(%{"conversations.replies" => %{ok: true, messages: []}})
+    Events.receive(event(mention("UADA", "450.2", "again", %{"thread_ts" => "450.1"})))
+
+    assert_receive {:slack, "assistant.threads.setStatus", %{"status" => "is thinking…"}}, 5_000
+    assert_receive {:slack, "assistant.threads.setStatus", %{"status" => "is waking up…"}}, 5_000
+
+    assert_receive {:slack, "chat.postMessage",
+                    %{"markdown_text" => "Still on it: my workspace is waking up." <> _}},
+                   5_000
+
+    assert reply(10_000) =~ "again"
+    assert [%Post{status: "posted"}] = Repo.all(from p in Post, where: p.kind == "waiting")
     settle()
   end
 

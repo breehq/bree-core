@@ -2,8 +2,9 @@ defmodule Bree.Slack.Post do
   @moduledoc """
   Something Bree posts to a thread, once: a front agent run's reply
   (`kind: "reply"`, subject: the run), why a message never reached
-  the agent (`kind: "failure"`, subject: the message), or a task's status message
-  (`kind: "task"`, subject: the task, edited as it changes).
+  the agent (`kind: "failure"`, subject: the message), that a message is still
+  waiting for its answer (`kind: "waiting"`, subject: the message), or a task's
+  status message (`kind: "task"`, subject: the task, edited as it changes).
 
   A post is claimed before Slack is called. `status`: `pending` while it's
   owed and nothing was sent, `posting` while a call may be under way,

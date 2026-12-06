@@ -453,6 +453,7 @@ defmodule Bree.Agents.Server do
 
   defp stepped(state, :provision, {:wait, why}) do
     Logger.info("#{state.agent.actor_name} waits: #{why}")
+    Agents.broadcast(state.agent.id, {:waiting, :setting_up})
     Process.send_after(self(), :provision, provision_retry_ms())
     state
   end
@@ -616,6 +617,7 @@ defmodule Bree.Agents.Server do
 
         if now_ms() - since < unreachable_wait_ms(state) do
           Logger.warning("#{state.agent.actor_name} is unreachable (#{e.message}); retrying")
+          Agents.broadcast(state.agent.id, {:waiting, waiting_reason(e.message)})
           Process.send_after(self(), :kick, 2_000)
           {:retry, %{state | unreachable_since: since}}
         else
@@ -627,6 +629,10 @@ defmodule Bree.Agents.Server do
         failed(message, e.message, state)
         {:ok, state}
     end
+  end
+
+  defp waiting_reason(error) do
+    if error =~ "no worker has room", do: :no_room, else: :waking
   end
 
   defp failed(message, error, state) do
