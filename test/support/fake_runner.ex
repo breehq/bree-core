@@ -43,7 +43,13 @@ defmodule Bree.FakeRunner do
         {:error, %{status: 503, error: "unavailable", message: "the sandbox can't be reached"}}
 
       highest && (epoch == nil or epoch < highest) ->
-        {:error, %{status: 409, error: "stale_owner", message: "the agent has a later owner"}}
+        {:error,
+         %{
+           status: 409,
+           error: "stale_owner",
+           message: "the agent has a later owner",
+           epoch: highest
+         }}
 
       true ->
         if epoch, do: see_epoch({nil, actor}, epoch)

@@ -61,13 +61,20 @@ defmodule Bree.ClusterTest do
     {peer, node} = TestCluster.start(env, opts)
     os_pid = to_string(:peer.call(peer, :os, :getpid, []))
 
-    # The peer stops with the test. Its instance's row goes once it has, or it would write another.
+    # The peer outlives the test unless it's stopped. Its instance's row goes once it has, or it would write another.
     on_exit(fn ->
+      stop(peer)
       gone(os_pid)
       clean()
     end)
 
     Map.merge(ctx, %{peer: peer, node: node})
+  end
+
+  defp stop(peer) do
+    :peer.stop(peer)
+  catch
+    :exit, _ -> :ok
   end
 
   defp gone(os_pid, tries \\ 200) do
@@ -342,6 +349,71 @@ defmodule Bree.ClusterTest do
     {:ok, steer} = Conversations.say(ctx.scope, conv, "carry on here")
     wait_until(fn -> match?(%Run{status: "completed"}, run_of(steer)) end)
     assert run_of(steer).id == run_of(held).id
+  end
+
+  defp last_epoch do
+    %{rows: [[last]]} = Bree.Repo.Postgres.query!("SELECT last_value FROM coordinator_epochs")
+    last
+  end
+
+  # The peer owns a conversation's front agent, which is in the middle of a run.
+  defp peer_at_work(ctx) do
+    conv = :peer.call(ctx.peer, TestCluster, :create_conversation, [ctx.org, ctx.ada], 30_000)
+    front = conv.front_agent
+    target = {ctx.org.atespace, front.actor_name}
+    wait_until(fn -> Claims.owner_node("agent", front.id) == ctx.node end)
+    {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
+    wait_until(fn -> Repo.reload(held).status == "inserted" end)
+    wait_until(fn -> Agents.cursor(front.id) == length(Bree.FakeRunner.log(target)) end)
+    {conv, front, target, held}
+  end
+
+  test "an owner whose runner has seen an epoch the database never gave moves the sequence past it, and goes on",
+       ctx do
+    ctx = cluster(ctx)
+    {conv, front, target, held} = peer_at_work(ctx)
+    owner = :peer.call(ctx.peer, TestCluster, :state, [front.id])
+
+    # As after a failover that lost commits: the runner was shown an epoch the database doesn't have.
+    lost = last_epoch() + 50
+    Bree.FakeRunner.see_epoch(target, lost)
+
+    wait_until(fn -> Claims.epoch("agent", front.id) > lost end)
+    assert last_epoch() > lost
+    assert Claims.owner_node("agent", front.id) == ctx.node
+    assert :peer.call(ctx.peer, TestCluster, :state, [front.id]) == owner
+
+    {:ok, steer} = Conversations.say(ctx.scope, conv, "carry on")
+    wait_until(fn -> match?(%Run{status: "completed"}, run_of(steer)) end)
+    assert run_of(steer).id == run_of(held).id
+    assert Bree.FakeRunner.epoch(target) == Claims.epoch("agent", front.id)
+  end
+
+  test "a node answered by another Postgres server stops what it owns, moves epochs far ahead, and starts again from the database",
+       ctx do
+    ctx = cluster(ctx)
+    {conv, front, target, held} = peer_at_work(ctx)
+    {first, server} = :peer.call(ctx.peer, TestCluster, :state, [front.id])
+    assert is_pid(server)
+    before = last_epoch()
+
+    :peer.call(ctx.peer, TestCluster, :forget_server, [])
+
+    wait_until(fn ->
+      {instance, _} = :peer.call(ctx.peer, TestCluster, :state, [front.id])
+      instance != first
+    end)
+
+    assert last_epoch() >= before + 1_000_000
+    refute Repo.exists?(from c in Claims.Claim, where: c.instance_id == ^first)
+
+    # Whoever owns the agent next reads where it was from the database, at an epoch no runner has seen.
+    Agents.Sweeper.sweep()
+    {:ok, steer} = Conversations.say(ctx.scope, conv, "carry on")
+    wait_until(fn -> match?(%Run{status: "completed"}, run_of(steer)) end)
+    assert run_of(steer).id == run_of(held).id
+    assert Claims.epoch("agent", front.id) > before + 1_000_000
+    assert [_, _] = Bree.FakeRunner.prompts(target)
   end
 
   describe "a node serving requests, its database behind a proxy" do

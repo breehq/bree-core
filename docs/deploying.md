@@ -71,6 +71,46 @@ matter. `bin/bree remote` and `rpc` connect over TLS with the pod's own
 certificate. `bin/test-dist-tls` runs the cluster tests over TLS
 distribution.
 
+## Postgres
+
+**In production, whatever Postgres fails over to must be a synchronous
+replica**: a commit is acknowledged only once it's there. Most managed
+high-availability offerings work this way already; a self-run cluster needs
+`synchronous_standby_names` set, and `synchronous_commit` left at `on` or
+stronger. Give it two standbys with a quorum of one, or a manager that
+degrades to asynchronous and alerts: a single synchronous standby that's
+down blocks every write. One Postgres with no standby has no failover to
+lose anything in, and needs nothing.
+
+Without it, a failover silently drops the last commits the old server
+acknowledged, and the core can't get them back:
+
+- a grant or a member removed, a secret rotated, a session ended: undone,
+  after the person was told it was done;
+- a message Slack, a git provider or the API's client was told was taken:
+  never handled;
+- a Slack reply recorded as posted: posted again;
+- audit events for things that happened: missing.
+
+The core protects its own machinery either way:
+
+- **It notices a failover or a restart** (the server answering a heartbeat
+  started at another time), ends the instance, and starts what it owned
+  again from the database. Serving goes on.
+- **Epochs never go backwards.** On a failover the sequence is moved a
+  million ahead. A sandbox's runner that has seen an epoch the database
+  doesn't have says so, and its owner moves the sequence past it and claims
+  again. Both are logged as errors.
+- **It says so at every start** when the server streams to replicas and none
+  is synchronous, as an error in the log. It can't tell a read replica from a
+  failover target: where the failover target is replicated some other way,
+  such as on shared storage, the line is about the read replicas only.
+
+After a failover that wasn't synchronous: the core's logs hold every
+configuration change with its keys, and aren't in Postgres. Compare their
+last minute before the failover with the database, and make again any
+removal or rotation that's missing.
+
 ## Substrate's worker pools
 
 Agents' sandboxes run on Substrate's workers, and a worker's node goes away

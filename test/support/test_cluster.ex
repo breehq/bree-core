@@ -166,6 +166,12 @@ defmodule Bree.TestCluster do
   @doc "Runs on the peer: this node's instance id, and its server for the agent, if any."
   def state(agent_id), do: {Bree.Instance.id(), Bree.Agents.Server.whereis(agent_id)}
 
+  @doc "Runs on the peer: its instance started on another Postgres server than the one answering now."
+  def forget_server do
+    :sys.replace_state(Bree.Instance, &%{&1 | server: ~U[2000-01-01 00:00:00.000000Z]})
+    :ok
+  end
+
   @doc "Runs on the peer: tells the agent's server here, if there is one, to look for work."
   def poke(agent_id) do
     with pid when is_pid(pid) <- Bree.Agents.Server.whereis(agent_id),

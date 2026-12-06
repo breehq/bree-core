@@ -60,6 +60,7 @@ defmodule Bree.Owning do
       :ok
     else
       Bree.Repo.Guard.check!()
+      Bree.Repo.Replication.check()
       :persistent_term.put(__MODULE__, true)
     end
   rescue

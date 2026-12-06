@@ -351,10 +351,21 @@ defmodule Bree.Agents.Server do
 
   def handle_info({:unreachable, _why}, state), do: {:noreply, recover(state)}
 
-  # The runner has seen a later owner: this server's claim is gone.
-  def handle_info({:EXIT, pid, :deposed}, %{follower: pid} = state) do
-    Logger.warning("the runner of #{state.agent.actor_name} has a later owner; stopping")
-    {:stop, :normal, %{state | follower: nil}}
+  # The runner has seen a later owner. The database says whether there is
+  # one: if not, the claim gets an epoch the runner takes, and the server
+  # goes on from what the database says.
+  def handle_info({:EXIT, pid, {:deposed, seen}}, %{follower: pid} = state) do
+    state = stop_step(%{state | follower: nil})
+
+    case is_integer(seen) && Claims.reacquire(state.claim, seen) do
+      {:ok, claim} ->
+        Runner.put_epoch(claim.epoch)
+        {:noreply, %{state | claim: claim} |> resume() |> follow() |> deliver()}
+
+      _ ->
+        Logger.warning("the runner of #{state.agent.actor_name} has a later owner; stopping")
+        {:stop, :normal, state}
+    end
   end
 
   def handle_info({:EXIT, pid, reason}, %{follower: pid} = state) do
@@ -1187,8 +1198,8 @@ defmodule Bree.Agents.Server do
       end)
 
     case result do
-      {:error, %{error: "stale_owner"}} ->
-        exit(:deposed)
+      {:error, %{error: "stale_owner"} = e} ->
+        exit({:deposed, e[:epoch]})
 
       {:error, e} ->
         Logger.warning("following #{elem(target, 1)}: #{e.message}")

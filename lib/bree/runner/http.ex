@@ -228,7 +228,8 @@ defmodule Bree.Runner.HTTP do
          %{
            status: status,
            error: body["error"] || "http_#{status}",
-           message: body["message"] || "#{method} #{path} returned #{status}"
+           message: body["message"] || "#{method} #{path} returned #{status}",
+           epoch: body["epoch"]
          }}
 
       {:error, exception} ->

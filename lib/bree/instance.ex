@@ -14,6 +14,13 @@ defmodule Bree.Instance do
 
   The heartbeat has a connection of its own, so a busy pool can't starve it.
 
+  Each heartbeat also says which Postgres server answered it, by when the
+  server started. When that changes, the database failed over or restarted,
+  and may have lost the last commits it acknowledged: what this node's
+  coordinators remember can be ahead of it. The instance stops, so that they
+  start again from the database, and first moves the epoch sequence far
+  ahead, so that no epoch is given out twice.
+
   A node that's about to stop marks its instance draining (`drain/1`): it
   isn't ready for traffic, claims nothing more, and isn't handed anything.
   """
@@ -79,12 +86,13 @@ defmodule Bree.Instance do
     id = UUIDv7.generate()
     own? = opts[:name] == nil
 
-    with {:ok, _} <-
+    with {:ok, %{rows: [[server]]}} <-
            query(
              conn,
              """
              INSERT INTO core_instances (id, node, version, started_at, heartbeat_at, draining)
              VALUES ($1, $2, $3, now(), now(), $4)
+             RETURNING pg_postmaster_start_time()
              """,
              [Ecto.UUID.dump!(id), Atom.to_string(node()), version(), own? and draining?()]
            ),
@@ -98,7 +106,7 @@ defmodule Bree.Instance do
       if own?, do: :persistent_term.put(__MODULE__, id)
       Logger.info("core instance started", instance: id)
       Process.send_after(self(), :beat, config(:heartbeat_ms))
-      {:ok, %{id: id, conn: conn, beat_at: now_ms(), own?: own?}}
+      {:ok, %{id: id, conn: conn, beat_at: now_ms(), own?: own?, server: server}}
     else
       {:error, e} ->
         GenServer.stop(conn)
@@ -143,11 +151,14 @@ defmodule Bree.Instance do
 
       true ->
         case beat(state) do
-          {:ok, 1} ->
+          {:ok, _, server} when server != state.server ->
+            failed_over(state, server)
+
+          {:ok, 1, _} ->
             Process.send_after(self(), :beat, config(:heartbeat_ms))
             {:noreply, %{state | beat_at: sent}}
 
-          {:ok, 0} ->
+          {:ok, 0, _} ->
             expired(state, "its heartbeat lapsed")
 
           {:error, e} ->
@@ -166,22 +177,50 @@ defmodule Bree.Instance do
   end
 
   defp beat(state) do
-    with {:ok, %{num_rows: n}} <-
+    with {:ok, %{rows: [[n, server]]}} <-
            query(
              state.conn,
              """
-             UPDATE core_instances SET heartbeat_at = now(), node = $3
-             WHERE id = $1 AND heartbeat_at > now() - make_interval(secs => $2)
+             WITH beat AS (
+               UPDATE core_instances SET heartbeat_at = now(), node = $3
+               WHERE id = $1 AND heartbeat_at > now() - make_interval(secs => $2)
+               RETURNING 1
+             )
+             SELECT (SELECT count(*) FROM beat), pg_postmaster_start_time()
              """,
              [Ecto.UUID.dump!(state.id), lease_s(), Atom.to_string(node())]
            ),
-         do: {:ok, n}
+         do: {:ok, n, server}
   end
 
   defp query(conn, sql, params) do
     Postgrex.query(conn, sql, params, timeout: max(config(:heartbeat_ms), 1_000))
   catch
     :exit, reason -> {:error, %RuntimeError{message: inspect(reason)}}
+  end
+
+  # More epochs than a failover could have lost.
+  @epochs_ahead 1_000_000
+
+  defp failed_over(state, server) do
+    Logger.error(
+      "Postgres failed over or restarted (the server answering started at #{server}, not #{state.server}); commits it acknowledged may be lost, so this core instance stops, and what it owned starts again from the database",
+      instance: state.id
+    )
+
+    case query(
+           state.conn,
+           "SELECT setval('coordinator_epochs', last_value + $1) FROM coordinator_epochs",
+           [@epochs_ahead]
+         ) do
+      {:ok, %{rows: [[epoch]]}} ->
+        Logger.error("coordinator epochs go on from #{epoch}")
+
+      {:error, e} ->
+        Logger.error("moving coordinator epochs ahead failed: #{Exception.message(e)}")
+    end
+
+    {:stop, {:shutdown, :failed_over}, state}
   end
 
   defp expired(state, why) do

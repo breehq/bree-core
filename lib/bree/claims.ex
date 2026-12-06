@@ -130,6 +130,60 @@ defmodule Bree.Claims do
     end
   end
 
+  @doc """
+  For a coordinator whose runner has seen an epoch later than its claim's.
+  When another instance owns the coordinator now, that's as it should be, and
+  this returns `:lost`. When the database still says the claim is the
+  caller's, epochs went backwards: a failover lost the commits that gave the
+  later ones out. The sequence is moved past `seen`, and the claim gets a new
+  epoch, which the calling process holds in place of the old one.
+  """
+  @spec reacquire(Claim.t(), integer) :: {:ok, Claim.t()} | :lost
+  def reacquire(%Claim{kind: kind, key: key, epoch: epoch} = claim, seen) when is_integer(seen) do
+    Process.put(@held, List.delete(held(), claim))
+    Bree.Claims.Janitor.unwatch(self(), claim)
+
+    {:ok, rows} =
+      Repo.with_org(claim.org_id, fn ->
+        Repo.transact(fn ->
+          Repo.query!(
+            "SELECT setval('coordinator_epochs', GREATEST($1::bigint, last_value)) FROM coordinator_epochs",
+            [seen]
+          )
+
+          %{rows: rows} =
+            Repo.query!(
+              """
+              UPDATE coordinator_claims c
+              SET epoch = nextval('coordinator_epochs'), updated_at = now()
+              WHERE c.kind = $1 AND c.key = $2 AND c.instance_id = $3 AND c.epoch = $4
+                AND EXISTS (
+                  SELECT 1 FROM core_instances i
+                  WHERE i.id = c.instance_id AND i.heartbeat_at > now() - make_interval(secs => $5)
+                )
+              RETURNING epoch
+              """,
+              [kind, key, uuid(claim.instance_id), epoch, Instance.lease_s()]
+            )
+
+          {:ok, rows}
+        end)
+      end)
+
+    case rows do
+      [[new]] ->
+        Logger.error(
+          "coordinator's runner has seen epoch #{seen}, later than its owner's #{epoch}, and the database knows no later owner: epochs went backwards, as after a failover that lost commits. The sequence is past #{seen} now, and the claim is re-acquired",
+          claim_meta(kind, key, new, claim.org_id)
+        )
+
+        {:ok, hold(%{claim | epoch: new})}
+
+      [] ->
+        :lost
+    end
+  end
+
   @doc "Gives up this instance's claim on a coordinator whose process is gone."
   def abandon(kind, key) do
     Repo.update_all(
