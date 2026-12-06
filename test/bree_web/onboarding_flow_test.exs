@@ -5,11 +5,21 @@ defmodule BreeWeb.OnboardingFlowTest do
 
   @github Bree.Auth.Providers.GitHub
 
+  setup do
+    Bree.Fixtures.github_app!()
+    :ok
+  end
+
   defp stub_github(id, login, email) do
     Req.Test.stub(@github, fn conn ->
       case conn.request_path do
         "/login/oauth/access_token" ->
-          Req.Test.json(conn, %{access_token: "gho_test"})
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+          assert %{"client_id" => "Iv1.test", "client_secret" => "cs-test"} =
+                   URI.decode_query(body)
+
+          Req.Test.json(conn, %{access_token: "ghu_test"})
 
         "/user" ->
           Req.Test.json(conn, %{id: id, login: login, name: String.capitalize(login)})

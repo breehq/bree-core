@@ -1,7 +1,8 @@
 defmodule Bree.GitProviders.GitHub.App do
   @moduledoc """
   The install's GitHub App (ADR 0017), created through GitHub's manifest flow:
-  an instance admin posts the manifest to GitHub, GitHub creates the app and
+  an instance admin, or on a fresh install the holder of the setup code, posts
+  the manifest to GitHub, GitHub creates the app and
   redirects back with a one-time code, and the core exchanges the code for the
   app's credentials. The private key, client secret and webhook secret are
   instance secrets; nothing else holds them.
@@ -20,7 +21,8 @@ defmodule Bree.GitProviders.GitHub.App do
     "contents" => "write",
     "pull_requests" => "write",
     "issues" => "write",
-    "metadata" => "read"
+    "metadata" => "read",
+    "email_addresses" => "read"
   }
   @events ~w(issue_comment issues pull_request pull_request_review pull_request_review_comment push)
 
@@ -42,25 +44,58 @@ defmodule Bree.GitProviders.GitHub.App do
   @spec manifest(String.t(), String.t(), String.t()) :: {:ok, map} | {:error, :invalid_name}
   def manifest(name, base_url, webhook_url) do
     if name =~ @name do
-      {:ok,
-       %{
-         name: name,
-         url: base_url,
-         hook_attributes: %{url: webhook_url, active: true},
-         redirect_url: base_url <> "/git/github/app/created",
-         callback_urls: [base_url <> "/auth/github/callback", base_url <> "/link/github/callback"],
-         public: false,
-         request_oauth_on_install: false,
-         default_permissions: @permissions,
-         default_events: @events
-       }}
+      manifest = %{
+        name: name,
+        url: base_url,
+        redirect_url: base_url <> "/git/github/app/created",
+        callback_urls: [base_url <> "/auth/github/callback", base_url <> "/link/github/callback"],
+        public: false,
+        request_oauth_on_install: false,
+        default_permissions: @permissions
+      }
+
+      # GitHub refuses a webhook it can't reach, so an install on a private address goes without.
+      if public?(webhook_url),
+        do:
+          {:ok,
+           Map.merge(manifest, %{
+             hook_attributes: %{url: webhook_url, active: true},
+             default_events: @events
+           })},
+        else: {:ok, manifest}
     else
       {:error, :invalid_name}
     end
   end
 
+  @doc "Whether GitHub can deliver to `url`: not a loopback, private or link-local address, nor a local name."
+  def public?(url) do
+    host = URI.parse(url).host || ""
+
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, ip} ->
+        not private_ip?(ip)
+
+      {:error, _} ->
+        host != "" and host != "localhost" and
+          not String.ends_with?(host, [".localhost", ".local", ".internal"])
+    end
+  end
+
+  defp private_ip?({10, _, _, _}), do: true
+  defp private_ip?({127, _, _, _}), do: true
+  defp private_ip?({169, 254, _, _}), do: true
+  defp private_ip?({172, b, _, _}) when b in 16..31, do: true
+  defp private_ip?({192, 168, _, _}), do: true
+  defp private_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+
+  defp private_ip?({a, _, _, _, _, _, _, _}) when a in 0xFC00..0xFDFF or a in 0xFE80..0xFEBF,
+    do: true
+
+  defp private_ip?(_), do: false
+
   @doc "Exchanges the manifest flow's code for the app's credentials, and keeps them."
-  @spec complete(String.t(), Ecto.UUID.t()) ::
+  @spec complete(String.t(), Ecto.UUID.t() | nil) ::
           {:ok, GitApp.t()} | {:error, :exists | :invalid_code | String.t()}
   def complete(code, user_id) do
     cond do
@@ -84,15 +119,16 @@ defmodule Bree.GitProviders.GitHub.App do
   end
 
   defp keep(body, user_id) do
-    secrets = %{
-      "private_key" => body["pem"],
-      "client_secret" => body["client_secret"],
-      "webhook_secret" => body["webhook_secret"]
-    }
+    secrets = %{"private_key" => body["pem"], "client_secret" => body["client_secret"]}
 
-    if Enum.any?(secrets, fn {_, v} -> not (is_binary(v) and v != "") end) do
-      {:error,
-       "GitHub's answer is missing the app's private key, client secret or webhook secret"}
+    # An app made without a webhook has no webhook secret, and every delivery is refused.
+    secrets =
+      if present?(body["webhook_secret"]),
+        do: Map.put(secrets, "webhook_secret", body["webhook_secret"]),
+        else: secrets
+
+    if not Enum.all?(Map.values(secrets), &present?/1) do
+      {:error, "GitHub's answer is missing the app's private key or client secret"}
     else
       Repo.system(fn ->
         Repo.transact(fn ->
@@ -124,6 +160,8 @@ defmodule Bree.GitProviders.GitHub.App do
       end)
     end
   end
+
+  defp present?(v), do: is_binary(v) and v != ""
 
   @doc "A short-lived JWT that authenticates as the app itself, signed with its private key."
   @spec jwt() :: {:ok, String.t()} | {:error, :not_configured}
@@ -184,7 +222,7 @@ defmodule Bree.GitProviders.GitHub.App do
           {:ok, Bree.Git.UserTokens.tokens()} | {:error, :expired | String.t()}
   def user_token(params) do
     with %GitApp{client_id: client_id} <- get() || {:error, "this install has no GitHub App"},
-         {:ok, secret} <- InstanceSecrets.reveal(secret_name("client_secret")) do
+         {:ok, secret} <- client_secret() do
       req()
       |> Req.post(
         url: web_url() <> "/login/oauth/access_token",
@@ -302,6 +340,7 @@ defmodule Bree.GitProviders.GitHub.App do
   defp message(_), do: "no message"
 
   @spec webhook_secret() :: {:ok, binary} | {:error, :not_found | :undecryptable}
+  def client_secret, do: InstanceSecrets.reveal(secret_name("client_secret"))
   def webhook_secret, do: InstanceSecrets.reveal(secret_name("webhook_secret"))
 
   defp secret_name(name), do: "git.github.#{host()}.#{name}"

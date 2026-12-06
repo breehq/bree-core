@@ -81,17 +81,6 @@ if url = System.get_env("BREE_WEBHOOK_URL"), do: config(:bree, :webhook_url, url
 if seconds = System.get_env("BREE_EVICTION_WAIT_SECONDS"),
   do: config(:bree, Bree.Agents.Server, eviction_wait_ms: String.to_integer(seconds) * 1000)
 
-# Sign in with GitHub (ADR 0011): the install's GitHub App or OAuth app.
-if client_id = System.get_env("BREE_GITHUB_CLIENT_ID") do
-  config :bree, Bree.Auth.Providers.GitHub,
-    client_id: client_id,
-    client_secret_file:
-      System.get_env("BREE_GITHUB_CLIENT_SECRET_FILE") ||
-        raise("BREE_GITHUB_CLIENT_SECRET_FILE is required with BREE_GITHUB_CLIENT_ID"),
-    web_url: System.get_env("BREE_GITHUB_WEB_URL"),
-    api_url: System.get_env("BREE_GITHUB_API_URL")
-end
-
 # The core's client for Substrate's control API. In dev and test the defaults are the
 # identity `bin/dev core` writes to the home repo's .dev/, with the core cloned at <home>/core.
 substrate_env = fn var, dev_default ->

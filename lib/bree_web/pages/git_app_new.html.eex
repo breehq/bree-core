@@ -2,10 +2,14 @@
 <p class="lead">GitHub will create a private app<%= if @owner do %> owned by <strong><%= @owner %></strong><% else %> owned by your GitHub account<% end %>, then send you back here.</p>
 <dl>
   <dt>Name</dt><dd><%= @manifest.name %></dd>
-  <dt>Webhooks</dt><dd><%= @manifest.hook_attributes.url %></dd>
+  <dt>Webhooks</dt><dd><%= if hook = @manifest[:hook_attributes] do %><%= hook.url %><% else %>none: GitHub can't reach this address<% end %></dd>
   <dt>Permissions</dt><dd><%= @permissions %></dd>
 </dl>
+<%= if @bootstrap do %>
+<div class="note">After it's created, you'll sign in with it. Install it on repositories later, with bree git connect github.</div>
+<% else %>
 <div class="note">After it's created, install it on the repositories Bree should work in.</div>
+<% end %>
 <form method="post" action="<%= @action %>">
   <input type="hidden" name="manifest" value="<%= @manifest_json %>">
   <button class="primary" type="submit">Create on GitHub</button>

@@ -30,8 +30,6 @@ config :bree, Bree.Secrets.Keyring,
   key_file: Path.expand("../test/support/install-key", __DIR__)
 
 config :bree, Bree.Auth.Providers.GitHub,
-  client_id: "test-client",
-  client_secret_file: Path.expand("../test/support/github-client-secret", __DIR__),
   req_options: [plug: {Req.Test, Bree.Auth.Providers.GitHub}]
 
 config :bree, Bree.Tools, tools: [Bree.Tools.Whoami, Bree.TestTools.FrontOnly]

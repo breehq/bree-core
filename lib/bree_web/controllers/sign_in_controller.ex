@@ -17,9 +17,14 @@ defmodule BreeWeb.SignInController do
   end
 
   def new(conn, _params) do
+    providers = Provider.enabled()
+
     Pages.render(conn, :sign_in, "Sign in", %{
-      providers: Provider.enabled(),
+      providers: providers,
       device: pending_device(conn) && pending_device(conn).client_label,
+      create_github_app:
+        not Enum.any?(providers, &(&1.id() == "github")) and
+          BreeWeb.GitAppController.setting_up?(conn),
       error: nil
     })
   end

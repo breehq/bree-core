@@ -104,6 +104,106 @@ defmodule BreeWeb.GitAppFlowTest do
     assert html_response(get(signed_in(other), "/git/github/app/new"), 403) =~ "Not allowed"
   end
 
+  test "on a fresh install, the setup code's sign-up creates the app and signs in with it" do
+    code = Bree.Auth.SetupCodes.issue()
+
+    device =
+      build_conn()
+      |> post("/api/v0/auth/device", %{client_label: "bree on laptop", setup_code: code})
+      |> json_response(200)
+
+    conn = get(build_conn(), "/device", %{code: device["user_code"]}) |> get("/device")
+    assert redirected_to(conn) == "/signin"
+    html = conn |> get("/signin") |> html_response(200)
+    assert html =~ "Create the GitHub App"
+    refute html =~ "Continue with GitHub"
+
+    {conn, html, state} = start(conn, %{owner: ""})
+    assert html =~ "https://github.com/settings/apps/new?state="
+    assert html =~ "you'll sign in with it"
+    assert html =~ "Bree www.example.com"
+
+    stub_conversion()
+    conn = get(conn, "/git/github/app/created", %{code: "c0de", state: state})
+    assert redirected_to(conn) == "/auth/github"
+    assert %GitApp{slug: "bree-dev", created_by_id: nil} = App.get()
+
+    conn = get(conn, "/auth/github")
+    location = redirected_to(conn)
+    assert location =~ "client_id=Iv1.abc"
+    query = location |> URI.parse() |> Map.get(:query) |> URI.decode_query()
+
+    Req.Test.stub(Bree.Auth.Providers.GitHub, fn conn ->
+      case conn.request_path do
+        "/login/oauth/access_token" ->
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+          assert %{"client_id" => "Iv1.abc", "client_secret" => "cs"} = URI.decode_query(body)
+          Req.Test.json(conn, %{access_token: "ghu_test"})
+
+        "/user" ->
+          Req.Test.json(conn, %{id: 1, login: "ada", name: "Ada"})
+
+        "/user/emails" ->
+          Req.Test.json(conn, [%{email: "ada@acme.test", verified: true}])
+      end
+    end)
+
+    conn = get(conn, "/auth/github/callback", %{code: "c", state: query["state"]})
+    assert redirected_to(conn) == "/device"
+    html = conn |> get("/device") |> html_response(200)
+    csrf = Regex.run(~r/name="_csrf_token" value="([^"]+)"/, html) |> List.last()
+    conn = post(conn, "/device/approve", %{"_csrf_token" => csrf})
+    assert html_response(conn, 200) =~ "You&#39;re signed in"
+
+    ada = Repo.system(fn -> Repo.get_by!(User, name: "Ada") end)
+    assert Bree.People.instance_admin?(ada)
+  end
+
+  test "without a setup code, a stranger can't create the app" do
+    device =
+      build_conn() |> post("/api/v0/auth/device", %{client_label: "x"}) |> json_response(200)
+
+    conn = get(build_conn(), "/device", %{code: device["user_code"]}) |> get("/device")
+    html = conn |> get("/signin") |> html_response(200)
+    refute html =~ "Create the GitHub App"
+    assert html =~ "no way to sign in yet"
+    assert conn |> get("/git/github/app/new") |> html_response(401) =~ "Sign in first"
+  end
+
+  test "an install GitHub can't reach gets an app without webhooks", %{admin: admin} do
+    Application.put_env(:bree, :webhook_url, "http://localhost:8480")
+    {conn, html, state} = start(signed_in(admin))
+    assert html =~ "none: GitHub can't reach this address"
+    refute html =~ "hook_attributes"
+
+    Req.Test.stub(App, fn conn ->
+      conn
+      |> Plug.Conn.put_status(201)
+      |> Req.Test.json(%{
+        id: 42,
+        slug: "bree-local",
+        name: "Bree local",
+        client_id: "Iv1.abc",
+        client_secret: "cs",
+        pem: "test-private-key",
+        owner: %{login: "someone"},
+        html_url: "https://github.com/apps/bree-local"
+      })
+    end)
+
+    conn = get(conn, "/git/github/app/created", %{code: "c0de", state: state})
+    assert html_response(conn, 200) =~ "Created Bree local"
+    assert {:error, :not_found} = App.webhook_secret()
+  end
+
+  test "only public addresses get a webhook" do
+    for url <- ~w(https://hooks.acme.com http://203.0.113.9), do: assert(App.public?(url))
+
+    for url <-
+          ~w(http://localhost:8480 http://127.0.0.1 http://10.1.2.3 http://192.168.1.5 http://172.20.0.1 http://[::1]:80 http://bree.local http://x.internal),
+        do: refute(App.public?(url))
+  end
+
   test "names and owners are checked", %{admin: admin} do
     assert html_response(get(signed_in(admin), "/git/github/app/new", %{owner: "a/b"}), 400) =~
              "Invalid owner"

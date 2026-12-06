@@ -44,6 +44,28 @@ defmodule Bree.Fixtures do
     end)
   end
 
+  @doc "The install's GitHub App (client id `Iv1.test`, client secret `cs-test`)."
+  def github_app!(created_by_id \\ nil) do
+    app =
+      Repo.system(fn ->
+        Repo.get_by(Bree.GitApp, provider: "github") ||
+          Repo.insert!(%Bree.GitApp{
+            provider: "github",
+            host: "github.com",
+            app_id: "42",
+            slug: "bree-test",
+            name: "Bree test",
+            client_id: "Iv1.test",
+            owner: "acme",
+            html_url: "https://github.com/apps/bree-test",
+            created_by_id: created_by_id
+          })
+      end)
+
+    :ok = Bree.InstanceSecrets.put("git.github.github.com.client_secret", "cs-test", nil)
+    app
+  end
+
   @doc """
   The install's GitHub App, a connection of `org` to the `acme` account and its
   repository `acme/api` (id 555), connected by `owner`. Returns the repository.
@@ -51,20 +73,7 @@ defmodule Bree.Fixtures do
   def github!(org, owner) do
     alias Bree.Git.{Connection, Repository}
 
-    Repo.system(fn ->
-      Repo.get_by(Bree.GitApp, provider: "github") ||
-        Repo.insert!(%Bree.GitApp{
-          provider: "github",
-          host: "github.com",
-          app_id: "42",
-          slug: "bree-test",
-          name: "Bree test",
-          client_id: "Iv1.test",
-          owner: "acme",
-          html_url: "https://github.com/apps/bree-test",
-          created_by_id: owner.user_id
-        })
-    end)
+    github_app!(owner.user_id)
 
     pem = JOSE.JWK.generate_key({:rsa, 2048}) |> JOSE.JWK.to_pem() |> elem(1)
     Bree.InstanceSecrets.put("git.github.github.com.private_key", pem, nil)
