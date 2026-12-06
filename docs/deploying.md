@@ -10,6 +10,13 @@ There's no manifest in this repository; these are the settings one needs.
 - **Each node is an instance,** with a heartbeat in Postgres. Coordinators
   (an agent's, a Slack thread's, a build's) run on the node that holds their
   claim, and a claim is taken over once its node's heartbeat is 15 seconds old.
+- **A node that can't reach Postgres keeps serving.** Its instance lapses,
+  and what it owned stops and is taken by other nodes; its HTTP listeners
+  stay up and answer 503 with `Retry-After` within about a second, and answer
+  normally again once the database does. It claims again, as a new instance,
+  without restarting. A node that starts before the database answers does
+  the same: it listens, answers 503, and isn't ready until it has checked
+  that Postgres enforces organization isolation.
 - **On SIGTERM the node drains** (`Bree.Drain`), before anything else stops:
   1. it stops being ready (`/readyz` answers 503);
   2. it waits 10 seconds for traffic to stop reaching it (`endpoints_ms`);
@@ -31,7 +38,7 @@ There's no manifest in this repository; these are the settings one needs.
 | Replicas | 2 or more, spread across nodes | A draining node needs somewhere to hand its work, and credentials, tools and git need a ready node at every moment |
 | Update strategy | `RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1` | A new node is ready before an old one drains |
 | PodDisruptionBudget | `maxUnavailable: 1` | Node maintenance drains one core node at a time |
-| `readinessProbe` | `GET /readyz` on the API port, every few seconds | False as soon as the node drains, or its instance is no longer live |
+| `readinessProbe` | `GET /readyz` on the API port, every few seconds | False until the node has checked the database once, and as soon as it drains. It stays true while the database is unreachable: every node would fail at once, and a 503 from the core is retried where a refused connection isn't |
 | `livenessProbe` | `GET /livez` on the API port | Answers while the node serves HTTP |
 | `terminationGracePeriodSeconds` | 1500 | Above the drain's own limit (`grace_ms`, 20 minutes), which covers handing off under load and the few things that must finish where they are |
 | `preStop` | none needed | The drain waits for traffic to move itself. A hook only delays SIGTERM, and its time counts against the grace period |

@@ -113,11 +113,15 @@ defmodule Bree.Agents.Server do
       [{pid, _}] -> pid
       [] -> nil
     end
+  rescue
+    # Nothing is owned here while the node has no instance.
+    ArgumentError -> nil
   end
 
   defp topic(agent_id), do: "agent-server:" <> agent_id
 
-  # `:elsewhere` when a live instance other than this one owns the agent.
+  # `:elsewhere` when a live instance other than this one owns the agent, or
+  # this node has none.
   defp ensure_started(%{id: agent_id, org_id: org_id}) do
     case DynamicSupervisor.start_child(@supervisor, {__MODULE__, {org_id, agent_id}}) do
       {:ok, pid} -> {:ok, pid}
@@ -125,6 +129,8 @@ defmodule Bree.Agents.Server do
       :ignore -> :elsewhere
       {:error, reason} -> {:error, reason}
     end
+  catch
+    :exit, {:noproc, _} -> :elsewhere
   end
 
   ## Server

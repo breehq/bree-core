@@ -12,8 +12,12 @@ defmodule Bree.TestCluster do
   @doc """
   Starts distribution here and a peer clustered with this node. Returns
   `{peer, node}`. `env` is merged into the peer's configuration.
+
+  With `app: true` the peer runs the application's whole supervision tree,
+  serving HTTP on the ports its configuration names, and `postgres:` is merged into its
+  database's configuration.
   """
-  def start(env \\ []) do
+  def start(env \\ [], opts \\ []) do
     extra = env
 
     unless Node.alive?(),
@@ -43,7 +47,10 @@ defmodule Bree.TestCluster do
       |> Application.get_all_env()
       |> Keyword.update!(
         Bree.Repo.Postgres,
-        &(&1 |> Keyword.delete(:pool) |> Keyword.put(:pool_size, 5))
+        &(&1
+          |> Keyword.delete(:pool)
+          |> Keyword.put(:pool_size, 5)
+          |> Keyword.merge(opts[:postgres] || []))
       )
       |> Keyword.merge([
         {Bree.Runner, [impl: Bree.TestCluster.Runner]},
@@ -56,7 +63,8 @@ defmodule Bree.TestCluster do
       |> Keyword.merge(extra)
 
     {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
-    :ok = :peer.call(peer, __MODULE__, :boot, [env], 30_000)
+    boot = if opts[:app], do: :boot_app, else: :boot
+    :ok = :peer.call(peer, __MODULE__, boot, [env], 30_000)
     true = Node.connect(node)
     {:ok, info} = :net_kernel.node_info(node)
     {:net_address, _, _, protocol, _} = info[:address]
@@ -116,6 +124,35 @@ defmodule Bree.TestCluster do
     :ok
   end
 
+  @doc false
+  def boot_app(env) do
+    # As deployed, Oban starts without asking the database anything.
+    env =
+      Keyword.update!(
+        env,
+        Oban,
+        &Keyword.merge(&1, testing: :disabled, queues: false, plugins: false)
+      )
+
+    Application.put_all_env(
+      bree: env,
+      logger: [level: :critical],
+      phoenix: [json_library: Jason, plug_init_mode: :runtime]
+    )
+
+    # Not as an application: Mox's server has one name in the whole cluster,
+    # and belongs to the test's node.
+    :ok = Application.load(:bree)
+
+    for app <- Application.spec(:bree, :applications),
+        app != :mox,
+        do: {:ok, _} = Application.ensure_all_started(app)
+
+    {:ok, pid} = Bree.Application.start(:normal, [])
+    Process.unlink(pid)
+    :ok
+  end
+
   @doc "Runs on the peer: starts a conversation there, so its front agent is the peer's."
   def create_conversation(org, principal) do
     Bree.Repo.put_org(org.id)
@@ -127,12 +164,7 @@ defmodule Bree.TestCluster do
   def slack_event(body), do: Bree.Slack.Events.receive(body)
 
   @doc "Runs on the peer: this node's instance id, and its server for the agent, if any."
-  def state(agent_id) do
-    {Bree.Instance.id(), Bree.Agents.Server.whereis(agent_id)}
-  rescue
-    # Between incarnations nothing that owns agents is running.
-    ArgumentError -> {Bree.Instance.id(), nil}
-  end
+  def state(agent_id), do: {Bree.Instance.id(), Bree.Agents.Server.whereis(agent_id)}
 
   @doc "Runs on the peer: tells the agent's server here, if there is one, to look for work."
   def poke(agent_id) do

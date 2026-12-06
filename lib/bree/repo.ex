@@ -42,6 +42,14 @@ defmodule Bree.Repo do
   @spec scope() :: scope | nil
   def scope, do: Process.get(@scope)
 
+  @unavailable ~w(admin_shutdown crash_shutdown cannot_connect_now too_many_connections
+    read_only_sql_transaction)a
+
+  @doc "Whether the error says the database couldn't be asked, not that what was asked is wrong."
+  def unavailable?(%DBConnection.ConnectionError{}), do: true
+  def unavailable?(%Postgrex.Error{postgres: %{code: code}}), do: code in @unavailable
+  def unavailable?(_), do: false
+
   defp with_scope(scope, fun) do
     case Process.get(@tx_scope) do
       nil ->

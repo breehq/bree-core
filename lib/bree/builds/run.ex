@@ -28,10 +28,15 @@ defmodule Bree.Builds.Run do
   @wake_deadline_ms 120_000
   @warm_timeout_s 1800
 
+  @doc "Starts the build's run here. A node without an instance leaves it to the sweep."
   def start(org, build, opts \\ []) do
     Task.Supervisor.start_child(Bree.Builds.Supervisor, fn -> run(org, build, opts) end,
       restart: :temporary
     )
+  catch
+    :exit, {:noproc, _} ->
+      Logger.warning("build #{build.id} waits for a node to run it", build_id: build.id)
+      {:ok, nil}
   end
 
   @doc """
@@ -65,6 +70,8 @@ defmodule Bree.Builds.Run do
       [{pid, _}] -> Process.exit(pid, :kill)
       [] -> :ok
     end
+  rescue
+    ArgumentError -> :ok
   end
 
   @doc false

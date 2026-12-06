@@ -57,8 +57,8 @@ defmodule Bree.ClusterTest do
     %{org: org, ada: ada, scope: scope}
   end
 
-  defp cluster(ctx, env \\ []) do
-    {peer, node} = TestCluster.start(env)
+  defp cluster(ctx, env \\ [], opts \\ []) do
+    {peer, node} = TestCluster.start(env, opts)
     os_pid = to_string(:peer.call(peer, :os, :getpid, []))
 
     # The peer stops with the test. Its instance's row goes once it has, or it would write another.
@@ -87,6 +87,7 @@ defmodule Bree.ClusterTest do
     Postgrex.query!(conn, "SELECT set_config('bree.system', 'on', false)", [])
     Postgrex.query!(conn, "DELETE FROM organizations WHERE slug = $1", [@slug])
     Postgrex.query!(conn, "DELETE FROM slack_apps WHERE app_id = 'A-CLUSTER'", [])
+    Postgrex.query!(conn, "DELETE FROM instance_secrets WHERE name LIKE 'slack.%'", [])
 
     Postgrex.query!(
       conn,
@@ -291,5 +292,113 @@ defmodule Bree.ClusterTest do
 
     assert streamed =~ ~r/^Thinking\.\n\nsteered: From Grace/
     wait_until(fn -> not Agents.busy?(front.id) end)
+  end
+
+  describe "a node serving requests, its database behind a proxy" do
+    setup do
+      proxy = start_supervised!({Bree.TestProxy, Bree.Repo.Postgres.config()[:port]})
+      [api, webhooks] = free_ports(2)
+      Bree.InstanceSecrets.put("slack.signing_secret", "signing-secret", nil)
+
+      env = [
+        {BreeWeb.Endpoint,
+         Keyword.merge(Application.get_env(:bree, BreeWeb.Endpoint),
+           http: [ip: {127, 0, 0, 1}, port: api],
+           server: true
+         )},
+        {BreeWeb.Webhooks, [server: true, ip: {127, 0, 0, 1}, port: webhooks]},
+        {Bree.Owning, [retry_ms: 100]}
+      ]
+
+      postgres = [
+        hostname: "127.0.0.1",
+        port: Bree.TestProxy.port(proxy),
+        backoff_min: 50,
+        backoff_max: 200,
+        queue_target: 200,
+        queue_interval: 200
+      ]
+
+      %{
+        proxy: proxy,
+        boot: fn ctx -> cluster(ctx, env, app: true, postgres: postgres) end,
+        api: "http://127.0.0.1:#{api}",
+        webhooks: "http://127.0.0.1:#{webhooks}"
+      }
+    end
+
+    defp free_ports(n) do
+      sockets = for _ <- 1..n, do: elem(:gen_tcp.listen(0, ip: {127, 0, 0, 1}), 1)
+      ports = for socket <- sockets, do: elem(:inet.port(socket), 1)
+      Enum.each(sockets, &:gen_tcp.close/1)
+      ports
+    end
+
+    # Each asks the database something before it answers.
+    defp api_status(ctx) do
+      Req.get!(ctx.api <> "/api/v0/me", auth: {:bearer, "bree_at_unknown"}, retry: false).status
+    end
+
+    defp webhook_status(ctx) do
+      Req.post!(ctx.webhooks <> "/webhooks/slack/events", body: "{}", retry: false).status
+    end
+
+    defp probe(ctx, path), do: Req.get!(ctx.api <> path, retry: false).status
+
+    test "goes on serving when the database goes away, owns nothing meanwhile, and owns again when it's back",
+         ctx do
+      ctx = ctx.boot.(ctx)
+      conv = :peer.call(ctx.peer, TestCluster, :create_conversation, [ctx.org, ctx.ada], 30_000)
+      front = conv.front_agent
+      wait_until(fn -> Claims.owner_node("agent", front.id) == ctx.node end)
+      {first, server} = :peer.call(ctx.peer, TestCluster, :state, [front.id])
+      assert is_pid(server)
+      assert api_status(ctx) == 401
+      assert webhook_status(ctx) == 401
+      assert probe(ctx, "/readyz") == 200
+
+      Bree.TestProxy.cut(ctx.proxy)
+
+      # What the node owned stops with its instance.
+      wait_until(fn -> not :peer.call(ctx.peer, Bree.Instance, :live?, []) end, 1_000)
+      wait_until(fn -> :peer.call(ctx.peer, TestCluster, :state, [front.id]) == {first, nil} end)
+      wait_until(fn -> Claims.owner_node("agent", front.id) == nil end)
+
+      # It still answers: at once, and with a status a client retries.
+      {took, status} = :timer.tc(fn -> api_status(ctx) end, :millisecond)
+      assert status == 503
+      assert took < 2_000
+      assert webhook_status(ctx) == 503
+      assert probe(ctx, "/livez") == 200
+      assert probe(ctx, "/readyz") == 200
+
+      Bree.TestProxy.restore(ctx.proxy)
+
+      wait_until(fn -> api_status(ctx) == 401 end)
+      assert webhook_status(ctx) == 401
+      wait_until(fn -> :peer.call(ctx.peer, Bree.Instance, :id, []) != first end)
+
+      # The same VM owns again.
+      again = :peer.call(ctx.peer, TestCluster, :create_conversation, [ctx.org, ctx.ada], 30_000)
+      wait_until(fn -> Claims.owner_node("agent", again.front_agent.id) == ctx.node end)
+    end
+
+    test "starts and answers while the database doesn't, and is ready once it does", ctx do
+      Bree.TestProxy.hold(ctx.proxy)
+      ctx = ctx.boot.(ctx)
+
+      assert probe(ctx, "/livez") == 200
+      assert probe(ctx, "/readyz") == 503
+      assert api_status(ctx) == 503
+      assert webhook_status(ctx) == 503
+      refute :peer.call(ctx.peer, Bree.Instance, :live?, [])
+
+      Bree.TestProxy.restore(ctx.proxy)
+
+      wait_until(fn -> probe(ctx, "/readyz") == 200 end)
+      wait_until(fn -> :peer.call(ctx.peer, Bree.Instance, :live?, []) end)
+      assert api_status(ctx) == 401
+      assert webhook_status(ctx) == 401
+    end
   end
 end

@@ -6,4 +6,9 @@ Mox.defmock(Bree.TokenReviewMock, for: Bree.Kube.TokenReview)
 # Tests tagged `dist_tls: :only` need a VM distributing over TLS: bin/test-dist-tls.
 tls_only = if Bree.TestCluster.tls?(), do: [], else: [dist_tls: :only]
 ExUnit.start(exclude: [:substrate | tls_only])
+
+# What the node owns starts once the database has answered.
+Enum.find(1..600, fn _ -> Bree.Instance.live?() or (Process.sleep(50) && false) end) ||
+  raise "this node's instance never started"
+
 Ecto.Adapters.SQL.Sandbox.mode(Bree.Repo.Postgres, :manual)

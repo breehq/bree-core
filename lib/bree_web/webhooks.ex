@@ -12,8 +12,19 @@ defmodule BreeWeb.Webhooks do
   @max_body 25 * 1024 * 1024
   @max_slack_body 1024 * 1024
 
+  plug :available
   plug :match
   plug :dispatch
+
+  def call(conn, opts) do
+    super(conn, opts)
+  rescue
+    error -> BreeWeb.Unavailable.answer(conn, error, __STACKTRACE__)
+  end
+
+  defp available(conn, _opts) do
+    if Bree.Owning.verified?(), do: conn, else: conn |> send_resp(503, "") |> halt()
+  end
 
   # Slack wants an answer within 3 seconds: messages are recorded, then handled.
   post "/webhooks/slack/events" do

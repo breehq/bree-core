@@ -1,18 +1,11 @@
 defmodule Bree.Repo.Guard do
   @moduledoc """
-  Refuses to start the core unless Postgres can enforce organization isolation
-  (ADR 0009): the core's role must be subject to row-level security, and every
-  table with an `org_id` must have it enabled and forced.
+  Whether Postgres can enforce organization isolation (ADR 0009): the core's
+  role must be subject to row-level security, and every table with an
+  `org_id` must have it enabled and forced. `check!/0` raises when it can't.
   """
 
   alias Bree.Repo.Postgres, as: Pg
-
-  def child_spec(_), do: %{id: __MODULE__, start: {__MODULE__, :start_link, []}}
-
-  def start_link do
-    check!()
-    :ignore
-  end
 
   def check! do
     %{rows: [[user, super?, bypass?]]} =

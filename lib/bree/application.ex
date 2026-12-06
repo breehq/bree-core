@@ -10,38 +10,33 @@ defmodule Bree.Application do
     Logger.add_handlers(:bree)
     Bree.Jobs.attach()
 
-    # Everything after Bree.Instance runs only while this node's instance is
-    # live, and stops with it (ADR 0028). Bree.Drain is last, so it's stopped
-    # first, while the rest still runs.
-    owning =
+    # What the node owns through its instance stops with it (ADR 0028), under
+    # Bree.Owning. Everything else serves requests whether or not it's running.
+    owning = [
+      Bree.Instance,
+      Bree.Claims.Janitor,
+      Bree.Auth.SetupCodes,
+      Bree.Agents.Supervisor,
+      {Task.Supervisor, name: Bree.Builds.Supervisor},
+      {Registry, keys: :unique, name: Bree.Builds.Runs},
+      {Registry, keys: :unique, name: Bree.Builds.Warming},
+      Bree.Slack.Supervisor
+    ]
+
+    # Bree.Drain is last, so it's stopped first, while the rest still runs.
+    children =
       [
-        Bree.Instance,
-        Bree.Claims.Janitor,
+        BreeWeb.Telemetry,
+        Bree.Repo.Postgres,
+        {DNSCluster, query: Application.get_env(:bree, :cluster_query) || :ignore},
+        {Bree.ClusterPeers, Application.get_env(:bree, :cluster_nodes, [])},
+        {Phoenix.PubSub, name: Bree.PubSub},
+        Bree.Substrate,
+        Bree.ActorAuth,
         {Oban, Application.fetch_env!(:bree, Oban)},
-        Bree.Auth.SetupCodes,
-        Bree.Agents.Supervisor,
-        {Task.Supervisor, name: Bree.Builds.Supervisor},
-        {Registry, keys: :unique, name: Bree.Builds.Runs},
-        {Registry, keys: :unique, name: Bree.Builds.Warming},
-        Bree.Slack.Supervisor,
+        {Bree.Owning, owning},
         BreeWeb.Endpoint
       ] ++ webhook_listener() ++ [Bree.Drain]
-
-    children = [
-      BreeWeb.Telemetry,
-      Bree.Repo.Postgres,
-      Bree.Repo.Guard,
-      {DNSCluster, query: Application.get_env(:bree, :cluster_query) || :ignore},
-      {Bree.ClusterPeers, Application.get_env(:bree, :cluster_nodes, [])},
-      {Phoenix.PubSub, name: Bree.PubSub},
-      Bree.Substrate,
-      Bree.ActorAuth,
-      %{
-        id: :owning,
-        type: :supervisor,
-        start: {Supervisor, :start_link, [owning, [strategy: :rest_for_one]]}
-      }
-    ]
 
     # See https://elixir.hexdocs.pm/Supervisor.html
     # for other strategies and supported options

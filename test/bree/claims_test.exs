@@ -122,7 +122,6 @@ defmodule Bree.ClaimsTest do
 
     test "claims nothing, and isn't ready for traffic", %{org: org} do
       assert :taken = Claims.acquire("agent", "a3", org.id)
-      refute Instance.ready?()
       conn = Plug.Test.conn(:get, "/readyz") |> BreeWeb.Endpoint.call([])
       assert conn.status == 503
       assert (Plug.Test.conn(:get, "/livez") |> BreeWeb.Endpoint.call([])).status == 200

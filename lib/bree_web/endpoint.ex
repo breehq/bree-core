@@ -34,5 +34,11 @@ defmodule BreeWeb.Endpoint do
   plug Plug.MethodOverride
   plug Plug.Head
   plug Plug.Session, @session_options
-  plug BreeWeb.Router
+  plug :route
+
+  defp route(conn, _opts) do
+    BreeWeb.Router.call(conn, [])
+  rescue
+    error -> BreeWeb.Unavailable.answer(conn, error, __STACKTRACE__)
+  end
 end

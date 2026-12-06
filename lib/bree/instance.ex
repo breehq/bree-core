@@ -8,7 +8,9 @@ defmodule Bree.Instance do
   A node that hasn't managed a heartbeat for most of the lease, by its own
   clock, or that finds its row lapsed, stops this process, and with it
   everything started after it: what it owned may be owned elsewhere by now.
-  It starts again as a new incarnation.
+  It starts again as a new incarnation, once the database answers
+  (`Bree.Owning`). Until one has started, the node has no instance, and
+  claims nothing.
 
   The heartbeat has a connection of its own, so a busy pool can't starve it.
 
@@ -18,8 +20,13 @@ defmodule Bree.Instance do
   use GenServer
   require Logger
 
-  @doc "This node's instance id."
-  def id, do: :persistent_term.get(__MODULE__)
+  @none "00000000-0000-0000-0000-000000000000"
+
+  @doc "This node's instance id: its last incarnation's, or one no instance has before the first."
+  def id, do: :persistent_term.get(__MODULE__, @none)
+
+  @doc "Whether this node has an instance running: only then does it own anything."
+  def live?, do: Process.whereis(__MODULE__) != nil
 
   @doc "How long after its last heartbeat an instance counts as live, in seconds."
   def lease_s, do: config(:lease_ms) / 1000
@@ -27,11 +34,16 @@ defmodule Bree.Instance do
   @doc "Whether this node's instance is draining."
   def draining?, do: :persistent_term.get({__MODULE__, :draining}, false)
 
-  @doc "Whether this node should be sent traffic: its instance is live, and not draining."
-  def ready?, do: Process.whereis(__MODULE__) != nil and not draining?()
+  @doc "Marks the node draining, for good: its instance, and any it starts later."
+  def drain do
+    :persistent_term.put({__MODULE__, :draining}, true)
+    drain(__MODULE__)
+  catch
+    :exit, _ -> :ok
+  end
 
-  @doc "Marks the instance draining, for good."
-  def drain(server \\ __MODULE__), do: GenServer.call(server, :drain)
+  @doc false
+  def drain(server), do: GenServer.call(server, :drain)
 
   @doc """
   The live instances a coordinator can be handed to, the newest version first:
@@ -65,31 +77,33 @@ defmodule Bree.Instance do
     Process.flag(:trap_exit, true)
     {:ok, conn} = connect()
     id = UUIDv7.generate()
+    own? = opts[:name] == nil
 
-    Postgrex.query!(
-      conn,
-      """
-      INSERT INTO core_instances (id, node, version, started_at, heartbeat_at)
-      VALUES ($1, $2, $3, now(), now())
-      """,
-      [Ecto.UUID.dump!(id), Atom.to_string(node()), version()]
-    )
-
-    Postgrex.query!(
-      conn,
-      "DELETE FROM core_instances WHERE heartbeat_at < now() - interval '1 day'",
-      []
-    )
-
-    # Only the node's own instance is the one claims are made for.
-    unless opts[:name] do
-      :persistent_term.put(__MODULE__, id)
-      :persistent_term.put({__MODULE__, :draining}, false)
+    with {:ok, _} <-
+           query(
+             conn,
+             """
+             INSERT INTO core_instances (id, node, version, started_at, heartbeat_at, draining)
+             VALUES ($1, $2, $3, now(), now(), $4)
+             """,
+             [Ecto.UUID.dump!(id), Atom.to_string(node()), version(), own? and draining?()]
+           ),
+         {:ok, _} <-
+           query(
+             conn,
+             "DELETE FROM core_instances WHERE heartbeat_at < now() - interval '1 day'",
+             []
+           ) do
+      # Only the node's own instance is the one claims are made for.
+      if own?, do: :persistent_term.put(__MODULE__, id)
+      Logger.info("core instance started", instance: id)
+      Process.send_after(self(), :beat, config(:heartbeat_ms))
+      {:ok, %{id: id, conn: conn, beat_at: now_ms(), own?: own?}}
+    else
+      {:error, e} ->
+        GenServer.stop(conn)
+        {:stop, {:shutdown, e}}
     end
-
-    Logger.info("core instance started", instance: id)
-    Process.send_after(self(), :beat, config(:heartbeat_ms))
-    {:ok, %{id: id, conn: conn, beat_at: now_ms(), own?: opts[:name] == nil}}
   end
 
   @impl true
@@ -109,13 +123,13 @@ defmodule Bree.Instance do
   end
 
   def handle_call(:drain, _from, state) do
-    if state.own?, do: :persistent_term.put({__MODULE__, :draining}, true)
+    case query(state.conn, "UPDATE core_instances SET draining = true WHERE id = $1", [
+           Ecto.UUID.dump!(state.id)
+         ]) do
+      {:ok, _} -> Logger.info("core instance draining", instance: state.id)
+      {:error, e} -> Logger.error("marking the instance draining failed: #{Exception.message(e)}")
+    end
 
-    Postgrex.query!(state.conn, "UPDATE core_instances SET draining = true WHERE id = $1", [
-      Ecto.UUID.dump!(state.id)
-    ])
-
-    Logger.info("core instance draining", instance: state.id)
     {:reply, :ok, state}
   end
 
@@ -148,26 +162,24 @@ defmodule Bree.Instance do
 
   @impl true
   def terminate(_reason, state) do
-    Postgrex.query(state.conn, "DELETE FROM core_instances WHERE id = $1", [
-      Ecto.UUID.dump!(state.id)
-    ])
-  catch
-    _, _ -> :ok
+    query(state.conn, "DELETE FROM core_instances WHERE id = $1", [Ecto.UUID.dump!(state.id)])
   end
 
   defp beat(state) do
-    case Postgrex.query(
-           state.conn,
-           """
-           UPDATE core_instances SET heartbeat_at = now(), node = $3
-           WHERE id = $1 AND heartbeat_at > now() - make_interval(secs => $2)
-           """,
-           [Ecto.UUID.dump!(state.id), lease_s(), Atom.to_string(node())],
-           timeout: max(config(:heartbeat_ms), 1_000)
-         ) do
-      {:ok, %{num_rows: n}} -> {:ok, n}
-      {:error, e} -> {:error, e}
-    end
+    with {:ok, %{num_rows: n}} <-
+           query(
+             state.conn,
+             """
+             UPDATE core_instances SET heartbeat_at = now(), node = $3
+             WHERE id = $1 AND heartbeat_at > now() - make_interval(secs => $2)
+             """,
+             [Ecto.UUID.dump!(state.id), lease_s(), Atom.to_string(node())]
+           ),
+         do: {:ok, n}
+  end
+
+  defp query(conn, sql, params) do
+    Postgrex.query(conn, sql, params, timeout: max(config(:heartbeat_ms), 1_000))
   catch
     :exit, reason -> {:error, %RuntimeError{message: inspect(reason)}}
   end
@@ -183,10 +195,15 @@ defmodule Bree.Instance do
 
   defp connect do
     Bree.Repo.Postgres.config()
-    |> Keyword.take(
-      ~w(hostname port socket_dir username password database ssl ssl_opts parameters)a
+    |> Keyword.take(~w(hostname port socket_dir username password database ssl ssl_opts parameters
+        backoff_min backoff_max)a)
+    # A heartbeat that can't be sent fails soon, not when the lease is nearly over.
+    |> Keyword.merge(
+      pool_size: 1,
+      socket_options: [keepalive: true],
+      queue_target: 250,
+      queue_interval: 250
     )
-    |> Keyword.merge(pool_size: 1, socket_options: [keepalive: true])
     |> Postgrex.start_link()
   end
 

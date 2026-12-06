@@ -11,8 +11,13 @@ defmodule Bree.Jobs.Sweep do
     max_attempts: 1,
     unique: [period: :infinity, keys: [:what], states: [:available, :scheduled, :executing]]
 
+  # A node without an instance can't run what a sweep finds.
   @impl true
-  def perform(%Oban.Job{args: %{"what" => "builds"}}), do: Bree.Builds.sweep()
-  def perform(%Oban.Job{args: %{"what" => "runtimes"}}), do: Bree.Runtimes.sweep()
-  def perform(%Oban.Job{args: %{"what" => "slack"}}), do: Bree.Slack.Sweeper.sweep()
+  def perform(%Oban.Job{args: %{"what" => what}}) do
+    if Bree.Instance.live?(), do: sweep(what), else: :ok
+  end
+
+  defp sweep("builds"), do: Bree.Builds.sweep()
+  defp sweep("runtimes"), do: Bree.Runtimes.sweep()
+  defp sweep("slack"), do: Bree.Slack.Sweeper.sweep()
 end

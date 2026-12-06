@@ -4,7 +4,8 @@ config :bree,
   ecto_repos: [Bree.Repo.Postgres],
   generators: [timestamp_type: :utc_datetime, binary_id: true]
 
-config :bree, Bree.Repo.Postgres, priv: "priv/repo"
+# A connection lost is tried again within seconds of the database coming back.
+config :bree, Bree.Repo.Postgres, priv: "priv/repo", backoff_max: 5_000
 
 config :bree, BreeWeb.Endpoint,
   url: [host: "localhost"],

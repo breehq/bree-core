@@ -50,7 +50,8 @@ defmodule Bree.Slack.ThreadServer do
     end)
   end
 
-  # `:elsewhere` when a live instance other than this one owns the thread.
+  # `:elsewhere` when a live instance other than this one owns the thread, or
+  # this node has none.
   defp ensure_started({_org, connection_id, channel, thread_ts} = key) do
     case DynamicSupervisor.start_child(@supervisor, {__MODULE__, key}) do
       {:ok, pid} -> {:ok, pid}
@@ -58,6 +59,8 @@ defmodule Bree.Slack.ThreadServer do
       :ignore -> :elsewhere
       {:error, e} -> {:error, {e, {connection_id, channel, thread_ts}}}
     end
+  catch
+    :exit, {:noproc, _} -> :elsewhere
   end
 
   defp topic({_org, connection_id, channel, thread_ts}),
