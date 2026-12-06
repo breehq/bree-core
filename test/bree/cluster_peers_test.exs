@@ -7,8 +7,7 @@ defmodule Bree.ClusterPeersTest do
   end
 
   test "connects to a named peer" do
-    unless Node.alive?(),
-      do: {:ok, _} = Node.start(:"bree-test-#{System.unique_integer([:positive])}@127.0.0.1")
+    :ok = Bree.TestCluster.distribute()
 
     {:ok, peer, peer_node} =
       :peer.start(%{

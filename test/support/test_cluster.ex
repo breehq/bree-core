@@ -10,6 +10,23 @@ defmodule Bree.TestCluster do
   """
 
   @doc """
+  Makes this VM a distributed node, starting epmd first: a CI runner or a
+  machine just booted has none running.
+  """
+  def distribute do
+    unless Node.alive?() do
+      epmd =
+        System.find_executable("epmd") ||
+          Path.join([:code.root_dir(), "erts-#{:erlang.system_info(:version)}", "bin", "epmd"])
+
+      {_, 0} = System.cmd(epmd, ["-daemon"])
+      {:ok, _} = Node.start(:"bree-test-#{System.unique_integer([:positive])}@127.0.0.1")
+    end
+
+    :ok
+  end
+
+  @doc """
   Starts distribution here and a peer clustered with this node. Returns
   `{peer, node}`. `env` is merged into the peer's configuration.
 
@@ -19,9 +36,7 @@ defmodule Bree.TestCluster do
   """
   def start(env \\ [], opts \\ []) do
     extra = env
-
-    unless Node.alive?(),
-      do: {:ok, _} = Node.start(:"bree-test-#{System.unique_integer([:positive])}@127.0.0.1")
+    distribute()
 
     args =
       Enum.flat_map(:code.get_path(), &[~c"-pa", &1]) ++
