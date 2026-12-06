@@ -4,6 +4,9 @@ defmodule Bree.TestCluster do
   own VM, instance and database connections, clustered with the test's node.
   It runs what owns agents, and reaches the test node's `Bree.FakeRunner`, so
   both nodes talk to the same sandboxes, as they would through the router.
+
+  The peer distributes as this VM was started to: over TLS under
+  `bin/test-dist-tls`, otherwise over plain TCP.
   """
 
   @doc """
@@ -18,7 +21,13 @@ defmodule Bree.TestCluster do
 
     args =
       Enum.flat_map(:code.get_path(), &[~c"-pa", &1]) ++
-        [~c"-setcookie", Atom.to_charlist(Node.get_cookie())]
+        [~c"-setcookie", Atom.to_charlist(Node.get_cookie())] ++
+        Enum.flat_map([:proto_dist, :ssl_dist_optfile], fn arg ->
+          case :init.get_argument(arg) do
+            {:ok, [[value]]} -> [~c"-#{arg}", value]
+            :error -> []
+          end
+        end)
 
     {:ok, peer, node} =
       :peer.start(%{
@@ -49,9 +58,18 @@ defmodule Bree.TestCluster do
     {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
     :ok = :peer.call(peer, __MODULE__, :boot, [env], 30_000)
     true = Node.connect(node)
+    {:ok, info} = :net_kernel.node_info(node)
+    {:net_address, _, _, protocol, _} = info[:address]
+
+    unless protocol == if(tls?(), do: :tls, else: :tcp),
+      do: raise("the peer is connected over #{protocol}")
+
     known_as(node())
     {peer, node}
   end
+
+  @doc "Whether this VM distributes over TLS."
+  def tls?, do: :init.get_argument(:proto_dist) == {:ok, [[~c"inet_tls"]]}
 
   # An instance says which node it is with each heartbeat: this node's was
   # started before it had a name.

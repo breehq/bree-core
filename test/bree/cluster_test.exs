@@ -190,6 +190,7 @@ defmodule Bree.ClusterTest do
     refute Repo.exists?(from c in Claims.Claim, where: c.instance_id == ^peer_instance)
   end
 
+  @tag :dist_tls
   test "a node that drains mid-run hands its agent and its Slack thread on, and nothing is done twice",
        ctx do
     # One Slack for both nodes, and a workspace connected to the organization.

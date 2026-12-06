@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Runs the tests tagged :dist_tls on a VM distributing over TLS, as a clustered
+# release does: options from rel/env.sh.eex, certificates from a throwaway CA.
+#   bin/test-dist-tls [mix test arguments]
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+
+elixir -e '
+[dir] = System.argv()
+opts = [digest: :sha256, key: {:namedCurve, :secp256r1}]
+root = :public_key.pkix_test_root_cert(~c"bree test core nodes CA", opts)
+chain = %{root: root, intermediates: [], peer: opts}
+%{server_config: own} = :public_key.pkix_test_data(%{server_chain: chain, client_chain: chain})
+{type, key} = own[:key]
+pem = &:public_key.pem_encode([&1])
+File.write!(Path.join(dir, "ca.pem"), pem.({:Certificate, root.cert, :not_encrypted}))
+File.write!(Path.join(dir, "node.pem"), pem.({:Certificate, own[:cert], :not_encrypted}))
+File.write!(Path.join(dir, "node.key"), pem.({type, key, :not_encrypted}))
+' "$dir"
+
+# As a command beside a running node: TLS, on any free port, since the test's
+# node and its peers share this host.
+ELIXIR_ERL_OPTIONS=$(
+  RELEASE_COMMAND=remote RELEASE_TMP="$dir" ELIXIR_ERL_OPTIONS="" \
+    BREE_CLUSTER_QUERY=localhost BREE_NODE_ADDRESS=127.0.0.1 \
+    BREE_DIST_CERT_FILE="$dir/node.pem" BREE_DIST_KEY_FILE="$dir/node.key" \
+    BREE_DIST_CA_FILE="$dir/ca.pem" \
+    sh -c '. rel/env.sh.eex && echo "$ELIXIR_ERL_OPTIONS"'
+)
+export ELIXIR_ERL_OPTIONS
+
+mix test --only dist_tls "$@"

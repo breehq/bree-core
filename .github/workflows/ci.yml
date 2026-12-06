@@ -49,6 +49,8 @@ jobs:
       - run: mix format --check-formatted
       - run: mix deps.unlock --check-unused
       - run: mix test
+      - name: Clustering over TLS distribution
+        run: bin/test-dist-tls
 
   gitleaks:
     name: Secrets (gitleaks)
