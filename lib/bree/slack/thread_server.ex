@@ -464,7 +464,6 @@ defmodule Bree.Slack.ThreadServer do
       principal_id: scope.principal.id
     )
 
-    slack(state, "reactions.add", %{channel: state.channel, timestamp: row.ts, name: "eyes"})
     %{state | last_user: row.slack_user} |> follow() |> wait(message.id)
   end
 
@@ -805,7 +804,6 @@ defmodule Bree.Slack.ThreadServer do
         _ -> post_reply(state, run)
       end
 
-    if posted?, do: unreact(state, run_id)
     state = if posted?, do: answered(state), else: state
     %{state | runs: Map.delete(state.runs, run_id), stream: nil}
   end
@@ -983,7 +981,6 @@ defmodule Bree.Slack.ThreadServer do
       end
 
       for row <- Repo.all(from m in Message, where: m.message_id == ^id) do
-        slack(state, "reactions.remove", %{channel: row.channel, timestamp: row.ts, name: "eyes"})
         slack(state, "reactions.add", %{channel: row.channel, timestamp: row.ts, name: "warning"})
       end
     end
@@ -991,18 +988,9 @@ defmodule Bree.Slack.ThreadServer do
     answered(state)
   end
 
-  # Bree has answered (or chosen not to): the messages the run took in lose their 👀.
-  defp unreact(state, run_id) do
-    ids = run_id |> Agents.run_messages() |> Enum.map(& &1.id)
-
-    for row <- Repo.all(from m in Message, where: m.message_id in ^ids) do
-      slack(state, "reactions.remove", %{channel: row.channel, timestamp: row.ts, name: "eyes"})
-    end
-  end
-
   ## Waiting
 
-  # From a message's 👀 until its reply starts, the thread shows that Bree is
+  # From a message's routing until its reply starts, the thread shows that Bree is
   # at work, and why it's slow when it is. Slack clears the status when Bree
   # posts, and on its own after two minutes, so a long wait gets a message.
   defp wait(state, message_id) do

@@ -254,9 +254,9 @@ defmodule Bree.SlackTest do
                event(Map.merge(first, %{"type" => "message", "channel_type" => "channel"}))
              )
 
-    assert_receive {:slack, "reactions.add", %{"name" => "eyes", "timestamp" => "100.1"}}, 5_000
+    assert_receive {:slack, "assistant.threads.setStatus", %{"thread_ts" => "100.1"}}, 5_000
     assert reply() == "echo: From Ada:\n\n@Bree what's up?"
-    assert_receive {:slack, "reactions.remove", %{"timestamp" => "100.1"}}, 5_000
+    refute_received {:slack, "reactions.add", _}
 
     assert [%Message{status: "routed", event: nil}] = Repo.all(Message)
     thread = Repo.one!(Thread)
@@ -266,7 +266,7 @@ defmodule Bree.SlackTest do
     # Nothing else is recorded or reaches it, in its thread or anywhere else.
     Events.receive(event(said("UADA", "100.2", "Bob, can you look?", "100.1")))
     Events.receive(event(said("UADA", "200.1", "lunch?", nil)))
-    refute_receive {:slack, "reactions.add", _}, 300
+    refute_receive {:slack, "assistant.threads.setStatus", _}, 300
     assert Repo.aggregate(Message, :count) == 1
     settle()
 
@@ -278,7 +278,7 @@ defmodule Bree.SlackTest do
 
     group = %{"channel" => "G1", "channel_type" => "mpim"}
     Events.receive(event(Map.merge(said("UADA", "300.2", "hello all", nil), group)))
-    refute_receive {:slack, "reactions.add", %{"timestamp" => "300.2"}}, 300
+    refute_receive {:slack, "assistant.threads.setStatus", %{"channel_id" => "G1"}}, 300
     assert Repo.aggregate(Message, :count) == 2
   end
 
@@ -331,7 +331,6 @@ defmodule Bree.SlackTest do
 
       Events.receive(event(mention("UADA", "500.2", "go on", %{"thread_ts" => "500.1"})))
       assert stream_rest("", 5_000) =~ "steered: From Ada"
-      assert_receive {:slack, "reactions.remove", %{"timestamp" => "500.2"}}, 5_000
       refute_received {:slack, "chat.startStream", _}
       refute_received {:slack, "chat.postMessage", _}
       assert %Post{status: "posted", ts: ^ts} = Repo.one!(Post)
@@ -591,12 +590,10 @@ defmodule Bree.SlackTest do
 
     Events.receive(event(mention("UADA", "400.1", "what repos do I have?")))
 
-    assert_receive {:slack, "reactions.add", %{"timestamp" => "400.1"}}, 5_000
+    assert_receive {:slack, "assistant.threads.setStatus", %{"thread_ts" => "400.1"}}, 5_000
 
     assert reply() =~
              "problem on my side: the agent's sandbox could not be set up: invalid bearer token"
-
-    assert_receive {:slack, "reactions.remove", %{"timestamp" => "400.1"}}, 5_000
 
     assert_receive {:slack, "reactions.add", %{"timestamp" => "400.1", "name" => "warning"}},
                    5_000
