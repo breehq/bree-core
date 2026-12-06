@@ -38,12 +38,40 @@ defmodule Bree.FakeRunner do
     epoch = Bree.Runner.epoch()
     highest = epoch(t)
 
-    if highest && (epoch == nil or epoch < highest) do
-      {:error, %{status: 409, error: "stale_owner", message: "the agent has a later owner"}}
-    else
-      if epoch, do: see_epoch({nil, actor}, epoch)
-      fun.()
+    cond do
+      lost?(t) ->
+        {:error, %{status: 503, error: "unavailable", message: "the sandbox can't be reached"}}
+
+      highest && (epoch == nil or epoch < highest) ->
+        {:error, %{status: 409, error: "stale_owner", message: "the agent has a later owner"}}
+
+      true ->
+        if epoch, do: see_epoch({nil, actor}, epoch)
+        fun.()
     end
+  end
+
+  @doc "The actor's sandbox is gone, as when its worker dies: nothing reaches its runner."
+  def lose({_, actor}),
+    do: Agent.update(__MODULE__, &Map.update(&1, :lost, [actor], fn lost -> [actor | lost] end))
+
+  def lost?({_, actor}), do: Agent.get(__MODULE__, &(actor in Map.get(&1, :lost, [])))
+
+  @doc "The actor is back as a snapshot taken after `kept` log entries left it: idle, its later log gone."
+  def revert({_, actor}, kept) do
+    Agent.update(__MODULE__, fn state ->
+      state
+      |> Map.update(:lost, [], &List.delete(&1, actor))
+      |> Map.update(actor, [], &Enum.take(&1, kept))
+      |> Map.update(:held, %{}, &Map.delete(&1, actor))
+    end)
+  end
+
+  @doc "Logs that the actor's agent started a tool call."
+  def tool_call({_, actor}) do
+    append(actor, [
+      update(%{"sessionUpdate" => "tool_call", "toolCallId" => "tool-1", "title" => "Run tests"})
+    ])
   end
 
   @impl true

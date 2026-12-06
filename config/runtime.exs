@@ -47,6 +47,10 @@ if port = System.get_env("BREE_WEBHOOK_PORT"),
 # The public URL providers deliver webhooks to, ending before /webhooks/<provider>.
 if url = System.get_env("BREE_WEBHOOK_URL"), do: config(:bree, :webhook_url, url)
 
+# How long an agent at work has, once its sandbox's worker is going away, before it's suspended.
+if seconds = System.get_env("BREE_EVICTION_WAIT_SECONDS"),
+  do: config(:bree, Bree.Agents.Server, eviction_wait_ms: String.to_integer(seconds) * 1000)
+
 # Sign in with GitHub (ADR 0011): the install's GitHub App or OAuth app.
 if client_id = System.get_env("BREE_GITHUB_CLIENT_ID") do
   config :bree, Bree.Auth.Providers.GitHub,

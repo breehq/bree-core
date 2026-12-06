@@ -294,6 +294,56 @@ defmodule Bree.ClusterTest do
     wait_until(fn -> not Agents.busy?(front.id) end)
   end
 
+  test "an eviction is the agent's: handed the agent mid-wait, a node suspends it when the wait is over, not its own",
+       ctx do
+    test = self()
+
+    stub(Bree.SubstrateMock, :suspend_actor, fn _, name, mode ->
+      send(test, {:suspended, name, mode})
+      {:ok, %{}}
+    end)
+
+    settings = [
+      idle_ms: 600_000,
+      provision_retry_ms: 20,
+      provision_wait_ms: 0,
+      eviction_wait_ms: 4_000
+    ]
+
+    previous = Application.get_env(:bree, Agents.Server)
+    Application.put_env(:bree, Agents.Server, settings)
+    on_exit(fn -> Application.put_env(:bree, Agents.Server, previous) end)
+
+    ctx = cluster(ctx, [{Agents.Server, settings}])
+    conv = :peer.call(ctx.peer, TestCluster, :create_conversation, [ctx.org, ctx.ada], 30_000)
+    front = conv.front_agent
+    name = front.actor_name
+    target = {ctx.org.atespace, name}
+    wait_until(fn -> Claims.owner_node("agent", front.id) == ctx.node end)
+
+    {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
+    wait_until(fn -> Repo.reload(held).status == "inserted" end)
+
+    # The sandbox's worker is going away while the peer owns the agent, which is at work.
+    Bree.FakeRunner.signal(target)
+    wait_until(fn -> Repo.reload(front).evicted_at != nil end)
+    evicted_at = Repo.reload(front).evicted_at
+
+    Process.sleep(2_000)
+    assert %{handed: 1} = :peer.call(ctx.peer, Bree.Drain, :drain, [], 60_000)
+    assert Claims.owner_node("agent", front.id) == node()
+    refute_received {:suspended, _, _}
+
+    # A wait counted from the handoff would end a second later than this allows.
+    assert_receive {:suspended, ^name, :sync}, 3_000
+    assert DateTime.diff(DateTime.utc_now(), evicted_at, :millisecond) >= 4_000
+    wait_until(fn -> Repo.reload(front).evicted_at == nil end)
+
+    {:ok, steer} = Conversations.say(ctx.scope, conv, "carry on here")
+    wait_until(fn -> match?(%Run{status: "completed"}, run_of(steer)) end)
+    assert run_of(steer).id == run_of(held).id
+  end
+
   describe "a node serving requests, its database behind a proxy" do
     setup do
       proxy = start_supervised!({Bree.TestProxy, Bree.Repo.Postgres.config()[:port]})

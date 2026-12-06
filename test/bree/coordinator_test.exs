@@ -674,10 +674,29 @@ defmodule Bree.CoordinatorTest do
         {:ok, %{}}
       end)
 
+      configure(idle_ms: 5_000, eviction_wait_ms: 60_000)
+    end
+
+    defp configure(settings) do
       previous = Application.get_env(:bree, Bree.Agents.Server)
-      Application.put_env(:bree, Bree.Agents.Server, Keyword.put(previous, :idle_ms, 5_000))
+      Application.put_env(:bree, Bree.Agents.Server, Keyword.merge(previous, settings))
       on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
     end
+
+    defp at_work(ctx) do
+      {front, _} = front(ctx)
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
+      wait_until(fn -> Repo.reload(held).status == "inserted" end)
+      {front, conv, held}
+    end
+
+    defp evictions(front),
+      do:
+        Repo.all(
+          from e in Bree.Audit.Event,
+            where: e.action == "agent.evicted" and e.agent_id == ^front.id
+        )
 
     test "is suspended at once, and stored, when its agent has nothing in flight", ctx do
       {front, _} = front(ctx)
@@ -687,15 +706,54 @@ defmodule Bree.CoordinatorTest do
       Bree.FakeRunner.signal({ctx.org.atespace, name})
       assert_receive {:suspended, ^name, :sync}, 2_000
       wait_until(fn -> Bree.Agents.Server.whereis(front.id) == nil end)
+      assert Repo.reload(front).evicted_at == nil
+      assert [%{data: %{"at_work" => false}}] = evictions(front)
     end
 
     @tag :capture_log
-    test "waits for its agent's run to end", ctx do
-      {front, _} = front(ctx)
+    test "with its agent at work, is suspended when the agent starts a tool call, and woken to go on",
+         ctx do
+      {front, conv, held} = at_work(ctx)
       name = front.actor_name
-      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
-      {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
-      wait_until(fn -> Repo.reload(held).status == "inserted" end)
+
+      Bree.FakeRunner.signal({ctx.org.atespace, name})
+      refute_receive {:suspended, _, _}, 300
+      assert %DateTime{} = Repo.reload(front).evicted_at
+
+      Bree.FakeRunner.tool_call({ctx.org.atespace, name})
+      assert_receive {:suspended, ^name, :sync}, 2_000
+      wait_until(fn -> Repo.reload(front).evicted_at == nil end)
+      assert [%{data: %{"at_work" => true}}] = evictions(front)
+
+      # Its server goes on following, which wakes it, and the run ends as it would have.
+      assert is_pid(Bree.Agents.Server.whereis(front.id))
+      {:ok, m} = Conversations.say(ctx.scope, conv, "finish up")
+      assert assert_run(m, "completed").id == Repo.reload(held).run_id
+      refute_receive {:suspended, _, _}, 100
+      stop_servers()
+    end
+
+    @tag :capture_log
+    test "with its agent at work, is suspended after the limit, whatever the agent is doing",
+         ctx do
+      configure(eviction_wait_ms: 400)
+      {front, conv, held} = at_work(ctx)
+      name = front.actor_name
+
+      Bree.FakeRunner.signal({ctx.org.atespace, name})
+      refute_receive {:suspended, _, _}, 200
+      assert_receive {:suspended, ^name, :sync}, 2_000
+      wait_until(fn -> Repo.reload(front).evicted_at == nil end)
+
+      {:ok, m} = Conversations.say(ctx.scope, conv, "finish up")
+      assert assert_run(m, "completed").id == Repo.reload(held).run_id
+      stop_servers()
+    end
+
+    @tag :capture_log
+    test "is suspended as soon as its agent's run ends", ctx do
+      {front, conv, _held} = at_work(ctx)
+      name = front.actor_name
 
       Bree.FakeRunner.signal({ctx.org.atespace, name})
       refute_receive {:suspended, _, _}, 300
@@ -704,6 +762,55 @@ defmodule Bree.CoordinatorTest do
       assert_run(m, "completed")
       assert_receive {:suspended, ^name, :sync}, 2_000
       wait_until(fn -> Bree.Agents.Server.whereis(front.id) == nil end)
+    end
+
+    @tag :capture_log
+    test "that crashed all the same is returned to its last snapshot, and the people involved are told",
+         ctx do
+      configure(crash_check_ms: 50)
+      {front, _} = front(ctx)
+      target = {ctx.org.atespace, front.actor_name}
+      {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
+      {:ok, before} = Conversations.say(ctx.scope, conv, "hello")
+      assert_run(before, "completed")
+      snapshot = length(Bree.FakeRunner.log(target))
+
+      {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
+      wait_until(fn -> Repo.reload(held).status == "inserted" end)
+      wait_until(fn -> Agents.cursor(front.id) == length(Bree.FakeRunner.log(target)) end)
+      read = Agents.cursor(front.id)
+
+      stub(Bree.SubstrateMock, :get_actor, fn _, name ->
+        state = if Bree.FakeRunner.lost?(target), do: :crashed, else: :running
+
+        {:ok,
+         %Bree.Substrate.Actor{name: name, state: state, crash_message: "its worker is gone"}}
+      end)
+
+      stub(Bree.SubstrateMock, :revert_actor, fn _, name ->
+        Bree.FakeRunner.revert(target, snapshot)
+        {:ok, %Bree.Substrate.Actor{name: name, state: :suspended}}
+      end)
+
+      Bree.FakeRunner.lose(target)
+
+      # The run that was lost fails, saying why, to whoever follows it.
+      wait_until(fn ->
+        match?(%Run{status: "failed"}, Repo.get(Run, Repo.reload(held).run_id))
+      end)
+
+      assert Repo.get(Run, Repo.reload(held).run_id).error =~ "sandbox was lost"
+
+      assert [%{data: %{"crash" => "its worker is gone"}}] =
+               Repo.all(from e in Bree.Audit.Event, where: e.action == "agent.reverted")
+
+      # The agent is told, in the sandbox as it was, and what it writes there is read.
+      told = wait_for_message(front, "core", 1)
+      assert told.body =~ "Your sandbox was lost"
+      assert_run(told, "completed")
+      assert Agents.cursor(front.id) > read
+      assert List.last(Bree.FakeRunner.prompts(target)) =~ "Your sandbox was lost"
+      stop_servers()
     end
   end
 

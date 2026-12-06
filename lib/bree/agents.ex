@@ -123,6 +123,15 @@ defmodule Bree.Agents do
     )
   end
 
+  @doc "The agent's messages its harness was sent and hasn't answered, oldest first."
+  def sent_messages(agent_id) do
+    Repo.all(
+      from m in Message,
+        where: m.agent_id == ^agent_id and m.status == "sent",
+        order_by: m.inserted_at
+    )
+  end
+
   def get_message(agent_id, id) do
     case Ecto.UUID.cast(id) do
       {:ok, id} -> Repo.get_by(Message, id: id, agent_id: agent_id)

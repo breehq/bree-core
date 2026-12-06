@@ -31,6 +31,7 @@ defmodule Bree.Substrate do
   @callback get_tag(atespace, name) :: result(%{ready: boolean})
   @callback get_actor(atespace, name) :: result(Actor.t())
   @callback suspend_actor(atespace, name, suspend_mode) :: result(Actor.t())
+  @callback revert_actor(atespace, name) :: result(Actor.t())
   @callback delete_actor(atespace, name) :: result(Actor.t())
   @callback put_egress_policy(atespace, name, [EgressPolicy.rule()]) ::
               result(EgressPolicy.t())
@@ -70,6 +71,10 @@ defmodule Bree.Substrate do
   @spec suspend_actor(atespace, name, suspend_mode) :: result(Actor.t())
   def suspend_actor(atespace, name, mode) when mode in [:async, :sync],
     do: impl().suspend_actor(atespace, name, mode)
+
+  @doc "Returns a crashed or running actor to its last stored snapshot, suspended."
+  @spec revert_actor(atespace, name) :: result(Actor.t())
+  def revert_actor(atespace, name), do: impl().revert_actor(atespace, name)
 
   @doc "Deletes an actor. Returns the actor as it stood when deletion began."
   @spec delete_actor(atespace, name) :: result(Actor.t())

@@ -178,6 +178,15 @@ defmodule Bree.Substrate.GRPC do
   end
 
   @impl Bree.Substrate
+  def revert_actor(atespace, name) do
+    request = %Api.RevertActorRequest{actor: ref(atespace, name)}
+
+    with {:ok, %Api.RevertActorResponse{actor: actor}} <-
+           call(:revert_actor, request, timeout: @sync_suspend_timeout),
+         do: {:ok, Actor.from_proto(actor)}
+  end
+
+  @impl Bree.Substrate
   def delete_actor(atespace, name) do
     request = %Api.DeleteActorRequest{actor: ref(atespace, name)}
     with {:ok, actor} <- call(:delete_actor, request), do: {:ok, Actor.from_proto(actor)}

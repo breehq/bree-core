@@ -15,6 +15,14 @@ defmodule Bree.Agents.Server do
   a step in a process beside the server, which goes on answering. A step can
   be done again from the start: a server that stops in the middle of one, or
   its successor, picks it up from what the database says.
+
+  When Substrate takes a sandbox's worker away, the sandbox has to be
+  suspended, with its snapshot stored, or its work since the last one is
+  lost. An agent with nothing in flight is suspended at once. One at work is
+  given a little while to end its run or start a tool call, then suspended
+  whatever it's doing, and woken again at once, on another worker. A sandbox
+  that was lost all the same is returned to its last snapshot, and the
+  people involved are told.
   """
   use GenServer, restart: :transient
   require Logger
@@ -187,7 +195,9 @@ defmodule Bree.Agents.Server do
       idle: nil,
       unreachable_since: nil,
       failed_at: nil,
-      evicting: false,
+      evict: nil,
+      resuming: nil,
+      crash_checked: nil,
       step: nil,
       standby: nil
     }
@@ -215,8 +225,7 @@ defmodule Bree.Agents.Server do
         standby: nil,
         agent: agent,
         run: Agents.open_run(agent.id),
-        restarted: handed["restarted"] == true,
-        evicting: handed["evicting"] == true
+        restarted: handed["restarted"] == true
     }
     |> resume()
     |> follow()
@@ -259,11 +268,7 @@ defmodule Bree.Agents.Server do
     key = {state.org.id, state.agent_id}
     state = state |> stop_step() |> stop_following() |> flush_events() |> cancel_idle()
 
-    handed = %{
-      "v" => @handoff_version,
-      "restarted" => state.restarted,
-      "evicting" => state.evicting != false
-    }
+    handed = %{"v" => @handoff_version, "restarted" => state.restarted}
 
     case Handoff.offer(__MODULE__, key, state.claim, handed) do
       {:ok, _node, _gap} = handed_off ->
@@ -319,34 +324,32 @@ defmodule Bree.Agents.Server do
 
   def handle_info(:provision, state), do: {:noreply, state}
 
+  def handle_info({:step, :evict, result}, %{step: %{name: :evict}} = state),
+    do: evicted(%{state | step: nil}, result)
+
   def handle_info({:step, name, result}, %{step: %{name: name}} = state),
     do: {:noreply, %{state | step: nil} |> stepped(name, result) |> follow() |> deliver()}
 
   def handle_info({:runner_event, event}, state), do: {:noreply, runner_event(event, state)}
 
   def handle_info(:idle, state) do
-    if state.step != nil or Agents.busy?(state.agent.id) do
-      {:noreply, %{state | idle: nil}}
-    else
-      state = stop_following(state)
-      suspend(state, if(state.evicting, do: :sync, else: :async))
-      {:stop, :normal, state}
+    cond do
+      state.step != nil or Agents.busy?(state.agent.id) ->
+        {:noreply, %{state | idle: nil}}
+
+      state.agent.evicted_at ->
+        {:noreply, evict(%{state | idle: nil})}
+
+      true ->
+        state = stop_following(state)
+        suspend(state)
+        {:stop, :normal, state}
     end
   end
 
-  # Substrate is taking the sandbox's worker away. A sandbox with nothing in
-  # flight is suspended at once, and its snapshot stored before this returns,
-  # so it resumes on another worker.
-  def handle_info(:evicted, state) do
-    if state.step != nil or Agents.busy?(state.agent.id) do
-      {:noreply, wait_out_eviction(state)}
-    else
-      Logger.info("#{state.agent.actor_name} is being evicted; suspending it")
-      state = stop_following(state)
-      suspend(state, :sync)
-      {:stop, :normal, state}
-    end
-  end
+  def handle_info(:evict, state), do: {:noreply, evict(%{state | evict: nil})}
+
+  def handle_info({:unreachable, _why}, state), do: {:noreply, recover(state)}
 
   # The runner has seen a later owner: this server's claim is gone.
   def handle_info({:EXIT, pid, :deposed}, %{follower: pid} = state) do
@@ -445,6 +448,7 @@ defmodule Bree.Agents.Server do
 
   defp stepped(state, :provision, {:error, why}), do: provision_failed(state, why)
   defp stepped(state, :move, {move, result}), do: moved(state, move, result)
+  defp stepped(state, :recover, result), do: recovered(state, result)
 
   # Task agents start from their task's build; front agents, and tasks in the generic environment, from the organization's runtime.
   defp template_for(%{kind: "task"} = agent, org) do
@@ -593,13 +597,13 @@ defmodule Bree.Agents.Server do
     with {:ok, _} <- put_git(state, principal),
          {:ok, _} <- Runner.send_acp(target(state), prompt) do
       Agents.update_message!(message, status: "sent", sent_at: now())
-      {:ok, %{state | unreachable_since: nil}}
+      {:ok, %{state | unreachable_since: nil, resuming: nil}}
     else
       # Waking needs a worker with room; one frees up when another agent goes idle.
       {:error, %{status: status} = e} when status in [nil, 502, 503, 504] ->
         since = state.unreachable_since || now_ms()
 
-        if now_ms() - since < provision_wait_ms() do
+        if now_ms() - since < unreachable_wait_ms(state) do
           Logger.warning("#{state.agent.actor_name} is unreachable (#{e.message}); retrying")
           Process.send_after(self(), :kick, 2_000)
           {:retry, %{state | unreachable_since: since}}
@@ -752,6 +756,9 @@ defmodule Bree.Agents.Server do
       {_, %{"sessionUpdate" => "state_update", "state" => "idle"} = update} ->
         end_run(state, update)
 
+      {_, %{"sessionUpdate" => "tool_call"}} when state.agent.evicted_at != nil ->
+        {%{state | evict: :now}, nil}
+
       {%{"id" => id} = response, _} when not is_map_key(response, "method") ->
         {answered(state, to_string(id), response), nil}
 
@@ -763,8 +770,11 @@ defmodule Bree.Agents.Server do
   defp handle_event(state, %{"type" => "harness_started", "resumed" => true}, nil),
     do: {%{state | restarted: state.run != nil}, nil}
 
-  defp handle_event(state, %{"type" => "signal", "signal" => "SIGTERM"}, nil),
-    do: {%{state | evicting: true}, nil}
+  # The eviction is the agent's, not this server's: whoever owns it next goes on counting.
+  defp handle_event(%{agent: agent} = state, %{"type" => "signal", "signal" => "SIGTERM"}, nil) do
+    agent = Agents.update_agent!(agent, evicted_at: agent.evicted_at || now())
+    {%{state | agent: agent}, nil}
+  end
 
   defp handle_event(state, _event, nil), do: {state, nil}
 
@@ -968,21 +978,184 @@ defmodule Bree.Agents.Server do
 
   # Suspend once there's nothing in flight.
   defp settle(state) do
-    if state.evicting, do: send(self(), :evicted)
+    state = evict(state)
     if Agents.busy?(state.agent.id), do: cancel_idle(state), else: schedule_idle(state)
   end
 
-  # What to do with an agent that's working when its sandbox is evicted isn't
-  # decided: suspending now would cut its model call off. Until it is, its run
-  # ends first, and Substrate's own deadline is the limit.
-  defp wait_out_eviction(%{evicting: :waiting} = state), do: state
+  ## Eviction
 
-  defp wait_out_eviction(state) do
-    Logger.warning(
-      "#{state.agent.actor_name} is being evicted while its agent works; it's suspended when the run ends"
+  defp evict(%{agent: %{evicted_at: at, status: "ready"}, standby: nil} = state)
+       when at != nil do
+    left = eviction_wait_ms() - DateTime.diff(now(), at, :millisecond)
+
+    cond do
+      match?(%{name: :evict}, state.step) ->
+        state
+
+      state.step == nil and not Agents.busy?(state.agent.id) ->
+        suspend_evicted(state, "it has nothing in flight")
+
+      state.evict == :now ->
+        suspend_evicted(state, "its agent started a tool call")
+
+      left <= 0 ->
+        suspend_evicted(state, "its agent is still at work after #{eviction_wait_ms()} ms")
+
+      state.evict == nil ->
+        Logger.info("#{state.agent.actor_name} is being evicted while its agent works")
+        %{state | evict: Process.send_after(self(), :evict, left)}
+
+      true ->
+        state
+    end
+  end
+
+  defp evict(state), do: state
+
+  # The snapshot is stored before the suspend returns, which takes a while.
+  defp suspend_evicted(%{agent: agent, org: org} = state, why) do
+    Logger.info("#{agent.actor_name} is being evicted; suspending it: #{why}")
+    if is_reference(state.evict), do: Process.cancel_timer(state.evict)
+    state = %{state | evict: nil} |> stop_step() |> stop_following() |> cancel_idle()
+
+    step(state, :evict, fn ->
+      Claims.check_now!()
+      Substrate.suspend_actor(org.atespace, agent.actor_name, :sync)
+    end)
+  end
+
+  defp evicted(%{agent: agent, org: org} = state, {:ok, _}) do
+    at_work? = Agents.busy?(agent.id)
+    agent = Agents.update_agent!(agent, evicted_at: nil)
+
+    Audit.record!(org.id, "agent.evicted",
+      agent_id: agent.id,
+      subject: agent,
+      data: %{actor: agent.actor_name, at_work: at_work?}
     )
 
-    %{state | evicting: :waiting}
+    state = %{state | agent: agent}
+
+    # Following its log wakes the sandbox, on a worker that isn't going away.
+    if at_work?,
+      do: {:noreply, %{state | resuming: now_ms()} |> follow() |> deliver()},
+      else: {:stop, :normal, state}
+  end
+
+  defp evicted(state, {:error, e}) do
+    Logger.error(
+      "suspending #{state.agent.actor_name}, which is being evicted, failed: #{e.message}"
+    )
+
+    Process.send_after(self(), :evict, eviction_retry_ms())
+    {:noreply, state |> follow() |> recover()}
+  end
+
+  ## A sandbox that's lost
+
+  # Asked when the sandbox can't be reached: Substrate knows whether it crashed.
+  defp recover(%{step: nil, standby: nil, agent: %{status: "ready"} = agent, org: org} = state) do
+    if state.crash_checked == nil or now_ms() - state.crash_checked >= crash_check_ms() do
+      target = target(state)
+      state = stop_following(%{state | crash_checked: now_ms()})
+
+      step(state, :recover, fn ->
+        with {:ok, %{state: :crashed} = actor} <-
+               Substrate.get_actor(org.atespace, agent.actor_name),
+             :ok <- Claims.check_now!(),
+             {:ok, _} <- Substrate.revert_actor(org.atespace, agent.actor_name),
+             {:ok, info} <- wake(target, now_ms() + provision_wait_ms()) do
+          {:reverted, actor.crash_message, info}
+        else
+          {:ok, _actor} -> :fine
+          {:error, e} -> {:error, e.message}
+        end
+      end)
+    else
+      state
+    end
+  end
+
+  defp recover(state), do: state
+
+  defp wake(target, deadline) do
+    case Runner.info(target) do
+      {:error, %{status: status}} = error when status in [nil, 502, 503, 504] ->
+        if now_ms() < deadline do
+          Process.sleep(1_000)
+          wake(target, deadline)
+        else
+          error
+        end
+
+      result ->
+        result
+    end
+  end
+
+  defp recovered(state, :fine), do: state
+
+  defp recovered(state, {:error, why}) do
+    Logger.error(
+      "#{state.agent.actor_name} can't be reached, and asking Substrate about it failed: #{why}"
+    )
+
+    state
+  end
+
+  # The sandbox is as it was at its last snapshot: its log too, which the core has read further.
+  defp recovered(%{agent: agent, org: org} = state, {:reverted, crash, info}) do
+    Logger.error("#{agent.actor_name} crashed (#{crash}); it's back at its last snapshot")
+    lost = "the agent's sandbox was lost with the machine it ran on"
+
+    for message <- Agents.sent_messages(agent.id), do: failed(message, lost, state)
+
+    principal =
+      if state.run, do: run_principal(state.run), else: Agents.acting_principal(agent.id)
+
+    state =
+      if state.run do
+        run = Agents.end_run!(state.run, status: "failed", error: lost)
+        Bree.Tasks.run_ended(agent, run)
+        Bree.Slack.Threads.run_ended(agent, run)
+        %{state | run: nil, restarted: false}
+      else
+        state
+      end
+
+    set_up? = info["acp_session_id"] == agent.acp_session_id
+    read = Agents.cursor(agent.id)
+
+    agent =
+      Agents.update_agent!(agent,
+        seq_offset: read - info["last_seq"],
+        evicted_at: nil,
+        status: if(set_up?, do: "ready", else: "pending")
+      )
+
+    Audit.record!(org.id, "agent.reverted",
+      agent_id: agent.id,
+      subject: agent,
+      data: %{actor: agent.actor_name, crash: crash}
+    )
+
+    state = %{state | agent: agent}
+
+    state =
+      if principal do
+        notify(
+          state,
+          principal,
+          """
+          Your sandbox was lost with the machine it ran on. You're in it as it was when it was last suspended: files you changed since then, and anything you didn't push, are not here. Check what's there before you go on, and say what was lost to whoever you're working for.
+          """,
+          "reverted:#{agent.actor_name}:#{read}"
+        )
+      else
+        state
+      end
+
+    if set_up?, do: state, else: provision(state)
   end
 
   ## Following the log
@@ -1019,6 +1192,7 @@ defmodule Bree.Agents.Server do
 
       {:error, e} ->
         Logger.warning("following #{elem(target, 1)}: #{e.message}")
+        send(server, {:unreachable, e.message})
         Process.sleep(1_000)
 
       _ ->
@@ -1051,16 +1225,25 @@ defmodule Bree.Agents.Server do
     %{state | idle: nil}
   end
 
-  defp suspend(%{agent: %{status: "ready"} = agent, org: org}, mode) do
+  defp suspend(%{agent: %{status: "ready"} = agent, org: org}) do
     Claims.check_now!()
 
-    case Substrate.suspend_actor(org.atespace, agent.actor_name, mode) do
+    case Substrate.suspend_actor(org.atespace, agent.actor_name, :async) do
       {:ok, _} -> :ok
       {:error, e} -> Logger.warning("suspending #{agent.actor_name} failed: #{e.message}")
     end
   end
 
-  defp suspend(_state, _mode), do: :ok
+  defp suspend(_state), do: :ok
+
+  # A sandbox woken after an eviction waits for a worker with room while its pool is replaced.
+  defp unreachable_wait_ms(%{resuming: nil}), do: provision_wait_ms()
+  defp unreachable_wait_ms(_state), do: config(:eviction_resume_wait_ms, 30 * 60_000)
+
+  defp eviction_wait_ms, do: config(:eviction_wait_ms, 90_000)
+  defp eviction_retry_ms, do: config(:eviction_retry_ms, 5_000)
+  defp crash_check_ms, do: config(:crash_check_ms, 15_000)
+  defp config(key, default), do: Application.get_env(:bree, __MODULE__, [])[key] || default
 
   defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 30_000
   defp adopt_ms, do: Application.get_env(:bree, __MODULE__, [])[:adopt_ms] || 2_000

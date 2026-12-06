@@ -71,6 +71,34 @@ matter. `bin/bree remote` and `rpc` connect over TLS with the pod's own
 certificate. `bin/test-dist-tls` runs the cluster tests over TLS
 distribution.
 
+## Substrate's worker pools
+
+Agents' sandboxes run on Substrate's workers, and a worker's node goes away
+too: an upgrade, a scale-down, a reclaimed VM. Substrate then gives each
+sandbox on it 30 minutes to be suspended with its snapshot stored. One that
+isn't is killed, and everything in it since its last snapshot is lost.
+
+What the core does when a sandbox's runner reports the signal:
+
+- **An agent with nothing in flight** is suspended at once.
+- **An agent at work** is given until its run ends, it starts a tool call, or
+  90 seconds have passed (`BREE_EVICTION_WAIT_SECONDS`), whichever is first.
+  Then it's suspended whatever it's doing, and woken at once, on a worker
+  that isn't going away. People see a pause; at worst the agent's harness
+  repeats the model request that was cut.
+- **The wait belongs to the agent,** not to the core node that owns it: a
+  node that takes the agent over goes on counting from when the signal came.
+- **A sandbox that was lost all the same** is returned to its last snapshot.
+  Its run fails, saying so, and the agent is told what it no longer has.
+
+What that asks of whoever runs the pools:
+
+| Do | Why |
+|---|---|
+| Don't put worker pools on Spot or preemptible nodes | They give 15 seconds, at most two minutes: not enough to notice, suspend and store a snapshot. The core can't tell from the signal how long it has. Use them only where losing a sandbox's unsaved work is acceptable |
+| Roll a pool with spare capacity | Substrate replaces a tenth of a pool at a time, and the sandboxes it evicts need a worker with room to wake on. Without one they wait, for up to 30 minutes, before their next message fails |
+| Let node upgrades and scale-downs wait for pods | Ones that wait an hour, as GKE's do, leave the full 30 minutes and need nothing else |
+
 ## Rollouts
 
 - **Migrations run once, before the rollout,** as a Job or a release command.
@@ -89,3 +117,5 @@ distribution.
   keeps keyed execs.
 - **Setting a sandbox up, or moving into another,** is started over by the
   node that takes the agent.
+- **A sandbox's worker going away** pauses its agent for one suspend and one
+  wake. See [Substrate's worker pools](#substrates-worker-pools).
