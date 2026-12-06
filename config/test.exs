@@ -66,7 +66,12 @@ config :bree, Bree.Agents.Provisioner,
   git_gateway_url: "http://gitgw.test.svc:80",
   tool_gateway_audience: "bree-core"
 
-config :bree, Bree.Agents.Server, idle_ms: 50, provision_retry_ms: 20, provision_wait_ms: 0
+config :bree, Bree.Agents.Server,
+  idle_ms: 50,
+  front_idle_ms: 50,
+  provision_retry_ms: 20,
+  provision_wait_ms: 0
+
 config :bree, Bree.Agents.Sweeper, enabled: false
 config :bree, recheck_ms: 50
 

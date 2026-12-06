@@ -1224,7 +1224,7 @@ defmodule Bree.Agents.Server do
   ## Idle and suspend
 
   defp schedule_idle(%{idle: nil} = state) do
-    %{state | idle: Process.send_after(self(), :idle, idle_ms())}
+    %{state | idle: Process.send_after(self(), :idle, idle_ms(state.agent))}
   end
 
   defp schedule_idle(state), do: state
@@ -1256,7 +1256,9 @@ defmodule Bree.Agents.Server do
   defp crash_check_ms, do: config(:crash_check_ms, 15_000)
   defp config(key, default), do: Application.get_env(:bree, __MODULE__, [])[key] || default
 
-  defp idle_ms, do: Application.get_env(:bree, __MODULE__, [])[:idle_ms] || 30_000
+  # People pause in a conversation, so a front agent stays warm longer than a task's.
+  defp idle_ms(%{kind: "front"}), do: config(:front_idle_ms, 5 * 60_000)
+  defp idle_ms(_agent), do: config(:idle_ms, 30_000)
   defp adopt_ms, do: Application.get_env(:bree, __MODULE__, [])[:adopt_ms] || 2_000
 
   defp provision_wait_ms,

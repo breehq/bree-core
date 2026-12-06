@@ -674,7 +674,7 @@ defmodule Bree.CoordinatorTest do
         {:ok, %{}}
       end)
 
-      configure(idle_ms: 5_000, eviction_wait_ms: 60_000)
+      configure(idle_ms: 5_000, front_idle_ms: 5_000, eviction_wait_ms: 60_000)
     end
 
     defp configure(settings) do
@@ -800,6 +800,11 @@ defmodule Bree.CoordinatorTest do
       end)
 
       assert Repo.get(Run, Repo.reload(held).run_id).error =~ "sandbox was lost"
+
+      # The run fails before the revert is audited.
+      wait_until(fn ->
+        Repo.exists?(from e in Bree.Audit.Event, where: e.action == "agent.reverted")
+      end)
 
       assert [%{data: %{"crash" => "its worker is gone"}}] =
                Repo.all(from e in Bree.Audit.Event, where: e.action == "agent.reverted")
@@ -959,7 +964,7 @@ defmodule Bree.CoordinatorTest do
     @tag :capture_log
     test "a server whose agent was taken over doesn't suspend its sandbox", ctx do
       previous = Application.get_env(:bree, Bree.Agents.Server)
-      Application.put_env(:bree, Bree.Agents.Server, Keyword.put(previous, :idle_ms, 400))
+      Application.put_env(:bree, Bree.Agents.Server, Keyword.put(previous, :front_idle_ms, 400))
       on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
 
       {:ok, conv} = Conversations.create(ctx.scope)
