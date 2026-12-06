@@ -32,6 +32,7 @@ defmodule Bree.Application do
       Bree.Repo.Postgres,
       Bree.Repo.Guard,
       {DNSCluster, query: Application.get_env(:bree, :cluster_query) || :ignore},
+      {Bree.ClusterPeers, Application.get_env(:bree, :cluster_nodes, [])},
       {Phoenix.PubSub, name: Bree.PubSub},
       Bree.Substrate,
       Bree.ActorAuth,

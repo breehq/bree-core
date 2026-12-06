@@ -26,7 +26,7 @@ The core runs on the dev machine (`mix phx.server`); Substrate runs in kind.
 
 `bin/dev core` in the home repo sets these up. Its `ateapi` and TokenReview tokens last 24 hours: run it again when provisioning fails with `invalid bearer token`, or model requests are denied.
 
-Postgres runs in Docker (`docker compose up -d`). The core connects as `bree`, a role without superuser or `BYPASSRLS`, created by `dev/postgres-init.sql` on a fresh volume. The core refuses to start as any other kind of role. Then, here: `mix phx.server`. A fresh database logs a setup code; from there the `bree` CLI does everything (see bree-cli's README).
+Postgres runs in Docker (`docker compose up -d`). The core connects as `bree`, a role without superuser or `BYPASSRLS`, created by `dev/postgres-init.sql` on a fresh volume. The core refuses to start as any other kind of role. Then, from the home repo: `bin/dev core-node 1` and `bin/dev core-node 2`, two clustered nodes. A fresh database logs a setup code; from there the `bree` CLI does everything (see bree-cli's README).
 
 The sandbox spec comes from `bin/dev-deploy` in the substrate repo (`substrate/.dev-sandbox.json`). Each organization gets its own atespace and a runtime for its front agents and generic workspaces, named after the spec's digest. Each build of a repository's environment gets a template and a warm tag, named after its image and runtime, so identical builds share them. bree-egress (`bin/dev egress` in the home repo) resolves model credentials from the core.
 

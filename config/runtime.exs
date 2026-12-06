@@ -11,6 +11,15 @@ config :bree, BreeWeb.Endpoint, http: [port: String.to_integer(System.get_env("P
 # it this node is on its own; rel/env.sh.eex sets up distribution to match.
 if query = System.get_env("BREE_CLUSTER_QUERY"), do: config(:bree, :cluster_query, query)
 
+# Peers named outright, for nodes run side by side in development: node@host, comma-separated.
+if config_env() != :prod do
+  if nodes = System.get_env("BREE_CLUSTER_NODES") do
+    config :bree,
+           :cluster_nodes,
+           nodes |> String.split(",", trim: true) |> Enum.map(&String.to_atom(String.trim(&1)))
+  end
+end
+
 # Where people's browsers reach this server; otherwise each request's own URL is used.
 if url = System.get_env("BREE_PUBLIC_URL"), do: config(:bree, :public_url, url)
 

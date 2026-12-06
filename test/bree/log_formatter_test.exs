@@ -27,8 +27,11 @@ defmodule Bree.LogFormatterTest do
              "level" => "info",
              "org_id" => "o1",
              "build_id" => "b1",
-             "service" => "bree-core"
+             "service" => "bree-core",
+             "node" => node
            } = decoded
+
+    assert node == Atom.to_string(node())
 
     refute Map.has_key?(decoded, "token")
     refute Map.has_key?(decoded, "pid")

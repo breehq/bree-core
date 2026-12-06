@@ -1,7 +1,7 @@
 defmodule Bree.LogFormatter do
   @moduledoc """
   Formats log events as one JSON object per line (ADR 0015): `time`, `level`,
-  `msg`, `service`, and the correlation keys in the event's metadata. Only
+  `msg`, `service`, `node`, and the correlation keys in the event's metadata. Only
   listed keys are written, so metadata can never carry a secret into the logs.
   A message logged with `secret: true` is withheld: only the console sees it.
   """
@@ -28,7 +28,8 @@ defmodule Bree.LogFormatter do
           time: DateTime.to_iso8601(time),
           level: level,
           msg: message(msg),
-          service: "bree-core"
+          service: "bree-core",
+          node: Atom.to_string(node())
         })
       ),
       ?\n

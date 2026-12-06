@@ -133,7 +133,8 @@ mix phx.server
 A fresh database logs a one-time setup code; from there,
 [`bree-cli`](https://github.com/breehq/bree-cli) does everything. To run the
 core against the local cluster (Substrate, the builder and the gateways), use
-the home repo's `bin/dev core`. Run `mix precommit` before committing: it
+the home repo's `bin/dev core`, then `bin/dev core-node 1` and `bin/dev
+core-node 2`: in development the core runs as two clustered nodes. Run `mix precommit` before committing: it
 compiles with warnings as errors, formats and runs the tests.
 
 What's built and what's open is in [docs/first-slice.md](docs/first-slice.md).
