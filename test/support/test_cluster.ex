@@ -55,7 +55,8 @@ defmodule Bree.TestCluster do
       |> Keyword.merge([
         {Bree.Runner, [impl: Bree.TestCluster.Runner]},
         {Bree.Substrate, [impl: Bree.TestCluster.Substrate]},
-        {Bree.Agents.Server, [idle_ms: 600_000, provision_retry_ms: 20, provision_wait_ms: 0]},
+        {Bree.Agents.Server,
+         [idle_ms: 600_000, front_idle_ms: 600_000, provision_retry_ms: 20, provision_wait_ms: 0]},
         {Bree.Agents.Sweeper, [enabled: false]},
         {Bree.Instance, [heartbeat_ms: 500]},
         {:test_node, node()}

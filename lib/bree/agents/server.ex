@@ -1256,8 +1256,8 @@ defmodule Bree.Agents.Server do
   defp crash_check_ms, do: config(:crash_check_ms, 15_000)
   defp config(key, default), do: Application.get_env(:bree, __MODULE__, [])[key] || default
 
-  # People pause in a conversation, so a front agent stays warm longer than a task's.
-  defp idle_ms(%{kind: "front"}), do: config(:front_idle_ms, 5 * 60_000)
+  # A front agent is light: it suspends as each turn ends, freeing its worker.
+  defp idle_ms(%{kind: "front"}), do: config(:front_idle_ms, 0)
   defp idle_ms(_agent), do: config(:idle_ms, 30_000)
   defp adopt_ms, do: Application.get_env(:bree, __MODULE__, [])[:adopt_ms] || 2_000
 

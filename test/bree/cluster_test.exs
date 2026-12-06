@@ -312,6 +312,7 @@ defmodule Bree.ClusterTest do
 
     settings = [
       idle_ms: 600_000,
+      front_idle_ms: 600_000,
       provision_retry_ms: 20,
       provision_wait_ms: 0,
       eviction_wait_ms: 4_000
