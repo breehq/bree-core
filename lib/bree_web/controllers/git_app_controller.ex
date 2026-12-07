@@ -75,7 +75,7 @@ defmodule BreeWeb.GitAppController do
     with true <- valid_state?(expected, state) || :stale,
          {:ok, user} <- allowed(conn),
          {:ok, app} <- App.complete(code, user && user.id) do
-      if user, do: installed(conn, app), else: redirect(conn, to: "/auth/github")
+      created_page(conn, app, user == nil)
     else
       :stale ->
         error(conn, "Stale link", "Start again with bree git connect github.")
@@ -96,12 +96,15 @@ defmodule BreeWeb.GitAppController do
 
   def created(conn, _params), do: error(conn, "Not created", "GitHub didn't send a code.")
 
-  defp installed(conn, app) do
-    Pages.render(conn, :message, "GitHub App", %{
-      heading: "Created #{app.name}",
-      tone: :ok,
-      body: "Now install it on the repositories Bree should work in.",
-      link: {"Install on GitHub", app.html_url <> "/installations/new"}
+  defp created_page(conn, app, bootstrap) do
+    Pages.render(conn, :git_app_created, "GitHub App", %{
+      app: app,
+      permissions: App.settings_url(app) <> "/permissions",
+      next:
+        if(bootstrap,
+          do: {"Continue to sign in", "/auth/github"},
+          else: {"Install on GitHub", app.html_url <> "/installations/new"}
+        )
     })
   end
 

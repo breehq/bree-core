@@ -37,7 +37,7 @@ defmodule Bree.Auth.Providers.GitHub do
   def identity(%{"code" => code}, redirect_uri) when is_binary(code) do
     with {:ok, token} <- exchange(code, redirect_uri),
          {:ok, user} <- get(token, "/user"),
-         {:ok, emails} <- get(token, "/user/emails") do
+         {:ok, emails} <- emails(token) do
       {:ok,
        %{
          provider: id(),
@@ -88,6 +88,24 @@ defmodule Bree.Auth.Providers.GitHub do
     end
   end
 
+  # A manifest can't ask for account permissions, so an app reads emails only once
+  # its owner grants "Email addresses" in its settings.
+  defp emails(token) do
+    case get(token, "/user/emails") do
+      {:error, {:status, s}} when s in [403, 404] ->
+        {:error,
+         "GitHub didn't let Bree read your email addresses. The app's owner grants it at " <>
+           App.settings_url(App.get()) <>
+           "/permissions: under Account permissions, set Email addresses to Read-only and save. Then sign in again."}
+
+      {:error, {:status, s}} ->
+        {:error, "GitHub answered #{s} for /user/emails"}
+
+      other ->
+        other
+    end
+  end
+
   defp get(token, path) do
     req()
     |> Req.get(
@@ -96,6 +114,7 @@ defmodule Bree.Auth.Providers.GitHub do
     )
     |> case do
       {:ok, %{status: 200, body: body}} -> {:ok, body}
+      {:ok, %{status: s}} when path == "/user/emails" -> {:error, {:status, s}}
       {:ok, %{status: s}} -> {:error, "GitHub answered #{s} for #{path}"}
       {:error, e} -> {:error, "couldn't reach GitHub: #{Exception.message(e)}"}
     end

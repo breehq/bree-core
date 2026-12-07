@@ -10,6 +10,7 @@ defmodule Bree.GitApp do
     field :name, :string
     field :client_id, :string
     field :owner, :string
+    field :owner_type, :string
     field :html_url, :string
     field :created_by_id, :binary_id
     timestamps()

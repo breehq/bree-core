@@ -1,0 +1,11 @@
+<h1 class="ok">Created <%= @app.name %></h1>
+<p class="lead">One more setting first. GitHub doesn't let a new app ask for it, and Bree needs it to read the verified email addresses people sign in with.</p>
+<ol>
+  <li>Open the app's permissions on GitHub.</li>
+  <li>Under <strong>Account permissions</strong>, set <strong>Email addresses</strong> to <strong>Read-only</strong>.</li>
+  <li>Save changes, then come back here.</li>
+</ol>
+<div class="stack">
+  <a class="button" href="<%= @permissions %>" target="_blank" rel="noopener">Open the app's permissions</a>
+  <a class="button primary" href="<%= elem(@next, 1) %>"><%= elem(@next, 0) %></a>
+</div>

@@ -21,8 +21,7 @@ defmodule Bree.GitProviders.GitHub.App do
     "contents" => "write",
     "pull_requests" => "write",
     "issues" => "write",
-    "metadata" => "read",
-    "email_addresses" => "read"
+    "metadata" => "read"
   }
   @events ~w(issue_comment issues pull_request pull_request_review pull_request_review_comment push)
 
@@ -67,6 +66,12 @@ defmodule Bree.GitProviders.GitHub.App do
       {:error, :invalid_name}
     end
   end
+
+  @doc "The app's settings on GitHub, under its owner's account or organization."
+  def settings_url(%GitApp{owner_type: "Organization", owner: owner, slug: slug}),
+    do: web_url() <> "/organizations/#{owner}/settings/apps/#{slug}"
+
+  def settings_url(%GitApp{slug: slug}), do: web_url() <> "/settings/apps/#{slug}"
 
   @doc "Whether GitHub can deliver to `url`: not a loopback, private or link-local address, nor a local name."
   def public?(url) do
@@ -141,6 +146,7 @@ defmodule Bree.GitProviders.GitHub.App do
               name: body["name"],
               client_id: body["client_id"],
               owner: get_in(body, ["owner", "login"]),
+              owner_type: get_in(body, ["owner", "type"]),
               html_url: body["html_url"],
               created_by_id: user_id
             })

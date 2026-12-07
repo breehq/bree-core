@@ -36,7 +36,7 @@ defmodule BreeWeb.GitAppFlowTest do
         client_secret: "cs",
         webhook_secret: "ws",
         pem: "test-private-key",
-        owner: %{login: "someone"},
+        owner: %{login: "someone", type: "User"},
         html_url: "https://github.com/apps/bree-dev"
       })
     end)
@@ -62,7 +62,9 @@ defmodule BreeWeb.GitAppFlowTest do
 
     stub_conversion()
     conn = get(conn, "/git/github/app/created", %{code: "c0de", state: state})
-    assert html_response(conn, 200) =~ "https://github.com/apps/bree-dev/installations/new"
+    html = html_response(conn, 200)
+    assert html =~ "https://github.com/apps/bree-dev/installations/new"
+    assert html =~ "https://github.com/settings/apps/bree-dev/permissions"
 
     assert %GitApp{slug: "bree-dev", owner: "someone", app_id: "42"} = App.get()
     assert {:ok, "ws"} = App.webhook_secret()
@@ -125,7 +127,9 @@ defmodule BreeWeb.GitAppFlowTest do
 
     stub_conversion()
     conn = get(conn, "/git/github/app/created", %{code: "c0de", state: state})
-    assert redirected_to(conn) == "/auth/github"
+    html = html_response(conn, 200)
+    assert html =~ "https://github.com/settings/apps/bree-dev/permissions"
+    assert html =~ ~s(href="/auth/github")
     assert %GitApp{slug: "bree-dev", created_by_id: nil} = App.get()
 
     conn = get(conn, "/auth/github")
@@ -159,6 +163,28 @@ defmodule BreeWeb.GitAppFlowTest do
     assert Bree.People.instance_admin?(ada)
   end
 
+  test "an app without email access says where to grant it" do
+    Bree.Fixtures.github_app!()
+    conn = get(build_conn(), "/auth/github")
+    query = redirected_to(conn) |> URI.parse() |> Map.get(:query) |> URI.decode_query()
+
+    Req.Test.stub(Bree.Auth.Providers.GitHub, fn conn ->
+      case conn.request_path do
+        "/login/oauth/access_token" -> Req.Test.json(conn, %{access_token: "ghu_test"})
+        "/user" -> Req.Test.json(conn, %{id: 1, login: "ada", name: "Ada"})
+        "/user/emails" -> conn |> Plug.Conn.put_status(403) |> Req.Test.json(%{message: "no"})
+      end
+    end)
+
+    html =
+      conn
+      |> get("/auth/github/callback", %{code: "c", state: query["state"]})
+      |> html_response(403)
+
+    assert html =~ "https://github.com/settings/apps/bree-test/permissions"
+    assert html =~ "Email addresses"
+  end
+
   test "without a setup code, a stranger can't create the app" do
     device =
       build_conn() |> post("/api/v0/auth/device", %{client_label: "x"}) |> json_response(200)
@@ -186,13 +212,15 @@ defmodule BreeWeb.GitAppFlowTest do
         client_id: "Iv1.abc",
         client_secret: "cs",
         pem: "test-private-key",
-        owner: %{login: "someone"},
+        owner: %{login: "acme", type: "Organization"},
         html_url: "https://github.com/apps/bree-local"
       })
     end)
 
     conn = get(conn, "/git/github/app/created", %{code: "c0de", state: state})
-    assert html_response(conn, 200) =~ "Created Bree local"
+    html = html_response(conn, 200)
+    assert html =~ "Created Bree local"
+    assert html =~ "https://github.com/organizations/acme/settings/apps/bree-local/permissions"
     assert {:error, :not_found} = App.webhook_secret()
   end
 
