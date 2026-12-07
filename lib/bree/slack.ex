@@ -222,6 +222,63 @@ defmodule Bree.Slack do
   def connections(%Scope{org: org}),
     do: Repo.all(from c in Connection, where: c.org_id == ^org.id, order_by: c.inserted_at)
 
+  @doc """
+  Sends `text` to a person in the organization's Slack workspace as a direct
+  message from Bree. `who` is their member id (`U…`) or `@name`. Only for
+  delivering what an owner chose to send: it says nothing about who they are.
+  """
+  def direct_message(%Scope{} = scope, who, text) when is_binary(who) do
+    with {:ok, connection} <- only_connection(scope),
+         {:ok, token} <- bot_token(connection),
+         {:ok, user_id} <- slack_user(token, String.trim(who), connection.team_name),
+         {:ok, _} <- API.call(token, "chat.postMessage", %{channel: user_id, text: text}) do
+      {:ok, %{team_id: connection.team_id, user: user_id}}
+    else
+      {:error, {:rate_limited, s}} -> {:error, "Slack is rate limiting Bree; try again in #{s}s"}
+      {:error, message} when is_binary(message) -> {:error, message}
+    end
+  end
+
+  defp only_connection(scope) do
+    case Enum.filter(connections(scope), &(&1.status == "active")) do
+      [connection] -> {:ok, connection}
+      [] -> {:error, "the organization has no Slack workspace connected: bree slack connect"}
+      _ -> {:error, "the organization has several Slack workspaces; share the link instead"}
+    end
+  end
+
+  defp slack_user(_token, "U" <> _ = id, _team) do
+    if id =~ ~r/^U[A-Z0-9]{2,}$/, do: {:ok, id}, else: {:error, "#{id} isn't a Slack member id"}
+  end
+
+  defp slack_user(token, "@" <> name, team),
+    do: find_user(token, String.downcase(name), team, nil)
+
+  defp slack_user(_token, who, _team),
+    do: {:error, "name them as @name or by member id, not #{who}"}
+
+  defp find_user(token, name, team, cursor) do
+    with {:ok, body} <- API.call(token, "users.list", %{limit: 200, cursor: cursor}) do
+      matches =
+        for u <- body["members"] || [],
+            u["deleted"] != true and u["is_bot"] != true and u["id"] != "USLACKBOT",
+            name in Enum.map(
+              [u["name"], get_in(u, ["profile", "display_name"])],
+              &String.downcase(&1 || "")
+            ),
+            do: u["id"]
+
+      next = get_in(body, ["response_metadata", "next_cursor"])
+
+      case matches do
+        [id] -> {:ok, id}
+        [_ | _] -> {:error, "several people in #{team} go by @#{name}; use their member id"}
+        [] when next not in [nil, ""] -> find_user(token, name, team, next)
+        [] -> {:error, "nobody in #{team} goes by @#{name}"}
+      end
+    end
+  end
+
   @doc "Disconnects a workspace: revokes the bot token at Slack and forgets it."
   def disconnect(%Scope{org: org, principal: %{role: "owner"} = principal}, team_id) do
     case Repo.get_by(Connection, org_id: org.id, team_id: team_id) do

@@ -13,6 +13,7 @@ defmodule Bree.Invitations.Invitation do
     field :status, :string
     field :accepted_by_id, :binary_id
     field :expires_at, :utc_datetime_usec
+    field :token_hash, :binary, redact: true
     timestamps()
   end
 

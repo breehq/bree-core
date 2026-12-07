@@ -1,0 +1,11 @@
+<h1 class="ok">You've joined <%= @org.name %></h1>
+<%= if @slack != [] do %>
+  <p class="lead">Talk to Bree by mentioning it in Slack. Link your Slack account first, so Bree knows it's you.</p>
+  <div class="stack">
+    <%= for c <- @slack do %>
+      <a class="button primary" href="/slack/link?team=<%= c.team_id %>">Link your account in <%= c.team_name %></a>
+    <% end %>
+  </div>
+<% end %>
+<p>From a terminal, the <code>bree</code> CLI signs in with:</p>
+<div class="note"><code>bree auth login --server <%= @server %></code></div>

@@ -74,9 +74,20 @@ defmodule BreeWeb.SignInController do
         not_found(conn)
 
       {:error, :not_invited} ->
-        if Bree.Auth.SetupCodes.needed?(),
-          do: refuse(conn, "This install isn't set up yet", setup_hint()),
-          else: refuse(conn, "You need an invitation", invite_hint())
+        cond do
+          Bree.Auth.SetupCodes.needed?() ->
+            refuse(conn, "This install isn't set up yet", setup_hint())
+
+          String.starts_with?(get_session(conn, :return_to) || "", "/invite/") ->
+            refuse(
+              conn,
+              "That account isn't the invited one",
+              "Sign in with the GitHub account that has verified the email the invitation was sent to, then open the link again."
+            )
+
+          true ->
+            refuse(conn, "You need an invitation", invite_hint())
+        end
 
       {:error, :email_taken} ->
         refuse(conn, "That email belongs to another account", "Sign in the way you did before.")

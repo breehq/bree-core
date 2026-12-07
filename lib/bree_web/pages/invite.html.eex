@@ -1,0 +1,18 @@
+<h1>Join <%= @org.name %> on Bree</h1>
+<p class="lead"><%= @inviter %> invited <strong><%= @invitation.email %></strong> to join as <%= if @invitation.role == "owner" do %>an owner<% else %>a member<% end %>.</p>
+<%= cond do %>
+  <% @user == nil -> %>
+    <p>Sign in with the GitHub account that has verified <%= @invitation.email %>.</p>
+    <a class="button primary" href="/invite/<%= @token %>/signin">Sign in to accept</a>
+  <% @matches -> %>
+    <form method="post" action="/invite/<%= @token %>/accept">
+      <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+      <button class="primary" type="submit">Join as <%= @user.name %></button>
+    </form>
+  <% true -> %>
+    <div class="note error">You're signed in as <%= @user.name %>, whose verified emails don't include <%= @invitation.email %>. Sign out, then open this link again and sign in with the account that has it.</div>
+    <form method="post" action="/signout">
+      <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+      <button type="submit">Sign out</button>
+    </form>
+<% end %>

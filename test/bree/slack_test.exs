@@ -333,6 +333,7 @@ defmodule Bree.SlackTest do
       assert stream_rest("", 5_000) =~ "steered: From Ada"
       refute_received {:slack, "chat.startStream", _}
       refute_received {:slack, "chat.postMessage", _}
+      _ = :sys.get_state(server(ctx, "500.1"))
       assert %Post{status: "posted", ts: ^ts} = Repo.one!(Post)
       settle()
     end
@@ -676,6 +677,35 @@ defmodule Bree.SlackTest do
 
     assert ms >= 2_000
     settle()
+  end
+
+  test "Bree sends a direct message to someone named by @name or member id", %{scope: scope} do
+    members = [
+      %{id: "UCAROL", name: "carol", profile: %{display_name: "Carol W"}},
+      %{id: "UBOT", name: "carol", is_bot: true, profile: %{}},
+      %{id: "UOLD", name: "carol.w", deleted: true, profile: %{display_name: "Carol W"}},
+      %{id: "UDAN", name: "dan", profile: %{display_name: "Carol W"}}
+    ]
+
+    stub_slack(%{
+      "users.list" => %{ok: true, members: members, response_metadata: %{next_cursor: ""}}
+    })
+
+    assert {:ok, %{user: "UCAROL"}} = Slack.direct_message(scope, "@Carol", "hello")
+    assert_receive {:slack, "chat.postMessage", %{"channel" => "UCAROL", "text" => "hello"}}
+
+    assert {:ok, %{user: "UDAN"}} = Slack.direct_message(scope, "UDAN", "hi")
+
+    assert {:error, "several people in Acme Slack go by @carol w" <> _} =
+             Slack.direct_message(scope, "@carol w", "x")
+
+    assert {:error, "nobody in Acme Slack goes by @erin"} =
+             Slack.direct_message(scope, "@erin", "x")
+
+    assert {:error, "name them as @name or by member id, not carol"} =
+             Slack.direct_message(scope, "carol", "x")
+
+    refute_received {:slack, "chat.postMessage", %{"text" => "x"}}
   end
 
   test "each mention catches up on the thread since Bree last took a message in", _ctx do

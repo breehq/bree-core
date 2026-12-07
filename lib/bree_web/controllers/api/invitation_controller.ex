@@ -3,8 +3,10 @@ defmodule BreeWeb.Api.InvitationController do
   use BreeWeb, :controller
 
   import BreeWeb.Api.Auth
-  alias Bree.Invitations
+  require Logger
+  alias Bree.{Audit, Invitations, Slack}
   alias BreeWeb.Api.{Errors, JSON}
+  alias BreeWeb.URLs
 
   plug :require_scope, "setup" when action in [:create, :delete]
 
@@ -15,12 +17,23 @@ defmodule BreeWeb.Api.InvitationController do
     json(conn, %{invitations: Enum.map(Invitations.list(conn.assigns.scope), &JSON.render/1)})
   end
 
+  # `slack`: also send the link to this person in the organization's Slack workspace,
+  # as @name or a member id. The invitation stands whether or not that succeeds.
   def create(conn, params) do
-    case Invitations.create(conn.assigns.scope, Map.take(params, ["email", "role"])) do
-      {:ok, invitation, result} ->
+    scope = conn.assigns.scope
+
+    case Invitations.create(scope, Map.take(params, ["email", "role"])) do
+      {:ok, invitation, result, token} ->
+        url = URLs.base(conn) <> "/invite/" <> token
+
         conn
         |> put_status(if result == :created, do: 201, else: 200)
-        |> json(%{invitation: JSON.render(invitation), result: result})
+        |> json(%{
+          invitation: JSON.render(invitation),
+          result: result,
+          url: url,
+          slack: slack(scope, params["slack"], invitation, url)
+        })
 
       {:error, :not_an_owner} ->
         not_owner(conn)
@@ -45,6 +58,30 @@ defmodule BreeWeb.Api.InvitationController do
 
       {:error, :not_found} ->
         Errors.send_error(conn, 404, "not_found", "no pending invitation #{id}")
+    end
+  end
+
+  defp slack(_scope, who, _invitation, _url) when who in [nil, ""], do: nil
+
+  defp slack(scope, who, invitation, url) do
+    text =
+      "#{scope.principal.name} invited you to #{scope.org.name} on Bree. " <>
+        "<#{url}|Join #{scope.org.name}>: it signs you in with GitHub, as #{invitation.email}. " <>
+        "The link works once, until #{Calendar.strftime(invitation.expires_at, "%B %-d")}."
+
+    case Slack.direct_message(scope, who, text) do
+      {:ok, %{user: user}} ->
+        Audit.record!(scope.org.id, "invitation.sent",
+          principal_id: scope.principal.id,
+          subject: invitation,
+          data: %{via: "slack", slack_user: user}
+        )
+
+        %{status: "sent", user: user}
+
+      {:error, message} ->
+        Logger.warning("sending invitation #{invitation.id} in Slack failed: #{message}")
+        %{status: "failed", error: message}
     end
   end
 

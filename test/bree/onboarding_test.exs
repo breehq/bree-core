@@ -50,13 +50,20 @@ defmodule Bree.OnboardingTest do
     assert scope.principal.role == "owner"
     assert scope.principal.handle == "ada"
 
-    {:ok, inv, :created} =
+    {:ok, inv, :created, first} =
       Repo.with_org(org.id, fn -> Invitations.create(scope, %{email: "Bob@Acme.test"}) end)
 
     assert inv.email == "bob@acme.test"
+    assert {:ok, %{id: id}, %{slug: "acme"}, inviter} = Invitations.by_token(first)
+    assert is_binary(inviter)
+    assert id == inv.id
 
-    assert {:ok, _, :unchanged} =
+    # Inviting again keeps the invitation and replaces its link.
+    assert {:ok, _, :unchanged, second} =
              Repo.with_org(org.id, fn -> Invitations.create(scope, %{email: "bob@acme.test"}) end)
+
+    assert {:error, :invalid_link} = Invitations.by_token(first)
+    assert {:ok, _, _, _} = Invitations.by_token(second)
 
     assert {:error, :not_invited} = People.sign_in(identity("eve@evil.test"))
     {:ok, bob, :created} = People.sign_in(identity("bob@acme.test"))

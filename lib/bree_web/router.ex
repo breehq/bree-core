@@ -134,6 +134,9 @@ defmodule BreeWeb.Router do
     post "/device/approve", DeviceController, :approve
     post "/device/deny", DeviceController, :deny
 
+    get "/invite/:token", InviteController, :show
+    get "/invite/:token/signin", InviteController, :sign_in
+    post "/invite/:token/accept", InviteController, :accept
     get "/signin", SignInController, :new
     get "/signin/done", SignInController, :done
     post "/signout", SignInController, :delete
