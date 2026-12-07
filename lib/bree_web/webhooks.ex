@@ -23,7 +23,7 @@ defmodule BreeWeb.Webhooks do
   end
 
   defp available(conn, _opts) do
-    if Bree.Owning.verified?(), do: conn, else: conn |> send_resp(503, "") |> halt()
+    if Bree.Owning.verified?(), do: conn, else: conn |> closing() |> send_resp(503, "") |> halt()
   end
 
   # Slack wants an answer within 3 seconds: messages are recorded, then handled.
@@ -48,37 +48,50 @@ defmodule BreeWeb.Webhooks do
 
   post "/webhooks/:provider" do
     with {:ok, provider} <- known(provider),
-         {:ok, body, conn} <- read(conn, @max_body),
-         {:ok, delivery} <- provider.verify_webhook(conn.req_headers, body) do
-      case GitWebhooks.receive(provider, delivery, body) do
-        :accepted -> send_resp(conn, 202, "")
-        :ignored -> send_resp(conn, 202, "")
-        :duplicate -> send_resp(conn, 200, "")
-        {:error, :malformed} -> send_resp(conn, 400, "")
+         {:ok, body, conn} <- read(conn, @max_body) do
+      case provider.verify_webhook(conn.req_headers, body) do
+        {:ok, delivery} ->
+          case GitWebhooks.receive(provider, delivery, body) do
+            :accepted -> send_resp(conn, 202, "")
+            :ignored -> send_resp(conn, 202, "")
+            :duplicate -> send_resp(conn, 200, "")
+            {:error, :malformed} -> send_resp(conn, 400, "")
+          end
+
+        {:error, :not_configured} ->
+          refuse(conn, 503, :not_configured)
+
+        {:error, reason} ->
+          refuse(conn, 401, reason)
       end
     else
-      :not_found -> send_resp(conn, 404, "")
+      :not_found -> conn |> closing() |> send_resp(404, "")
       {:error, :too_large, conn} -> refuse(conn, 413, :too_large)
-      {:error, :not_configured} -> refuse(conn, 503, :not_configured)
-      {:error, reason} -> refuse(conn, 401, reason)
+      {:error, :malformed} -> conn |> closing() |> send_resp(400, "")
     end
   end
 
   match _ do
-    send_resp(conn, 404, "")
+    conn |> closing() |> send_resp(404, "")
   end
 
   defp slack(conn, handle) do
     conn = Plug.Conn.put_private(conn, :provider, "slack")
 
-    with {:ok, body, conn} <- read(conn, @max_slack_body),
-         :ok <- Events.verify(conn.req_headers, body) do
-      handle.(body)
-    else
-      {:error, :too_large, conn} -> refuse(conn, 413, :too_large)
-      {:error, :not_configured} -> refuse(conn, 503, :not_configured)
-      {:error, :malformed} -> send_resp(conn, 400, "")
-      {:error, reason} -> refuse(conn, 401, reason)
+    case read(conn, @max_slack_body) do
+      {:ok, body, conn} ->
+        case Events.verify(conn.req_headers, body) do
+          :ok -> handle.(body)
+          {:error, :not_configured} -> refuse(conn, 503, :not_configured)
+          {:error, :malformed} -> send_resp(conn, 400, "")
+          {:error, reason} -> refuse(conn, 401, reason)
+        end
+
+      {:error, :too_large, conn} ->
+        refuse(conn, 413, :too_large)
+
+      {:error, :malformed} ->
+        conn |> closing() |> send_resp(400, "")
     end
   end
 
@@ -102,6 +115,9 @@ defmodule BreeWeb.Webhooks do
       provider: conn.path_params["provider"] || conn.private[:provider]
     )
 
-    send_resp(conn, status, "")
+    conn |> closing() |> send_resp(status, "")
   end
+
+  # A refused request's body may be partly unread; the connection mustn't carry it into the next one.
+  defp closing(conn), do: put_resp_header(conn, "connection", "close")
 end
