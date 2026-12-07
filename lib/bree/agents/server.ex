@@ -194,6 +194,7 @@ defmodule Bree.Agents.Server do
       follower: nil,
       idle: nil,
       unreachable_since: nil,
+      wait_reason: nil,
       failed_at: nil,
       evict: nil,
       resuming: nil,
@@ -609,26 +610,56 @@ defmodule Bree.Agents.Server do
     with {:ok, _} <- put_git(state, principal),
          {:ok, _} <- Runner.send_acp(target(state), prompt) do
       Agents.update_message!(message, status: "sent", sent_at: now())
-      {:ok, %{state | unreachable_since: nil, resuming: nil}}
+      waited(state, "woke")
+      {:ok, %{state | unreachable_since: nil, wait_reason: nil, resuming: nil}}
     else
       # Waking needs a worker with room; one frees up when another agent goes idle.
       {:error, %{status: status} = e} when status in [nil, 502, 503, 504] ->
         since = state.unreachable_since || now_ms()
 
         if now_ms() - since < unreachable_wait_ms(state) do
+          reason = waiting_reason(e.message)
           Logger.warning("#{state.agent.actor_name} is unreachable (#{e.message}); retrying")
-          Agents.broadcast(state.agent.id, {:waiting, waiting_reason(e.message)})
+          Agents.broadcast(state.agent.id, {:waiting, reason})
           Process.send_after(self(), :kick, 2_000)
-          {:retry, %{state | unreachable_since: since}}
+
+          {:retry,
+           %{state | unreachable_since: since, wait_reason: worse(state.wait_reason, reason)}}
         else
+          waited(state, "gave up")
           failed(message, "the agent's sandbox stayed unreachable: #{e.message}", state)
-          {:ok, %{state | unreachable_since: nil}}
+          {:ok, %{state | unreachable_since: nil, wait_reason: nil}}
         end
 
       {:error, e} ->
         failed(message, e.message, state)
         {:ok, state}
     end
+  end
+
+  # A wait for a worker with room means the pool is too small for the load.
+  defp worse(:no_room, _), do: :no_room
+  defp worse(_, reason), do: reason
+
+  defp waited(%{unreachable_since: nil}, _outcome), do: :ok
+
+  defp waited(state, outcome) do
+    ms = now_ms() - state.unreachable_since
+    reason = state.wait_reason || :waking
+
+    :telemetry.execute([:bree, :agent, :wake_wait], %{duration_ms: ms}, %{
+      reason: reason,
+      kind: state.agent.kind,
+      outcome: outcome
+    })
+
+    Logger.info(
+      "#{state.agent.actor_name} #{outcome} after waiting #{ms} ms" <>
+        if(reason == :no_room, do: " for a worker with room", else: " to wake"),
+      wait_reason: reason,
+      waited_ms: ms,
+      agent_kind: state.agent.kind
+    )
   end
 
   defp waiting_reason(error) do

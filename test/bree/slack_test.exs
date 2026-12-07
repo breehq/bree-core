@@ -645,6 +645,17 @@ defmodule Bree.SlackTest do
     settle()
 
     # The sandbox can't be reached for a while.
+    test_pid = self()
+    handler = "wake-wait-#{inspect(test_pid)}"
+
+    :telemetry.attach(
+      handler,
+      [:bree, :agent, :wake_wait],
+      fn _, measurements, meta, _ -> send(test_pid, {:wake_wait, measurements, meta}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
     Bree.FakeRunner.unreachable(2)
     stub_slack(%{"conversations.replies" => %{ok: true, messages: []}})
     Events.receive(event(mention("UADA", "450.2", "again", %{"thread_ts" => "450.1"})))
@@ -658,6 +669,12 @@ defmodule Bree.SlackTest do
 
     assert reply(10_000) =~ "again"
     assert [%Post{status: "posted"}] = Repo.all(from p in Post, where: p.kind == "waiting")
+
+    assert_receive {:wake_wait, %{duration_ms: ms},
+                    %{reason: :waking, kind: "front", outcome: "woke"}},
+                   5_000
+
+    assert ms >= 2_000
     settle()
   end
 

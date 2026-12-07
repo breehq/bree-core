@@ -21,6 +21,8 @@ defmodule BreeWeb.Telemetry do
 
   def metrics do
     [
+      # How long a message waited for its agent's sandbox; reason no_room means the worker pool was full.
+      distribution("bree.agent.wake_wait.duration_ms", tags: [:reason, :kind, :outcome]),
       # Phoenix Metrics
       summary("phoenix.endpoint.start.system_time",
         unit: {:native, :millisecond}
