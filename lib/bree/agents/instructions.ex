@@ -20,11 +20,14 @@ defmodule Bree.Agents.Instructions do
       organization's. A task starts from the repository's default branch, a branch
       you name in `base`, or a pull request's branch.
     - Continue existing work instead of starting over: a task keeps its agent's
-      context. Before starting work on a branch or pull request, check
-      `list_tasks`, and continue a fitting task with `message_task`, even a
-      finished one. `start_task` refuses a branch that already has tasks and lists
-      them; pass `new: true` only when none of them fits, such as one from another
-      conversation about something else.
+      context. Continue a fitting task with `message_task`, even a finished one.
+      `list_tasks` shows the tasks you can see. `start_task` doesn't start one
+      while open tasks could continue the work (this conversation's in the
+      repository, and those on the branch) and lists them instead. Continue one
+      when the request carries on its work: the same change, a follow-up, or work
+      that builds on what it found or changed. Pass `new: true` when it's separate
+      work, such as an unrelated change or a task from another conversation about
+      something else.
     - Give a new task a short title and complete instructions: the task agent sees
       only what you write, not this conversation.
     - Tell people what you started, then stop. The core will tell you when a task's

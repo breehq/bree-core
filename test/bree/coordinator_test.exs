@@ -424,6 +424,61 @@ defmodule Bree.CoordinatorTest do
     stop_servers()
   end
 
+  test "a conversation's open tasks in a repository are offered to continue, from any base, until the agent asks for a new one",
+       ctx do
+    {:ok, conv} = Conversations.create(ctx.scope)
+    front = Repo.reload(conv.front_agent)
+    tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
+    ask = fn title -> %{"title" => title, "instructions" => title, "repository" => "acme/api"} end
+
+    {:ok, %{task_id: id}} = StartTask.call(tool_ctx, ask.("Summarize the repository"))
+    {:ok, task} = Tasks.get(ctx.org.id, id)
+    assert task.branch == nil
+    wait_for_message(front, "core", 1)
+
+    assert {:ok, %{started: false, reason: reason, existing: [offered]}} =
+             StartTask.call(tool_ctx, ask.("Edit the README"))
+
+    assert reason =~ "message_task"
+    assert %{task_id: ^id, in_this_conversation: true, branch: nil} = offered
+
+    assert {:ok, %{started: false, existing: [%{task_id: ^id}]}} =
+             StartTask.call(tool_ctx, Map.put(ask.("Edit the README"), "base", "feature/x"))
+
+    assert [%{id: ^id}] = Tasks.continuable(ctx.org.id, ctx.ada, conv.id, ctx.repo, nil)
+    assert Tasks.continuable(ctx.org.id, ctx.ada, nil, ctx.repo, nil) == []
+
+    {:ok, other} = Conversations.create(ctx.scope)
+    other_ctx = %{tool_ctx | agent: Repo.reload(other.front_agent)}
+    assert {:ok, %{task_id: elsewhere}} = StartTask.call(other_ctx, ask.("Unrelated"))
+    assert elsewhere != id
+
+    assert {:ok, %{task_id: separate}} =
+             StartTask.call(tool_ctx, Map.put(ask.("Separate work"), "new", true))
+
+    assert separate not in [id, elsewhere]
+
+    assert {:ok, %{started: false, existing: offered}} =
+             StartTask.call(tool_ctx, ask.("More"))
+
+    assert Enum.sort(Enum.map(offered, & &1.task_id)) == Enum.sort([id, separate])
+
+    for t <- [id, separate],
+        do: {:ok, _} = Tasks.cancel(elem(Tasks.get(ctx.org.id, t), 1), ctx.ada)
+
+    assert {:ok, %{task_id: _}} = StartTask.call(tool_ctx, ask.("After cancelling"))
+
+    direct = %{title: "Direct", intent: "x", repository: "acme/api"}
+    {:ok, first} = Tasks.start(ctx.ada, direct)
+
+    assert {:ok, second} = Tasks.start(ctx.ada, direct),
+           "without a conversation, only a branch's tasks are offered"
+
+    assert first.id != second.id
+
+    stop_servers()
+  end
+
   test "an agent waits for its organization's runtime, then sends its queued message", ctx do
     Repo.update_all(Bree.Runtimes.Runtime, set: [status: "provisioning", template: nil])
     {:ok, conv} = Conversations.create(ctx.scope)

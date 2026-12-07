@@ -31,9 +31,9 @@ defmodule Bree.Tasks do
       when it defines several. A repository that defines none gets the generic
       environment.
 
-  The principal must be able to read the repository. When tasks they can see
-  already work on the branch, the task isn't started and they're returned as
-  `{:error, {:existing, tasks}}`, unless `new` is true.
+  The principal must be able to read the repository. When open tasks could
+  continue the work (`continuable/5`), the task isn't started and they're
+  returned as `{:error, {:existing, tasks}}`, unless `new` is true.
   """
   def start(%Principal{} = principal, attrs, opts \\ []) do
     changeset = Task.changeset(%Task{}, attrs)
@@ -155,16 +155,25 @@ defmodule Bree.Tasks do
      }}
   end
 
-  defp no_existing(_org_id, _principal, _origin, _repo, %{branch: nil}, _new), do: :ok
   defp no_existing(_org_id, _principal, _origin, _repo, _base, true), do: :ok
 
   defp no_existing(org_id, principal, origin, repo, base, false) do
-    filters = %{repository_id: repo.id, branch: base.branch, open: true}
-
-    case visible(org_id, principal, origin, filters) do
+    case continuable(org_id, principal, origin, repo, base.branch) do
       [] -> :ok
       tasks -> {:error, {:existing, tasks}}
     end
+  end
+
+  @doc """
+  The open tasks `principal` can see that a new task in `repo` on `branch`
+  (nil for the default branch) could continue instead: those `conversation_id`
+  started in the repository, and those working on the branch.
+  """
+  def continuable(_org_id, _principal, nil, _repo, nil), do: []
+
+  def continuable(org_id, principal, conversation_id, repo, branch) do
+    filters = %{repository_id: repo.id, open: true, continues: {conversation_id, branch}}
+    visible(org_id, principal, conversation_id, filters)
   end
 
   defp fetch(repo, branch) do
@@ -190,6 +199,7 @@ defmodule Bree.Tasks do
         {:pull_request, number}, q -> where(q, [t], t.pull_request == ^number)
         {:status, status}, q -> where(q, [t], t.status == ^status)
         {:open, true}, q -> where(q, [t], t.status != "cancelled")
+        {:continues, {conv, branch}}, q -> where(q, ^continues(conv, branch))
         _, q -> q
       end)
 
@@ -207,6 +217,12 @@ defmodule Bree.Tasks do
       &(from_conversation?(&1, conversation_id) or MapSet.member?(readable, &1.repository_id))
     )
   end
+
+  defp continues(nil, branch), do: dynamic([t], t.branch == ^branch)
+  defp continues(conversation_id, nil), do: dynamic([t], t.conversation_id == ^conversation_id)
+
+  defp continues(conversation_id, branch),
+    do: dynamic([t], t.conversation_id == ^conversation_id or t.branch == ^branch)
 
   @doc "Filters for `visible/4` from request parameters: `repository` (a path), `branch`, `pull_request`, `status`, `open`."
   def filters(org_id, params) do

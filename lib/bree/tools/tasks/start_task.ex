@@ -10,9 +10,13 @@ defmodule Bree.Tools.Tasks.StartTask do
   def description,
     do:
       "Starts a task: a task agent works in a workspace of one repository and reports back. " <>
-        "The task agent sees only `instructions`, so make them complete. When tasks you can " <>
-        "see already work on the branch, nothing starts and they're returned: continue one " <>
-        "with message_task, or pass `new: true`. Returns the task's id."
+        "The task agent sees only `instructions`, so make them complete. When open tasks " <>
+        "could continue the work (this conversation's tasks in the repository, and tasks on " <>
+        "the branch), nothing starts and they're returned. Then choose: when the request " <>
+        "carries on one's work (the same change, its follow-ups, or work that builds on what " <>
+        "it found or changed), send it to that task with message_task, so its agent keeps " <>
+        "its context; when it's separate work, call again with `new: true`. Returns the " <>
+        "task's id."
 
   @impl true
   def input_schema,
@@ -43,7 +47,9 @@ defmodule Bree.Tools.Tasks.StartTask do
         },
         "new" => %{
           "type" => "boolean",
-          "description" => "Start a new task even though tasks already work on the branch"
+          "description" =>
+            "Start a new task even though open tasks could continue the work: only for " <>
+              "separate work"
         }
       },
       "required" => ["title", "instructions", "repository"]
@@ -77,8 +83,10 @@ defmodule Bree.Tools.Tasks.StartTask do
            %{
              started: false,
              reason:
-               "tasks already work on this branch; continue one with message_task, " <>
-                 "or start_task again with new: true",
+               "open tasks could continue this work: those this conversation started in " <>
+                 "the repository, and those on the branch. If the request carries on one's " <>
+                 "work, send it with message_task; if it's separate work, call start_task " <>
+                 "again with new: true",
              existing: Enum.map(tasks, &Bree.Tasks.summary(&1, ctx.agent.conversation_id))
            }}
 
