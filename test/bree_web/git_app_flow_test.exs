@@ -185,6 +185,30 @@ defmodule BreeWeb.GitAppFlowTest do
     assert html =~ "Email addresses"
   end
 
+  test "on a fresh install, a sign-in whose link expired says to sign up again" do
+    Bree.Fixtures.github_app!()
+    Repo.system(fn -> Repo.delete_all(InstanceAdmin) end)
+    conn = get(build_conn(), "/auth/github")
+    query = redirected_to(conn) |> URI.parse() |> Map.get(:query) |> URI.decode_query()
+
+    Req.Test.stub(Bree.Auth.Providers.GitHub, fn conn ->
+      case conn.request_path do
+        "/login/oauth/access_token" -> Req.Test.json(conn, %{access_token: "ghu_test"})
+        "/user" -> Req.Test.json(conn, %{id: 1, login: "ada", name: "Ada"})
+        "/user/emails" -> Req.Test.json(conn, [%{email: "ada@acme.test", verified: true}])
+      end
+    end)
+
+    html =
+      conn
+      |> get("/auth/github/callback", %{code: "c", state: query["state"]})
+      |> html_response(403)
+
+    assert html =~ "This install isn&#39;t set up yet"
+    assert html =~ "bree auth signup --setup-code"
+    refute html =~ "invitation"
+  end
+
   test "without a setup code, a stranger can't create the app" do
     device =
       build_conn() |> post("/api/v0/auth/device", %{client_label: "x"}) |> json_response(200)

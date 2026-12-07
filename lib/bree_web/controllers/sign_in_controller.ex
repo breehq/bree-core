@@ -74,7 +74,9 @@ defmodule BreeWeb.SignInController do
         not_found(conn)
 
       {:error, :not_invited} ->
-        refuse(conn, "You need an invitation", invite_hint())
+        if Bree.Auth.SetupCodes.needed?(),
+          do: refuse(conn, "This install isn't set up yet", setup_hint()),
+          else: refuse(conn, "You need an invitation", invite_hint())
 
       {:error, :email_taken} ->
         refuse(conn, "That email belongs to another account", "Sign in the way you did before.")
@@ -129,6 +131,11 @@ defmodule BreeWeb.SignInController do
     |> then(&if(code, do: put_session(&1, :user_code, code), else: &1))
     |> redirect(to: "/signin")
   end
+
+  defp setup_hint,
+    do:
+      "If you're setting it up and your sign-up link expired, run bree auth signup --setup-code <code> again " <>
+        "for a new one: the setup code works until it's used."
 
   defp invite_hint,
     do:

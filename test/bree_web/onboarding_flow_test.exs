@@ -244,6 +244,15 @@ defmodule BreeWeb.OnboardingFlowTest do
   end
 
   test "someone without an invitation can't sign up" do
+    Bree.Repo.system(fn ->
+      user = Bree.Repo.insert!(%Bree.People.User{name: "Admin"})
+
+      Bree.Repo.insert!(%Bree.People.InstanceAdmin{
+        user_id: user.id,
+        granted_at: DateTime.utc_now()
+      })
+    end)
+
     device =
       build_conn() |> post("/api/v0/auth/device", %{client_label: "x"}) |> json_response(200)
 
