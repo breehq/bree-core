@@ -13,7 +13,7 @@ defmodule Bree.Slack.ThreadServer do
   require Logger
 
   import Ecto.Query
-  alias Bree.{Agents, Audit, Claims, Conversations, Handoff, Repo, Scope, Slack}
+  alias Bree.{Agents, Audit, Builds, Claims, Conversations, Handoff, Repo, Scope, Slack}
   alias Bree.Accounts.Organization
   alias Bree.Slack.{API, Connection, Message, Post, Text, Thread, Threads}
 
@@ -144,7 +144,7 @@ defmodule Bree.Slack.ThreadServer do
         Claims.hold(claim)
         Phoenix.PubSub.subscribe(Bree.PubSub, topic(key))
         Process.send_after(self(), :recheck, recheck_ms())
-        {:ok, follow(%{start(key) | claim: claim})}
+        {:ok, %{start(key) | claim: claim} |> follow() |> watch_builds()}
 
       :taken ->
         :ignore
@@ -172,8 +172,10 @@ defmodule Bree.Slack.ThreadServer do
           thread: thread,
           last_user: handed["last_user"],
           names: handed["names"] || %{},
-          runs: Map.new(handed["runs"] || [], &{&1, {{[], %{}}, -1}})
+          runs: Map.new(handed["runs"] || [], &{&1, {{[], %{}}, -1}}),
+          eyes: handed["eyes"]
       })
+      |> watch_builds()
 
     # What it was told while it waited, in the order it was told.
     told
@@ -216,7 +218,10 @@ defmodule Bree.Slack.ThreadServer do
         stream: nil,
         flush: nil,
         idle: nil,
-        waiting: nil
+        waiting: nil,
+        eyes: nil,
+        cards: %{},
+        builds: %{}
       }
 
     state
@@ -272,7 +277,8 @@ defmodule Bree.Slack.ThreadServer do
       "v" => @handoff_version,
       "last_user" => state.last_user,
       "names" => state.names,
-      "runs" => Map.keys(state.runs)
+      "runs" => Map.keys(state.runs),
+      "eyes" => state.eyes
     }
 
     case Handoff.offer(__MODULE__, state.key, state.claim, handed) do
@@ -317,6 +323,26 @@ defmodule Bree.Slack.ThreadServer do
 
   def handle_info({:still_waiting, id}, %{waiting: %{message_id: id}} = state),
     do: {:noreply, still_waiting(state)}
+
+  def handle_info({:card, task_id}, state) do
+    state = put_in(state.cards[task_id].timer, nil)
+    {:noreply, task(state, task_id)}
+  end
+
+  def handle_info({:build_event, build_id, event}, %{builds: builds} = state)
+      when is_map_key(builds, build_id) do
+    case event[:event] || event["event"] do
+      e when e in ["ready", "failed"] ->
+        Builds.unsubscribe(build_id)
+        {:noreply, task(%{state | builds: Map.delete(builds, build_id)}, builds[build_id])}
+
+      e when e in ["step", "warming", "reused"] ->
+        {:noreply, task(state, builds[build_id])}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
 
   # What another node told this server may never have arrived: the thread's
   # messages and replies that have waited are in the database.
@@ -464,7 +490,7 @@ defmodule Bree.Slack.ThreadServer do
       principal_id: scope.principal.id
     )
 
-    %{state | last_user: row.slack_user} |> follow() |> wait(message.id)
+    %{state | last_user: row.slack_user} |> eyes(row) |> follow() |> wait(message.id)
   end
 
   defp ensure_thread(%{thread: %Thread{}} = state, _scope, _text, _event), do: state
@@ -963,8 +989,10 @@ defmodule Bree.Slack.ThreadServer do
   defp message_failed(state, id) do
     message = Repo.get!(Conversations.Message, id)
 
+    state = eyes_off(state)
+
     with {:ok, post} <- claim(state, "failure", id) do
-      text = "I couldn't take that in because of a problem on my side: #{message.error}"
+      text = failure_text(state, message)
 
       case slack(state, "chat.postMessage", %{
              channel: state.channel,
@@ -988,6 +1016,20 @@ defmodule Bree.Slack.ThreadServer do
     answered(state)
   end
 
+  # What an owner can fix is said plainly; the detail stays in the logs and `bree orgs show`.
+  defp failure_text(state, %{error_code: "runtime_failed"}),
+    do:
+      "I can't work in #{state.org.name} yet: its runtime failed to set up. An owner can retry with `bree orgs retry`."
+
+  defp failure_text(state, %{error_code: "no_model_access"} = message) do
+    provider = Bree.Models.provider_for(Repo.get!(Agents.Agent, message.agent_id).harness)
+
+    "I can't work in #{state.org.name} yet: it has no model access. An owner adds it with `bree secrets set #{provider}`."
+  end
+
+  defp failure_text(_state, message),
+    do: "I couldn't take that in because of a problem on my side: #{message.error}"
+
   ## Waiting
 
   # From a message's routing until its reply starts, the thread shows that Bree is
@@ -996,9 +1038,16 @@ defmodule Bree.Slack.ThreadServer do
   defp wait(state, message_id) do
     if state.waiting, do: Process.cancel_timer(state.waiting.timer)
     timer = Process.send_after(self(), {:still_waiting, message_id}, still_waiting_ms())
-    state = %{state | waiting: %{message_id: message_id, reason: nil, timer: timer}}
-    set_status(state, status(nil))
+    reason = if setting_up?(state), do: :setting_up
+    state = %{state | waiting: %{message_id: message_id, reason: reason, timer: timer}}
+    set_status(state, status(reason))
   end
+
+  # A sandbox that isn't set up yet is created before the message reaches it.
+  defp setting_up?(%{agent_id: id}) when is_binary(id),
+    do: match?(%{status: s} when s != "ready", Repo.get(Agents.Agent, id))
+
+  defp setting_up?(_state), do: false
 
   defp waiting(%{waiting: %{reason: reason}} = state, reason), do: state
   defp waiting(%{waiting: nil} = state, _reason), do: state
@@ -1026,11 +1075,34 @@ defmodule Bree.Slack.ThreadServer do
     set_status(state, status(waiting.reason))
   end
 
-  defp answered(%{waiting: nil} = state), do: state
-
   defp answered(state) do
-    Process.cancel_timer(state.waiting.timer)
+    state = eyes_off(state)
+    if state.waiting, do: Process.cancel_timer(state.waiting.timer)
     %{state | waiting: nil}
+  end
+
+  # A message that starts a thread shows 👀 in the channel until Bree answers,
+  # since Slack shows the thread's status only inside the thread.
+  defp eyes(state, %Message{ts: ts}) when ts == state.thread_ts do
+    case slack(state, "reactions.add", %{channel: state.channel, timestamp: ts, name: "eyes"}) do
+      {:ok, _} -> %{state | eyes: ts}
+      {:error, "already_reacted"} -> %{state | eyes: ts}
+      {:error, _} -> state
+    end
+  end
+
+  defp eyes(state, _row), do: state
+
+  defp eyes_off(%{eyes: nil} = state), do: state
+
+  defp eyes_off(state) do
+    slack(state, "reactions.remove", %{
+      channel: state.channel,
+      timestamp: state.eyes,
+      name: "eyes"
+    })
+
+    %{state | eyes: nil}
   end
 
   # Slack shows a status after the app's name: "Bree is waking up…".
@@ -1056,12 +1128,34 @@ defmodule Bree.Slack.ThreadServer do
 
   ## Tasks
 
+  # A task's card is edited at most once per `card_ms`; an edit that waits
+  # shows the task as it is when it's made.
   defp task(%{thread: nil} = state, _task_id), do: state
 
   defp task(state, task_id) do
+    card = Map.get(state.cards, task_id, %{at: nil, timer: nil})
+    wait = if card.at, do: card.at + card_ms() - now_ms(), else: 0
+
+    cond do
+      card.timer ->
+        state
+
+      wait > 0 ->
+        timer = Process.send_after(self(), {:card, task_id}, wait)
+        put_in(state.cards[task_id], %{card | timer: timer})
+
+      true ->
+        state = post_task(state, task_id)
+        put_in(state.cards[task_id], %{at: now_ms(), timer: nil})
+    end
+  end
+
+  defp post_task(state, task_id) do
     task = Repo.get!(Bree.Tasks.Task, task_id)
     repo = Repo.get!(Bree.Git.Repository, task.repository_id)
-    {text, blocks} = task_message(task, repo)
+    progress = progress(task)
+    state = watch_build(state, task, progress)
+    {text, blocks} = task_message(task, repo, progress)
 
     case Repo.get_by(Post, kind: "task", subject_id: task.id) do
       %Post{ts: ts} when is_binary(ts) ->
@@ -1099,15 +1193,60 @@ defmodule Bree.Slack.ThreadServer do
   defp task_post_failed(task, e),
     do: Logger.error("posting a task's status to slack failed: #{inspect(e)}", task_id: task.id)
 
+  # What a working task waits for before its agent works: its build, then its sandbox.
+  defp progress(%{status: "working"} = task) do
+    build = task.build_id && Builds.get(task.org_id, task.build_id)
+
+    cond do
+      build && build.status in ["building", "warming"] -> {:building, build}
+      match?(%{status: "pending"}, Repo.get(Agents.Agent, task.agent_id)) -> :setting_up
+      true -> nil
+    end
+  end
+
+  defp progress(_task), do: nil
+
+  # A building task's card follows its build's steps.
+  defp watch_build(state, task, {:building, build}) do
+    if Map.has_key?(state.builds, build.id) do
+      state
+    else
+      Builds.subscribe(build.id)
+      %{state | builds: Map.put(state.builds, build.id, task.id)}
+    end
+  end
+
+  defp watch_build(state, _task, _progress), do: state
+
+  # The builds of the thread's tasks that are building, as when the server starts.
+  defp watch_builds(%{thread: %Thread{conversation_id: conversation_id}} = state) do
+    Repo.all(
+      from t in Bree.Tasks.Task,
+        join: b in Bree.Builds.Build,
+        on: b.id == t.build_id,
+        where:
+          t.conversation_id == ^conversation_id and t.status == "working" and
+            b.status in ["building", "warming"],
+        select: {t, b}
+    )
+    |> Enum.reduce(state, fn {task, build}, state ->
+      watch_build(state, task, {:building, build})
+    end)
+  end
+
+  defp watch_builds(state), do: state
+
   @doc false
-  def task_message(task, repo) do
+  def task_message(task, repo, progress \\ nil) do
     status =
-      case task.status do
-        "working" -> ":hourglass_flowing_sand: Working"
-        "idle" -> ":white_check_mark: Done for now"
-        "failed" -> ":x: Failed"
-        "cancelled" -> ":no_entry_sign: Cancelled"
-        other -> other
+      case {task.status, progress} do
+        {"working", {:building, build}} -> building(build)
+        {"working", :setting_up} -> ":gear: Setting up the workspace"
+        {"working", _} -> ":hourglass_flowing_sand: Working"
+        {"idle", _} -> ":white_check_mark: Done for now"
+        {"failed", _} -> ":x: Failed"
+        {"cancelled", _} -> ":no_entry_sign: Cancelled"
+        {other, _} -> other
       end
 
     where =
@@ -1118,6 +1257,12 @@ defmodule Bree.Slack.ThreadServer do
         do: " · <#{task.pull_request_url}|PR ##{task.pull_request}>",
         else: ""
 
+    follow =
+      case progress do
+        {:building, build} -> "_Follow the build with_ `bree builds follow #{build.id}`\n"
+        _ -> ""
+      end
+
     text = "Task: #{task.title} (#{task.status})"
 
     section = %{
@@ -1126,7 +1271,7 @@ defmodule Bree.Slack.ThreadServer do
         type: "mrkdwn",
         text:
           "*Task: #{escape(task.title)}*\n#{status} · #{where}#{pr}\n" <>
-            "_Follow it with_ `bree task show #{task.id}`"
+            follow <> "_Follow it with_ `bree tasks show #{task.id}`"
       }
     }
 
@@ -1149,6 +1294,32 @@ defmodule Bree.Slack.ThreadServer do
       if buttons == [], do: [section], else: [section, %{type: "actions", elements: buttons}]
 
     {text, blocks}
+  end
+
+  # "Building the `demo` environment: `seed` (2 steps done)"
+  defp building(build) do
+    steps = build.steps || %{}
+    done = Enum.count(steps, fn {_, s} -> s["status"] in ["done", "cached"] end)
+
+    running =
+      for {name, %{"status" => "running"}} <- steps, do: "`#{escape(name)}`"
+
+    now =
+      cond do
+        build.status == "warming" -> "booting its workspace"
+        running != [] -> Enum.join(Enum.sort(running), ", ")
+        done == 0 -> "starting"
+        true -> "between steps"
+      end
+
+    count =
+      case done do
+        0 -> ""
+        1 -> " (1 step done)"
+        n -> " (#{n} steps done)"
+      end
+
+    ":building_construction: Building the `#{escape(build.environment)}` environment: #{now}#{count}"
   end
 
   defp button(label, action, value, style \\ nil) do
@@ -1203,6 +1374,8 @@ defmodule Bree.Slack.ThreadServer do
     do: Application.get_env(:bree, __MODULE__, [])[:still_waiting_ms] || 90_000
 
   defp claim_ms, do: Application.get_env(:bree, __MODULE__, [])[:claim_ms] || 60_000
+  defp card_ms, do: Application.get_env(:bree, __MODULE__, [])[:card_ms] || 3_000
+  defp now_ms, do: System.monotonic_time(:millisecond)
   defp recheck_ms, do: Application.get_env(:bree, __MODULE__, [])[:recheck_ms] || 30_000
   defp adopt_ms, do: Application.get_env(:bree, __MODULE__, [])[:adopt_ms] || 2_000
 end

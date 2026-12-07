@@ -51,14 +51,18 @@ defmodule Bree.Runtimes do
 
   @doc "The template an agent of `org` starts from, or why it can't start yet."
   @spec for_agent(Organization.t()) ::
-          {:ok, String.t()} | {:wait, String.t()} | {:error, String.t()}
+          {:ok, String.t()} | {:wait, String.t()} | {:error, Bree.Agents.SetupError.t()}
   def for_agent(%Organization{} = org) do
     case get(org.id) do
       %Runtime{template: template} when is_binary(template) ->
         {:ok, template}
 
       %Runtime{status: "failed", error: error} ->
-        {:error, "the organization's runtime couldn't be set up: #{error}"}
+        {:error,
+         %Bree.Agents.SetupError{
+           code: "runtime_failed",
+           message: "the organization's runtime couldn't be set up: #{error}"
+         }}
 
       %Runtime{} ->
         {:wait, "the organization's runtime is still being set up"}

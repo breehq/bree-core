@@ -28,6 +28,8 @@ defmodule Bree.Conversations.Message do
     field :run_id, :binary_id
     field :acp_message_id, :string
     field :error, :string
+    # Set when an owner can fix what failed: a `Bree.Agents.SetupError` code.
+    field :error_code, :string
     field :sent_at, :utc_datetime_usec
     timestamps(updated_at: false)
   end

@@ -29,7 +29,7 @@ defmodule Bree.Agents.Server do
 
   alias Bree.{Agents, Audit, Claims, Handoff, Policy, Repo, Runner, Substrate}
   alias Bree.Accounts.{Organization, Principal}
-  alias Bree.Agents.{Instructions, Provisioner}
+  alias Bree.Agents.{Instructions, Provisioner, SetupError}
 
   @registry Bree.Agents.Registry
   @supervisor Bree.Agents.ServerSupervisor
@@ -424,8 +424,10 @@ defmodule Bree.Agents.Server do
 
   ## Provisioning
 
-  defp provision(%{agent: agent, org: org} = state),
-    do: step(state, :provision, fn -> set_up(agent, org) end)
+  defp provision(%{agent: agent, org: org} = state) do
+    Agents.broadcast(agent.id, {:waiting, :setting_up})
+    step(state, :provision, fn -> set_up(agent, org) end)
+  end
 
   defp set_up(agent, org) do
     with {:ok, source} <- template_for(agent, org) do
@@ -438,6 +440,7 @@ defmodule Bree.Agents.Server do
            :ok <- checkout(target, agent) do
         {:ok, info["acp_session_id"]}
       else
+        {:error, %SetupError{} = error} -> {:error, error}
         {:error, error} -> {:error, error_message(error)}
       end
     end
@@ -447,8 +450,15 @@ defmodule Bree.Agents.Server do
     Audit.record!(org.id, "agent.provisioned", agent_id: agent.id, subject: agent)
 
     agent =
-      Agents.update_agent!(agent, status: "ready", last_error: nil, acp_session_id: session_id)
+      Agents.update_agent!(agent,
+        status: "ready",
+        last_error: nil,
+        last_error_code: nil,
+        acp_session_id: session_id
+      )
 
+    Agents.broadcast(agent.id, {:waiting, nil})
+    if agent.kind == "task", do: Bree.Tasks.provisioned(agent)
     %{state | agent: agent}
   end
 
@@ -473,19 +483,26 @@ defmodule Bree.Agents.Server do
 
   defp template_for(_agent, org), do: Bree.Runtimes.for_agent(org)
 
-  defp provision_failed(%{agent: agent, org: org} = state, message) do
-    Logger.error("provisioning #{agent.actor_name} failed: #{message}")
+  defp provision_failed(%{agent: agent, org: org} = state, why) do
+    message = error_message(why)
+    code = with %SetupError{code: code} <- why, do: code, else: (_ -> nil)
+    Logger.error("provisioning #{agent.actor_name} failed: #{message}", error_code: code)
 
     Audit.record!(org.id, "agent.provisioned",
       agent_id: agent.id,
       subject: agent,
       outcome: "error",
-      data: %{error: message}
+      data: %{error: message, error_code: code}
     )
 
     %{
       state
-      | agent: Agents.update_agent!(agent, status: "failed", last_error: message),
+      | agent:
+          Agents.update_agent!(agent,
+            status: "failed",
+            last_error: message,
+            last_error_code: code
+          ),
         failed_at: now_ms()
     }
   end
@@ -582,7 +599,8 @@ defmodule Bree.Agents.Server do
       message
       |> Agents.update_message!(
         status: "failed",
-        error: "the agent's sandbox could not be set up: #{agent.last_error}"
+        error: "the agent's sandbox could not be set up: #{agent.last_error}",
+        error_code: agent.last_error_code
       )
       |> message_failed(agent)
     end

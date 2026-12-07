@@ -590,6 +590,15 @@ defmodule Bree.Tasks do
   end
 
   @doc false
+  # Its workspace is set up: where the task shows its status, it's working.
+  def provisioned(%Agent{kind: "task"} = agent) do
+    case Repo.get_by(Task, agent_id: agent.id) do
+      %Task{} = task -> Bree.Slack.Threads.task_changed(task)
+      nil -> :ok
+    end
+  end
+
+  @doc false
   def message_failed(%Agent{kind: "task"} = agent, %Message{} = message) do
     task = Repo.get_by!(Task, agent_id: agent.id)
     task = if task.status == "cancelled", do: task, else: set_status(task, "failed")

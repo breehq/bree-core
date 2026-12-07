@@ -175,6 +175,14 @@ defmodule Bree.SlackTest do
     end
   end
 
+  defp drain_status do
+    receive do
+      {:slack, "assistant.threads.setStatus", _} -> drain_status()
+    after
+      0 -> :ok
+    end
+  end
+
   # The reply's full text, whether posted at once or streamed.
   defp reply(timeout \\ 5_000) do
     receive do
@@ -254,9 +262,20 @@ defmodule Bree.SlackTest do
                event(Map.merge(first, %{"type" => "message", "channel_type" => "channel"}))
              )
 
+    # A mention that starts a thread shows 👀 in the channel until the reply starts.
+    assert_receive {:slack, "reactions.add",
+                    %{"channel" => "C1", "timestamp" => "100.1", "name" => "eyes"}},
+                   5_000
+
     assert_receive {:slack, "assistant.threads.setStatus", %{"thread_ts" => "100.1"}}, 5_000
     assert reply() == "echo: From Ada:\n\n@Bree what's up?"
+
+    assert_receive {:slack, "reactions.remove",
+                    %{"channel" => "C1", "timestamp" => "100.1", "name" => "eyes"}},
+                   5_000
+
     refute_received {:slack, "reactions.add", _}
+    drain_status()
 
     assert [%Message{status: "routed", event: nil}] = Repo.all(Message)
     thread = Repo.one!(Thread)
@@ -596,6 +615,9 @@ defmodule Bree.SlackTest do
     assert reply() =~
              "problem on my side: the agent's sandbox could not be set up: invalid bearer token"
 
+    assert_receive {:slack, "reactions.remove", %{"timestamp" => "400.1", "name" => "eyes"}},
+                   5_000
+
     assert_receive {:slack, "reactions.add", %{"timestamp" => "400.1", "name" => "warning"}},
                    5_000
 
@@ -616,7 +638,39 @@ defmodule Bree.SlackTest do
     stub_slack(%{"conversations.replies" => %{ok: true, messages: []}})
     Events.receive(event(mention("UADA", "400.2", "try again?", %{"thread_ts" => "400.1"})))
     assert reply() =~ "try again?"
+    refute_received {:slack, "reactions.add", %{"name" => "eyes", "timestamp" => "400.2"}}
     settle()
+  end
+
+  describe "what an owner must fix is said plainly" do
+    test "a runtime that failed to set up", _ctx do
+      Repo.update_all(Bree.Runtimes.Runtime,
+        set: [status: "failed", template: nil, error: "no healthy connection available"]
+      )
+
+      Events.receive(event(mention("UADA", "410.1", "hello")))
+
+      assert reply() ==
+               "I can't work in Acme yet: its runtime failed to set up. An owner can retry with `bree orgs retry`."
+
+      assert_receive {:slack, "reactions.add", %{"timestamp" => "410.1", "name" => "warning"}},
+                     5_000
+
+      message = Repo.one!(from m in Bree.Conversations.Message, where: m.status == "failed")
+      assert message.error_code == "runtime_failed"
+      assert message.error =~ "no healthy connection available"
+    end
+
+    test "an organization with no model access", ctx do
+      {:ok, _} = Bree.Secrets.remove(ctx.scope, "anthropic")
+      Events.receive(event(mention("UADA", "420.1", "hello")))
+
+      assert reply() ==
+               "I can't work in Acme yet: it has no model access. An owner adds it with `bree secrets set anthropic`."
+
+      message = Repo.one!(from m in Bree.Conversations.Message, where: m.status == "failed")
+      assert message.error_code == "no_model_access"
+    end
   end
 
   test "the thread shows Bree at work until it answers, why it's slow, and a long wait gets a message once",
@@ -636,10 +690,20 @@ defmodule Bree.SlackTest do
       Application.put_env(:bree, Bree.Agents.Server, agents)
     end)
 
+    stub(Bree.SubstrateMock, :create_actor, fn _, name, _ ->
+      Process.sleep(300)
+      {:ok, %{name: name}}
+    end)
+
     Events.receive(event(mention("UADA", "450.1", "hello")))
 
+    # The front agent's sandbox is created for the conversation's first message.
     assert_receive {:slack, "assistant.threads.setStatus",
-                    %{"status" => "is thinking…", "channel_id" => "C1", "thread_ts" => "450.1"}},
+                    %{
+                      "status" => "is setting up its workspace…",
+                      "channel_id" => "C1",
+                      "thread_ts" => "450.1"
+                    }},
                    5_000
 
     assert reply() =~ "hello"
@@ -918,11 +982,89 @@ defmodule Bree.SlackTest do
                      %{"user" => "UADA", "text" => "That task is gone."}}
   end
 
+  test "a task's card shows its build's progress, then its workspace setting up, edited in place",
+       ctx do
+    config = Application.get_env(:bree, ThreadServer, [])
+    Application.put_env(:bree, ThreadServer, Keyword.put(config, :card_ms, 300))
+    on_exit(fn -> Application.put_env(:bree, ThreadServer, config) end)
+
+    Events.receive(event(mention("UADA", "990.1", "build the demo")))
+    assert reply() =~ "build the demo"
+    settle()
+
+    thread = Repo.one!(Thread)
+    repo = Bree.Fixtures.github!(ctx.org, ctx.ada)
+
+    build =
+      Repo.insert!(%Bree.Builds.Build{
+        org_id: ctx.org.id,
+        repository_id: repo.id,
+        environment: "demo",
+        principal_id: ctx.ada.id,
+        tree: String.duplicate("b", 64),
+        ref: "refs/heads/main",
+        commit: String.duplicate("c", 40),
+        digest: "d-demo",
+        status: "building"
+      })
+
+    agent = Bree.Agents.create_agent!(ctx.org, nil, "task")
+
+    task =
+      Repo.insert!(%Bree.Tasks.Task{
+        org_id: ctx.org.id,
+        conversation_id: thread.conversation_id,
+        agent_id: agent.id,
+        requested_by_id: ctx.ada.id,
+        repository_id: repo.id,
+        environment: "demo",
+        build_id: build.id,
+        ref: "refs/heads/main",
+        commit: String.duplicate("c", 40),
+        title: "Seed it",
+        intent: "seed the database",
+        status: "working"
+      })
+
+    card = fn method ->
+      assert_receive {:slack, ^method, %{"blocks" => blocks}}, 5_000
+      blocks |> Jason.decode!() |> hd() |> get_in(["text", "text"])
+    end
+
+    Slack.Threads.task_changed(task)
+    text = card.("chat.postMessage")
+    assert text =~ "Building the `demo` environment: starting"
+    assert text =~ "`bree builds follow #{build.id}`"
+    assert text =~ "`bree tasks show #{task.id}`"
+
+    # Steps come faster than the card is edited: one edit shows where the build is.
+    for {step, status} <- [{"postgres", "running"}, {"postgres", "done"}, {"seed", "running"}] do
+      Bree.Builds.put_step(build, step, %{"status" => status})
+
+      Bree.Builds.broadcast(build.id, %{"event" => "step", "step" => step, "status" => status})
+    end
+
+    assert card.("chat.update") =~ "Building the `demo` environment: `seed` (1 step done)"
+    refute_receive {:slack, "chat.update", _}, 500
+
+    {:ok, _} = Bree.Builds.mark_ready(build, template: "env-demo", warm_tag: "warm-demo")
+    Bree.Builds.broadcast(build.id, %{event: "ready"})
+    text = card.("chat.update")
+    assert text =~ "Setting up the workspace"
+    refute text =~ "bree builds follow"
+
+    agent = Bree.Agents.update_agent!(agent, status: "ready")
+    Bree.Tasks.provisioned(agent)
+    assert card.("chat.update") =~ "Working"
+    assert Repo.aggregate(from(p in Post, where: p.kind == "task"), :count) == 1
+  end
+
   test "a task's status message has buttons only while they mean something" do
     task = %Bree.Tasks.Task{id: "t1", title: "Fix <it>", status: "working", branch: "main"}
     repo = %Bree.Git.Repository{path: "acme/api"}
     {_, [section, actions]} = ThreadServer.task_message(task, repo)
     assert section.text.text =~ "*Task: Fix &lt;it&gt;*"
+    assert section.text.text =~ "`bree tasks show t1`"
     assert Enum.map(actions.elements, & &1.action_id) == ["task_stop", "task_cancel"]
     assert {_, [_]} = ThreadServer.task_message(%{task | status: "cancelled"}, repo)
   end

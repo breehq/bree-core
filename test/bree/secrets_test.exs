@@ -67,7 +67,11 @@ defmodule Bree.SecretsTest do
               %{https: %{effects: %{replace_headers: [%{header: "x-api-key"}]}}}} =
                Models.access(a.org.id, "claude-code")
 
-      assert {:error, "the organization has no openai credential" <> _} =
+      assert {:error,
+              %Bree.Agents.SetupError{
+                code: "no_model_access",
+                message: "the organization has no openai credential" <> _
+              }} =
                Models.access(a.org.id, "codex")
     end)
   end

@@ -23,6 +23,10 @@ defmodule Bree.Models do
   @doc "The model providers' API hosts, whose credentials only model secrets carry."
   def hosts, do: Enum.map(@providers, fn {_, p} -> p.host end)
 
+  @doc "The provider whose credential agents of `harness` use."
+  def provider_for(harness),
+    do: Enum.find_value(@providers, fn {name, p} -> if p.harness == harness, do: name end)
+
   @doc "The harness whose agents use the provider's credential."
   def harness(provider), do: get_in(@providers, [provider, :harness])
 
@@ -60,7 +64,11 @@ defmodule Bree.Models do
     case Secrets.get(org_id, provider) do
       nil ->
         {:error,
-         "the organization has no #{provider} credential; an owner can add one with: bree secrets set #{provider}"}
+         %Bree.Agents.SetupError{
+           code: "no_model_access",
+           message:
+             "the organization has no #{provider} credential; an owner can add one with: bree secrets set #{provider}"
+         }}
 
       %{kind: kind} ->
         %{header: header, prefix: prefix} = Map.fetch!(@kinds, kind)

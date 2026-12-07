@@ -78,7 +78,11 @@ defmodule Bree.RuntimesTest do
              error: "the sandbox template failed to build: image pull failed"
            } = provision(org)
 
-    assert {:error, "the organization's runtime couldn't be set up: " <> _} =
+    assert {:error,
+            %Bree.Agents.SetupError{
+              code: "runtime_failed",
+              message: "the organization's runtime couldn't be set up: " <> _
+            }} =
              Runtimes.for_agent(org)
   end
 

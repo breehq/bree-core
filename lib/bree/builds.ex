@@ -378,6 +378,7 @@ defmodule Bree.Builds do
   def template(%Build{environment: name}), do: {:wait, "the #{name} environment is building"}
 
   def subscribe(build_id), do: Phoenix.PubSub.subscribe(Bree.PubSub, topic(build_id))
+  def unsubscribe(build_id), do: Phoenix.PubSub.unsubscribe(Bree.PubSub, topic(build_id))
 
   @doc false
   def broadcast(build_id, event),
