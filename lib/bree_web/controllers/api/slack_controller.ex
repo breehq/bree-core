@@ -10,6 +10,14 @@ defmodule BreeWeb.Api.SlackController do
   plug :require_scope, "setup" when action in [:create_app]
   plug :require_scope, "write" when action in [:disconnect]
 
+  # The app is the install's; its workspaces are an organization's, read in its scope.
+  def action(conn, opts) do
+    case conn.assigns[:scope] do
+      %{org: org} -> Bree.Repo.with_org(org.id, fn -> super(conn, opts) end)
+      _ -> super(conn, opts)
+    end
+  end
+
   def create_app(conn, %{"configuration_token" => token} = params) when is_binary(token) do
     with url when is_binary(url) <- Application.get_env(:bree, :webhook_url) || :no_webhook_url,
          {:ok, app} <-

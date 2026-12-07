@@ -100,6 +100,7 @@ defmodule BreeWeb.OnboardingFlowTest do
     token = tokens["access_token"]
     me = build_conn() |> api(token) |> get("/api/v0/me") |> json_response(200)
     assert me["instance_admin"]
+    assert me["web_url"] == "http://www.example.com"
     assert me["emails"] == ["ada@acme.test"]
     assert me["identities"] == [%{"provider" => "github", "login" => "ada"}]
 

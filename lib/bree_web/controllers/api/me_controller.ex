@@ -18,7 +18,9 @@ defmodule BreeWeb.Api.MeController do
       identities: for(i <- People.identities(user), do: %{provider: i.provider, login: i.login}),
       instance_admin: People.instance_admin?(user),
       memberships: Enum.map(Organizations.memberships(user), &JSON.membership/1),
-      session: JSON.render(session)
+      session: JSON.render(session),
+      # Where browsers reach this server, which may not be where the CLI reaches it.
+      web_url: BreeWeb.URLs.base(conn)
     })
   end
 

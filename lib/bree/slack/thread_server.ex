@@ -392,7 +392,7 @@ defmodule Bree.Slack.ThreadServer do
 
               ephemeral(
                 state,
-                row.slack_user,
+                row,
                 "I couldn't take in your message because of an error on my side. Try again in a moment."
               )
             end
@@ -409,7 +409,7 @@ defmodule Bree.Slack.ThreadServer do
     case Slack.principal_for(state.connection, row.slack_user) do
       :unlinked ->
         unless notified?(row, "unlinked") do
-          ephemeral(state, row.slack_user, unlinked_notice(state))
+          ephemeral(state, row, unlinked_notice(state))
         end
 
         done(row, "unlinked")
@@ -417,7 +417,7 @@ defmodule Bree.Slack.ThreadServer do
 
       :not_member ->
         unless notified?(row, "not_member") do
-          ephemeral(state, row.slack_user, """
+          ephemeral(state, row, """
           You've linked your Slack account, but you aren't a member of #{state.org.name} in Bree, so I can't act on this. Ask one of its owners to invite you.
           """)
         end
@@ -1165,11 +1165,13 @@ defmodule Bree.Slack.ThreadServer do
 
   ## Slack
 
-  defp ephemeral(state, user, text) do
+  # Under the message it answers: in its thread when it's a reply, else in the channel,
+  # since Slack shows no sign of a private message in a thread that has no replies yet.
+  defp ephemeral(state, %Message{} = row, text) do
     slack(state, "chat.postEphemeral", %{
       channel: state.channel,
-      user: user,
-      thread_ts: state.thread_ts,
+      user: row.slack_user,
+      thread_ts: if(row.ts != state.thread_ts, do: state.thread_ts),
       text: text
     })
   end

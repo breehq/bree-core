@@ -767,16 +767,24 @@ defmodule Bree.SlackTest do
   test "someone who hasn't linked their Slack account is told how, privately and once", _ctx do
     Events.receive(event(mention("UBOB", "500.1", "hi")))
 
-    assert_receive {:slack, "chat.postEphemeral",
-                    %{"user" => "UBOB", "thread_ts" => "500.1", "text" => text}},
+    # A mention that starts no thread is answered in the channel, where it shows.
+    assert_receive {:slack, "chat.postEphemeral", %{"user" => "UBOB", "text" => text} = p},
                    5_000
 
+    refute Map.has_key?(p, "thread_ts")
     assert text =~ "https://bree.test/slack/link?team=#{@team}"
 
     Events.receive(event(said("UBOB", "500.2", "<@#{@bot}> hello?", "500.1")))
     refute_receive {:slack, "chat.postEphemeral", _}, 500
+
+    # In someone else's thread, the notice goes in that thread.
+    Events.receive(event(said("UCAROL", "510.2", "<@#{@bot}> me too", "510.1")))
+
+    assert_receive {:slack, "chat.postEphemeral", %{"user" => "UCAROL", "thread_ts" => "510.1"}},
+                   5_000
+
     assert Repo.aggregate(Thread, :count) == 0
-    assert ["unlinked", "unlinked"] = Repo.all(from m in Message, select: m.status)
+    assert ["unlinked", "unlinked", "unlinked"] = Repo.all(from m in Message, select: m.status)
   end
 
   test "an edit that adds a mention counts as one; a delete removes the text", _ctx do
