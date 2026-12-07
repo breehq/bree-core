@@ -82,6 +82,7 @@ config :bree, Bree.Runtimes,
   poll_s: 0
 
 config :bree, Bree.GitProviders.GitHub,
-  req_options: [plug: {Req.Test, Bree.GitProviders.GitHub.App}]
+  req_options: [plug: {Req.Test, Bree.GitProviders.GitHub.App}],
+  redeliver_after_ms: nil
 
 config :bree, Bree.Slack.API, req_options: [plug: {Req.Test, Bree.Slack.API}]

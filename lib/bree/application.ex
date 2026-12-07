@@ -18,6 +18,7 @@ defmodule Bree.Application do
       Bree.Auth.SetupCodes,
       Bree.Agents.Supervisor,
       {Task.Supervisor, name: Bree.Builds.Supervisor},
+      {Task.Supervisor, name: Bree.Background},
       {Registry, keys: :unique, name: Bree.Builds.Runs},
       {Registry, keys: :unique, name: Bree.Builds.Warming},
       Bree.Slack.Supervisor

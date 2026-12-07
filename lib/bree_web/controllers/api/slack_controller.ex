@@ -20,7 +20,7 @@ defmodule BreeWeb.Api.SlackController do
 
   def create_app(conn, %{"configuration_token" => token} = params) when is_binary(token) do
     with url when is_binary(url) <- Application.get_env(:bree, :webhook_url) || :no_webhook_url,
-         {:ok, app} <-
+         {:ok, app, events} <-
            Slack.create_app(
              conn.assigns.auth.user,
              token,
@@ -28,7 +28,13 @@ defmodule BreeWeb.Api.SlackController do
              URLs.base(conn),
              String.trim_trailing(url, "/")
            ) do
-      conn |> put_status(201) |> json(%{app: app(app)})
+      events =
+        case events do
+          :verified -> %{verified: true}
+          {:unverified, e} -> %{verified: false, error: e}
+        end
+
+      conn |> put_status(201) |> json(%{app: app(app), events_url: events})
     else
       :no_webhook_url ->
         Errors.send_error(

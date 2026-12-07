@@ -104,9 +104,57 @@ defmodule Bree.GitProviders.GitHub.App do
           {:ok, GitApp.t()} | {:error, :exists | :invalid_code | String.t()}
   def complete(code, user_id) do
     cond do
-      not (is_binary(code) and code =~ @code) -> {:error, :invalid_code}
-      get() != nil -> {:error, :exists}
-      true -> with {:ok, body} <- convert(code), do: keep(body, user_id)
+      not (is_binary(code) and code =~ @code) ->
+        {:error, :invalid_code}
+
+      get() != nil ->
+        {:error, :exists}
+
+      true ->
+        with {:ok, body} <- convert(code), {:ok, app} <- keep(body, user_id) do
+          redeliver_later()
+          {:ok, app}
+        end
+    end
+  end
+
+  # GitHub pings the webhook as it creates the app, before Bree holds its secret.
+  defp redeliver_later do
+    case Keyword.get(config(), :redeliver_after_ms, 15_000) do
+      nil ->
+        :ok
+
+      ms ->
+        Task.Supervisor.start_child(Bree.Background, fn ->
+          Process.sleep(ms)
+          redeliver_failed()
+        end)
+    end
+  end
+
+  @doc "Asks GitHub to redeliver the app's recent webhook deliveries that Bree refused."
+  def redeliver_failed do
+    with {:ok, deliveries} <- app_get("/app/hook/deliveries?per_page=20") do
+      failed =
+        Enum.filter(deliveries, &(not &1["redelivery"] and &1["status_code"] not in 200..299))
+
+      for d <- failed do
+        case app_request(:post, "/app/hook/deliveries/#{d["id"]}/attempts") do
+          {:ok, _} ->
+            Logger.info("webhook delivery #{d["guid"]} (#{d["event"]}) redelivered",
+              event: d["event"]
+            )
+
+          {:error, e} ->
+            Logger.warning("couldn't redeliver webhook delivery #{d["guid"]}: #{inspect(e)}")
+        end
+      end
+
+      {:ok, length(failed)}
+    else
+      {:error, e} = error ->
+        Logger.warning("couldn't list the app's webhook deliveries: #{inspect(e)}")
+        error
     end
   end
 
@@ -294,15 +342,18 @@ defmodule Bree.GitProviders.GitHub.App do
     end
   end
 
-  defp app_get(path) do
+  defp app_get(path), do: app_request(:get, path)
+
+  defp app_request(method, path) do
     with {:ok, jwt} <- jwt() do
       req()
-      |> Req.get(
+      |> Req.request(
+        method: method,
         url: api_url() <> path,
         headers: [authorization: "Bearer " <> jwt, accept: "application/vnd.github+json"]
       )
       |> case do
-        {:ok, %{status: 200, body: body}} ->
+        {:ok, %{status: s, body: body}} when s in 200..202 ->
           {:ok, body}
 
         {:ok, %{status: 404}} ->

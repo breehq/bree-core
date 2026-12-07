@@ -72,6 +72,9 @@ defmodule Bree.Slack do
   def create_app(%User{} = user, config_token, name, base, webhooks) do
     manifest = manifest(name, base, webhooks)
 
+    # Slack checks the events URL as it saves a manifest, so it's added once the signing secret is kept.
+    first = update_in(manifest, [:settings], &Map.delete(&1, :event_subscriptions))
+
     cond do
       not People.instance_admin?(user) ->
         {:error, :not_an_admin}
@@ -80,7 +83,7 @@ defmodule Bree.Slack do
         {:error, :exists}
 
       true ->
-        case API.call(config_token, "apps.manifest.create", %{manifest: manifest}) do
+        case API.call(config_token, "apps.manifest.create", %{manifest: first}) do
           {:ok, %{"app_id" => app_id, "credentials" => creds}} ->
             InstanceSecrets.put("slack.client_secret", creds["client_secret"], user.id)
             InstanceSecrets.put("slack.signing_secret", creds["signing_secret"], user.id)
@@ -104,7 +107,7 @@ defmodule Bree.Slack do
             end)
 
             Logger.info("slack app #{app_id} created", app_id: app_id)
-            {:ok, app}
+            {:ok, app, subscribe_events(config_token, app_id, manifest)}
 
           {:error, {:rate_limited, _}} ->
             {:error, "Slack is rate-limiting; try again in a minute"}
@@ -115,6 +118,20 @@ defmodule Bree.Slack do
           {:error, e} ->
             {:error, "Slack refused: #{e}"}
         end
+    end
+  end
+
+  defp subscribe_events(config_token, app_id, manifest) do
+    case API.call(config_token, "apps.manifest.update", %{app_id: app_id, manifest: manifest}) do
+      {:ok, _} ->
+        :verified
+
+      {:error, e} ->
+        Logger.warning("slack app #{app_id}: events URL not verified: #{inspect(e)}",
+          app_id: app_id
+        )
+
+        {:unverified, if(is_binary(e), do: e, else: inspect(e))}
     end
   end
 
