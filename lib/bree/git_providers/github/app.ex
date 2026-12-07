@@ -132,6 +132,53 @@ defmodule Bree.GitProviders.GitHub.App do
     end
   end
 
+  @doc """
+  Points the app's webhook at `url` with a new secret, which Bree keeps. For an
+  app created without a webhook, or to move or rotate one. GitHub's API can't
+  turn a webhook on or subscribe it to events, so the answer says which events
+  are missing; the app's settings page does the rest.
+  """
+  @spec set_webhook(Ecto.UUID.t(), String.t()) ::
+          {:ok, %{url: String.t(), missing_events: [String.t()], settings_url: String.t()}}
+          | {:error, :no_app | :private_url | String.t()}
+  def set_webhook(user_id, url) do
+    cond do
+      get() == nil ->
+        {:error, :no_app}
+
+      not public?(url) ->
+        {:error, :private_url}
+
+      true ->
+        secret = Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
+        config = %{url: url, secret: secret, content_type: "json", insecure_ssl: "0"}
+
+        with {:ok, _} <- app_request(:patch, "/app/hook/config", config),
+             :ok <- InstanceSecrets.put(secret_name("webhook_secret"), secret, user_id),
+             {:ok, %{} = app_info} <- app_get("/app") do
+          app = get()
+
+          Repo.system(fn ->
+            Audit.record!(nil, "git_app.webhook_set",
+              user_id: user_id,
+              subject: app,
+              data: %{provider: "github", slug: app.slug, url: url}
+            )
+          end)
+
+          Logger.info("GitHub App #{app.slug} webhook set to #{url}", git_app: app.slug)
+          redeliver_later()
+
+          {:ok,
+           %{
+             url: url,
+             missing_events: @events -- (app_info["events"] || []),
+             settings_url: settings_url(app)
+           }}
+        end
+    end
+  end
+
   @doc "Asks GitHub to redeliver the app's recent webhook deliveries that Bree refused."
   def redeliver_failed do
     with {:ok, deliveries} <- app_get("/app/hook/deliveries?per_page=20") do
@@ -344,13 +391,15 @@ defmodule Bree.GitProviders.GitHub.App do
 
   defp app_get(path), do: app_request(:get, path)
 
-  defp app_request(method, path) do
+  defp app_request(method, path, body \\ nil) do
     with {:ok, jwt} <- jwt() do
       req()
       |> Req.request(
-        method: method,
-        url: api_url() <> path,
-        headers: [authorization: "Bearer " <> jwt, accept: "application/vnd.github+json"]
+        [
+          method: method,
+          url: api_url() <> path,
+          headers: [authorization: "Bearer " <> jwt, accept: "application/vnd.github+json"]
+        ] ++ if(body, do: [json: body], else: [])
       )
       |> case do
         {:ok, %{status: s, body: body}} when s in 200..202 ->

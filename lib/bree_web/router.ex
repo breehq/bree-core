@@ -45,6 +45,7 @@ defmodule BreeWeb.Router do
     get "/orgs", OrgController, :index
     post "/orgs", OrgController, :create
     post "/slack/app", SlackController, :create_app
+    post "/git/app/webhook", GitAppController, :webhook
   end
 
   scope "/api/v0", BreeWeb.Api do
