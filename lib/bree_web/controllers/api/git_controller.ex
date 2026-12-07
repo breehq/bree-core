@@ -13,8 +13,14 @@ defmodule BreeWeb.Api.GitController do
 
   def connect(conn, %{"provider" => provider} = params) do
     case Git.connect(conn.assigns.scope, provider, params["external_id"]) do
-      {:ok, connection} -> conn |> put_status(201) |> json(%{connection: JSON.render(connection)})
-      {:error, reason} -> send_git_error(conn, reason)
+      {:ok, connection} ->
+        conn |> put_status(201) |> json(%{result: "created", connection: JSON.render(connection)})
+
+      {:ok, connection, :unchanged} ->
+        json(conn, %{result: "unchanged", connection: JSON.render(connection)})
+
+      {:error, reason} ->
+        send_git_error(conn, reason)
     end
   end
 

@@ -70,7 +70,15 @@ defmodule Bree.Git do
             {:ok, connection}
 
           {0, _} ->
-            {:error, :already_connected}
+            # Visible only when this organization holds it; another's is hidden by row security.
+            case Repo.get_by(Connection,
+                   provider: row.provider,
+                   host: row.host,
+                   external_id: row.external_id
+                 ) do
+              %Connection{} = existing -> {:ok, existing, :unchanged}
+              nil -> {:error, :already_connected}
+            end
         end
       end)
     end

@@ -269,7 +269,7 @@ defmodule Bree.GitTest do
 
       assert {:error, :not_connectable} = Git.connect(owner, "github", "8")
       assert {:ok, %{external_id: "7", account: "acme"}} = Git.connect(owner, "github", nil)
-      assert {:error, :already_connected} = Git.connect(owner, "github", "7")
+      assert {:ok, %{external_id: "7"}, :unchanged} = Git.connect(owner, "github", "7")
       assert [%{account: "acme"}] = Git.connections(owner)
     end
 
