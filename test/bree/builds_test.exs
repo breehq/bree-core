@@ -300,9 +300,57 @@ defmodule Bree.BuildsTest do
       Builds.subscribe(approved.id)
       approved = await(approved)
 
-      assert approved.options == %{"secrets" => ["seed-key"]}
       assert approved.ref == "refs/heads/feature"
       assert_received {:request, %{trusted: false, secrets: %{mounts: [%{name: "seed-key"}]}}}
+
+      # Later builds of the environment keep it.
+      requested(self())
+      {:ok, again} = Builds.start(ctx.owner, "acme/api", "feature", "demo", follow: true)
+      await(again)
+      assert_received {:request, %{trusted: false, secrets: %{mounts: [%{name: "seed-key"}]}}}
+
+      assert [%{repository: "acme/api", environment: "demo", secret: "seed-key", id: id}] =
+               Builds.approvals(ctx.owner)
+
+      assert {:error, :not_an_owner} = Builds.revoke(ctx.member, id)
+      assert {:ok, _} = Builds.revoke(ctx.owner, id)
+      assert Builds.approvals(ctx.owner) == []
+
+      requested(self())
+      {:ok, revoked} = Builds.start(ctx.owner, "acme/api", "feature", "demo", follow: true)
+      revoked = await(revoked)
+      assert_received {:request, %{trusted: false, secrets: %{mounts: []}}}
+      assert revoked.error =~ "didn't receive elsewhere, seed-key"
+
+      assert revoked.error =~
+               "bree builds approve #{revoked.id} --secret elsewhere --secret seed-key"
+    end
+
+    test "deleting a secret ends its approvals", ctx do
+      stub(Bree.BuilderMock, :fetch_git, fn _, _, _, _ ->
+        {:ok,
+         %{
+           tree: @tree,
+           commit: String.duplicate("c", 40),
+           ref: "refs/heads/feature",
+           environments: ["demo"],
+           digests: %{"demo" => "d-demo"}
+         }}
+      end)
+
+      requested(self())
+      {:ok, build} = Builds.start(ctx.owner, "acme/api", "feature", "demo", follow: true)
+      build = await(build)
+      requested(self())
+      {:ok, approved} = Builds.approve(ctx.owner, build.id, ["seed-key"])
+      Builds.subscribe(approved.id)
+      await(approved)
+      assert [_] = Builds.approvals(ctx.owner)
+
+      {:ok, _} =
+        Bree.Repo.with_org(ctx.org.id, fn -> Bree.Secrets.remove(ctx.owner, "seed-key") end)
+
+      assert Builds.approvals(ctx.owner) == []
     end
   end
 

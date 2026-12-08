@@ -4,8 +4,8 @@ defmodule Bree.Builds.Secrets do
   builder, which keeps them in memory for the build alone:
 
     * `versions`: every secret its steps may mount, by name, for their keys;
-    * `mounts`: the values of those it receives, when it's trusted or a
-      person approved them for it;
+    * `mounts`: the values of those it receives, when it's trusted or an
+      owner approved them for its environment;
     * `credentials`: what the executor's egress proxy adds, per host;
     * `registries`: what the builder pulls service images with.
 
@@ -17,7 +17,7 @@ defmodule Bree.Builds.Secrets do
   alias Bree.Secrets.Grant
 
   def for_build(%Build{} = build, repo_path, trusted) do
-    approved = build.options["secrets"] || []
+    approved = approved(build)
     own = Secrets.own_for_org(build.org_id)
     may = fn s, use -> Grant.allows?(s.grant, use, repo_path, trusted or s.name in approved) end
 
@@ -78,6 +78,29 @@ defmodule Bree.Builds.Secrets do
 
     %{versions: versions, mounts: mounts, credentials: credentials, registries: registries}
   end
+
+  @doc """
+  The secrets the build's grants would give a trusted build but that it
+  didn't receive: what an owner can approve for its environment.
+  """
+  def withheld(%Build{} = build, repo_path, trusted) do
+    if trusted do
+      []
+    else
+      approved = approved(build)
+
+      for s <- Secrets.own_for_org(build.org_id),
+          s.name not in approved,
+          use <- [:mount, :egress, :images],
+          Grant.allows?(s.grant, use, repo_path, true),
+          not Grant.allows?(s.grant, use, repo_path, false),
+          uniq: true,
+          do: s.name
+    end
+  end
+
+  defp approved(build),
+    do: Bree.Builds.approved_secrets(build.org_id, build.repository_id, build.environment)
 
   defp value(secret) do
     case Secrets.reveal(secret.org_id, secret.name) do

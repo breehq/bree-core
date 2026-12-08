@@ -14,7 +14,7 @@ defmodule Bree.Builds do
   require Logger
   alias Bree.{Audit, Jobs, Repo, Scope}
   alias Bree.Accounts.{Organization, Principal}
-  alias Bree.Builds.{Build, Run}
+  alias Bree.Builds.{Approval, Build, Run}
   alias Bree.Git.Repository
   alias Bree.Jobs.{BuildReport, FollowBranch}
 
@@ -612,20 +612,42 @@ defmodule Bree.Builds do
   end
 
   @doc """
-  Builds again what a finished build built, with `names` released to it
-  whether or not it's trusted (ADR 0025). For an owner, who can manage the
-  secrets; the new build has the same task, tree and commit.
+  Approves `names` for the environment a finished build built (ADR 0025):
+  every later build of that environment in its repository receives them,
+  whoever starts it. Then builds it again, with the same task, tree and
+  commit. For an owner, who can manage the secrets.
   """
   def approve(%Scope{org: org, principal: %{role: "owner"} = principal}, id, names)
       when is_list(names) and names != [] do
     with %Build{} = build <- get(org.id, id) || {:error, :not_found},
          true <- build.status in ["ready", "failed"] || {:error, :not_finished},
-         :ok <- known_secrets(org.id, names),
+         {:ok, secrets} <- known_secrets(org.id, names),
          %Repository{} = repo <-
            Repo.with_org(org.id, fn -> Repo.get(Repository, build.repository_id) end) ||
              {:error, :not_found} do
-      names = names |> Enum.uniq() |> Enum.sort()
-      task = build.task_id && %{id: build.task_id}
+      names = secrets |> Enum.map(& &1.name) |> Enum.sort()
+
+      Repo.with_org(org.id, fn ->
+        for secret <- secrets do
+          Repo.insert!(
+            %Approval{
+              org_id: org.id,
+              repository_id: repo.id,
+              environment: build.environment,
+              secret_id: secret.id,
+              approved_by_id: principal.id
+            },
+            on_conflict: :nothing,
+            conflict_target: [:org_id, :repository_id, :environment, :secret_id]
+          )
+        end
+
+        Audit.record!(org.id, "build.secrets_approved",
+          principal_id: principal.id,
+          subject: build,
+          data: %{secrets: names, repository: repo.path, environment: build.environment}
+        )
+      end)
 
       source = %{
         tree: build.tree,
@@ -634,33 +656,77 @@ defmodule Bree.Builds do
         digests: %{build.environment => build.digest}
       }
 
-      approved =
-        create(org, principal, repo, build.environment, source,
-          task: task,
-          secrets: names
-        )
-
-      Repo.with_org(org.id, fn ->
-        Audit.record!(org.id, "build.secrets_approved",
-          principal_id: principal.id,
-          subject: approved,
-          data: %{secrets: names, from: build.id}
-        )
-      end)
-
-      {:ok, approved}
+      task = build.task_id && %{id: build.task_id}
+      {:ok, create(org, principal, repo, build.environment, source, task: task, secrets: names)}
     end
   end
 
   def approve(%Scope{principal: %{role: "owner"}}, _id, _names), do: {:error, :no_secrets}
   def approve(_scope, _id, _names), do: {:error, :not_an_owner}
 
-  defp known_secrets(org_id, names) do
-    known =
-      Repo.with_org(org_id, fn -> MapSet.new(Bree.Secrets.own_for_org(org_id), & &1.name) end)
+  @doc "The organization's approvals of secrets for environments, with names."
+  def approvals(%Scope{org: org}) do
+    Repo.with_org(org.id, fn ->
+      Repo.all(
+        from a in Approval,
+          join: r in Repository,
+          on: r.id == a.repository_id,
+          join: s in Bree.Secrets.Secret,
+          on: s.id == a.secret_id,
+          order_by: [r.path, a.environment, s.name],
+          select: %{
+            id: a.id,
+            repository: r.path,
+            environment: a.environment,
+            secret: s.name,
+            approved_by_id: a.approved_by_id,
+            approved_at: a.inserted_at
+          }
+      )
+    end)
+  end
 
-    case Enum.reject(names, &MapSet.member?(known, &1)) do
-      [] -> :ok
+  @doc "Revokes an approval: later builds of its environment no longer receive the secret."
+  def revoke(%Scope{org: org, principal: %{role: "owner"} = principal} = scope, id) do
+    case Enum.find(approvals(scope), &(&1.id == id)) do
+      nil ->
+        {:error, :not_found}
+
+      approval ->
+        Repo.with_org(org.id, fn ->
+          Repo.delete_all(from a in Approval, where: a.id == ^id)
+
+          Audit.record!(org.id, "build.secrets_revoked",
+            principal_id: principal.id,
+            data: Map.take(approval, [:repository, :environment, :secret])
+          )
+        end)
+
+        {:ok, approval}
+    end
+  end
+
+  def revoke(_scope, _id), do: {:error, :not_an_owner}
+
+  @doc "The names of the secrets approved for an environment of a repository."
+  def approved_secrets(org_id, repository_id, environment) do
+    Repo.all(
+      from a in Approval,
+        join: s in Bree.Secrets.Secret,
+        on: s.id == a.secret_id,
+        where:
+          a.org_id == ^org_id and a.repository_id == ^repository_id and
+            a.environment == ^environment,
+        select: s.name
+    )
+  end
+
+  defp known_secrets(org_id, names) do
+    own = Repo.with_org(org_id, fn -> Bree.Secrets.own_for_org(org_id) end)
+    by_name = Map.new(own, &{&1.name, &1})
+
+    case Enum.reject(Enum.uniq(names), &is_map_key(by_name, &1)) do
+      [] -> {:ok, Enum.map(Enum.uniq(names), &by_name[&1])}
       [name | _] -> {:error, {:unknown_secret, name}}
     end
   end

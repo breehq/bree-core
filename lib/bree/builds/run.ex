@@ -228,7 +228,8 @@ defmodule Bree.Builds.Run do
         Builds.advance(build, image: image, runtime: runtime)
 
       {:ok, %{"event" => "failed", "message" => message}} ->
-        {:error, build, message}
+        withheld = Bree.Builds.Secrets.withheld(build, repo && repo.path, trusted)
+        {:error, build, message <> withheld_hint(build, withheld)}
 
       {:error, %{body: %{"problems" => problems}} = e} ->
         {:error, build, e.message <> ": " <> Enum.map_join(problems, "; ", &problem/1)}
@@ -374,6 +375,16 @@ defmodule Bree.Builds.Run do
 
   defp warm_stage_of(runtime) do
     if image_services(runtime) == %{}, do: nil, else: %{"services" => [], "run" => nil}
+  end
+
+  defp withheld_hint(_build, []), do: ""
+
+  defp withheld_hint(build, names) do
+    flags = Enum.map_join(names, " ", &"--secret #{&1}")
+
+    ". This build didn't receive #{Enum.join(names, ", ")}. An owner can approve " <>
+      "#{if length(names) == 1, do: "it", else: "them"} for every build of the " <>
+      "#{build.environment} environment: bree builds approve #{build.id} #{flags}"
   end
 
   defp image_services(runtime),

@@ -12,7 +12,7 @@ defmodule BreeWeb.Api.BuildController do
   alias BreeWeb.Api.{Errors, JSON}
 
   plug :require_scope, "write" when action in [:create, :delete]
-  plug :require_scope, "setup" when action in [:approve]
+  plug :require_scope, "setup" when action in [:approve, :revoke]
 
   @follow_ms 45 * 60_000
 
@@ -64,7 +64,7 @@ defmodule BreeWeb.Api.BuildController do
   def create(conn, _params),
     do: Errors.send_error(conn, 400, "invalid", "repository is required: owner/name")
 
-  @doc "Builds a finished build again with secrets released to it (ADR 0025)."
+  @doc "Approves secrets for a build's environment and builds it again (ADR 0025)."
   def approve(conn, %{"id" => id} = params) do
     names = Enum.filter(List.wrap(params["secrets"]), &is_binary/1)
 
@@ -96,6 +96,23 @@ defmodule BreeWeb.Api.BuildController do
 
       {:error, {:unknown_secret, name}} ->
         Errors.send_error(conn, 404, "not_found", "no secret #{name}")
+    end
+  end
+
+  @doc "The secrets owners approved for environments (ADR 0025)."
+  def approvals(conn, _params),
+    do: json(conn, %{approvals: Builds.approvals(conn.assigns.scope)})
+
+  def revoke(conn, %{"id" => id}) do
+    case Builds.revoke(conn.assigns.scope, id) do
+      {:ok, approval} ->
+        json(conn, %{revoked: approval})
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(conn, 403, "forbidden", "only an owner can revoke an approval")
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no approval #{id}")
     end
   end
 
