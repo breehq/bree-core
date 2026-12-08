@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bree · Behind the curtain</title>
+  <link rel="stylesheet" href="/activity/assets/app.css">
+  <script src="/activity/assets/app.js" defer></script>
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true"></div>
+
+  <header class="top">
+    <div class="brand">
+      <span class="logo">B</span>
+      <div>
+        <div class="brand-name">Bree <span class="dim">· behind the curtain</span></div>
+        <div class="brand-org" id="org">connecting…</div>
+      </div>
+    </div>
+    <div class="top-right">
+      <div class="stat"><span class="stat-n" id="stat-awake">0</span><span class="stat-l">agents awake</span></div>
+      <div class="stat"><span class="stat-n ice" id="stat-frozen">0</span><span class="stat-l">frozen in snapshots</span></div>
+      <div class="stat"><span class="stat-n" id="stat-wake">–</span><span class="stat-l">last wake-up</span></div>
+      <button class="btn" id="clear" title="Clear the stage before a demo">Clear stage</button>
+      <div class="live" id="live"><span class="dot"></span><span id="live-text">connecting</span></div>
+    </div>
+  </header>
+
+  <section class="caption" id="caption" aria-live="polite">
+    <div class="caption-icon" id="caption-icon">✦</div>
+    <div class="caption-body">
+      <div class="caption-text" id="caption-text">Waiting for something to happen. Mention Bree in Slack.</div>
+      <div class="caption-why" id="caption-why">This page shows, live, what Bree does behind each Slack conversation.</div>
+    </div>
+  </section>
+
+  <main class="stage">
+    <div class="zones">
+      <section class="zone" id="zone-slack">
+        <div class="zone-head">
+          <span class="zone-kicker">1 · Where you talk</span>
+          <h2>Slack</h2>
+        </div>
+        <div class="chat" id="chat">
+          <div class="empty">Messages to Bree appear here.</div>
+        </div>
+      </section>
+
+      <div class="wire" id="wire-1"><span class="pulse"></span></div>
+
+      <section class="zone" id="zone-core">
+        <div class="zone-head">
+          <span class="zone-kicker">2 · Bree's control room</span>
+          <h2>The core</h2>
+          <span class="badge-no-ai">no AI runs here</span>
+        </div>
+        <div class="nodes" id="nodes"></div>
+        <ul class="duties" id="duties">
+          <li data-duty="route"><span class="duty-dot"></span>Routes each message to its conversation</li>
+          <li data-duty="agents"><span class="duty-dot"></span>Wakes and freezes agents' sandboxes</li>
+          <li data-duty="tasks"><span class="duty-dot"></span>Starts tasks and tracks them</li>
+          <li data-duty="builds"><span class="duty-dot"></span>Builds a running copy of your app</li>
+          <li data-duty="policy"><span class="duty-dot"></span>Checks every push against your rules</li>
+        </ul>
+        <div class="gateways">
+          <div class="gateway" id="gw-git"><span class="lock">🔐</span><div><b>Git gateway</b><span>adds GitHub credentials at the boundary</span></div></div>
+          <div class="gateway" id="gw-model"><span class="lock">🔐</span><div><b>Egress gateway</b><span>adds the model's API key on the way out</span></div></div>
+        </div>
+      </section>
+
+      <div class="wire" id="wire-2"><span class="pulse"></span></div>
+
+      <section class="zone" id="zone-floor">
+        <div class="zone-head">
+          <span class="zone-kicker">3 · Where agents work</span>
+          <h2>The sandbox floor</h2>
+          <span class="zone-sub" id="floor-sub"></span>
+        </div>
+        <div class="desks" id="desks"></div>
+        <div class="vault">
+          <div class="vault-head"><span>❄</span> Frozen in snapshots <span class="vault-note">using no CPU or memory</span></div>
+          <div class="vault-items" id="vault"><div class="empty">Idle agents freeze here.</div></div>
+        </div>
+      </section>
+    </div>
+
+    <div class="lower">
+      <section class="panel">
+        <div class="panel-head"><h3>Agents</h3><span class="panel-note">each one is its own isolated machine</span></div>
+        <div class="agents" id="agents"><div class="empty">No agents yet.</div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h3>Environments</h3><span class="panel-note">a running copy of your app, built once, snapshotted</span></div>
+        <div class="builds" id="builds"><div class="empty">No environment builds yet.</div></div>
+      </section>
+    </div>
+  </main>
+
+  <aside class="feed">
+    <div class="feed-head"><h3>Timeline</h3></div>
+    <ol class="feed-list" id="feed"></ol>
+  </aside>
+
+  <div class="toast" id="toast" hidden></div>
+</body>
+</html>

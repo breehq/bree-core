@@ -490,6 +490,13 @@ defmodule Bree.Slack.ThreadServer do
       principal_id: scope.principal.id
     )
 
+    Bree.Activity.publish(state.org.id, "slack.message", %{
+      conversation_id: conversation.id,
+      conversation: conversation.title,
+      from: scope.principal.name,
+      text: String.slice(text || "", 0, 400)
+    })
+
     %{state | last_user: row.slack_user} |> eyes(row) |> follow() |> wait(message.id)
   end
 
@@ -915,6 +922,12 @@ defmodule Bree.Slack.ThreadServer do
     )
 
     Logger.info("reply posted to slack", run_id: run.id, ts: ts)
+
+    Bree.Activity.publish(state.org.id, "slack.reply", %{
+      agent_id: state.agent_id,
+      run_id: run.id,
+      conversation_id: state.thread && state.thread.conversation_id
+    })
   end
 
   # Takes the post for `{kind, subject}` before Slack is called, so it's posted

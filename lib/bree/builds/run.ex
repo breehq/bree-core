@@ -541,7 +541,23 @@ defmodule Bree.Builds.Run do
   defp runner(build, what, {:error, %{message: m}}),
     do: {:error, build, "#{what} in the warm sandbox: #{m}"}
 
-  defp emit(%Build{id: id}, event), do: Builds.broadcast(id, event)
+  defp emit(%Build{id: id} = build, event) do
+    Builds.broadcast(id, event)
+
+    unless (event[:event] || event["event"]) == "log" do
+      Bree.Activity.publish(
+        build.org_id,
+        "build",
+        Map.new(event, fn {k, v} -> {to_string(k), v} end)
+        |> Map.take(~w(event step status seconds error message template))
+        |> Map.merge(%{
+          "build_id" => id,
+          "environment" => build.environment,
+          "task_id" => build.task_id
+        })
+      )
+    end
+  end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
   defp poll_ms, do: Application.get_env(:bree, Bree.Runtimes)[:poll_ms] || 3_000

@@ -160,6 +160,38 @@ defmodule Bree.Substrate.GRPC do
   end
 
   @impl Bree.Substrate
+  def list_actors(atespace), do: list_actors(atespace, "", [])
+
+  defp list_actors(atespace, token, acc) do
+    request = %Api.ListActorsRequest{
+      atespace: atespace,
+      options: %Api.ListOptions{page_size: 500, page_token: token}
+    }
+
+    with {:ok, reply} <- call(:list_actors, request) do
+      acc = acc ++ Enum.map(reply.actors, &Actor.from_proto/1)
+
+      case reply.next_page_token do
+        "" -> {:ok, acc}
+        next -> list_actors(atespace, next, acc)
+      end
+    end
+  end
+
+  @impl Bree.Substrate
+  def list_workers do
+    request = %Api.ListWorkersRequest{options: %Api.ListOptions{page_size: 500}}
+
+    with {:ok, reply} <- call(:list_workers, request) do
+      workers =
+        for w <- reply.workers,
+            do: %{name: (w.metadata && w.metadata.name) || w.worker_pod, pool: w.worker_pool}
+
+      {:ok, workers}
+    end
+  end
+
+  @impl Bree.Substrate
   def suspend_actor(atespace, name, mode) when mode in [:async, :sync] do
     {durability, timeout} =
       case mode do

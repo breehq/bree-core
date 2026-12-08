@@ -166,6 +166,14 @@ defmodule Bree.Agents do
       })
 
     broadcast(agent.id, {:run, run.id})
+
+    Bree.Activity.publish(agent.org_id, "run.started", %{
+      agent_id: agent.id,
+      actor: agent.actor_name,
+      agent_kind: agent.kind,
+      run_id: run.id
+    })
+
     run
   end
 
@@ -176,6 +184,14 @@ defmodule Bree.Agents do
       |> Repo.update!()
 
     broadcast(run.agent_id, {:run, run.id})
+
+    Bree.Activity.publish(run.org_id, "run.ended", %{
+      agent_id: run.agent_id,
+      run_id: run.id,
+      status: run.status,
+      error: run.error
+    })
+
     run
   end
 
@@ -273,6 +289,7 @@ defmodule Bree.Agents do
 
     Repo.update_all(from(a in Agent, where: a.id == ^agent.id), set: [event_cursor: seq])
     broadcast(agent.id, {:event, seq, run_id})
+    Bree.Activity.agent_entry(agent, raw, run_id)
     event
   end
 

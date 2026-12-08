@@ -93,6 +93,7 @@ defmodule BreeWeb.Router do
     post "/tasks/:id/stop", TaskController, :stop
     post "/tasks/:id/cancel", TaskController, :cancel
     get "/tasks/:id/events", TaskController, :events
+    get "/activity", ActivityController, :show
     get "/tasks/:id/environment", TaskController, :environment
   end
 
@@ -127,9 +128,16 @@ defmodule BreeWeb.Router do
     end
   end
 
+  # Static files: the browser pipeline's forgery protection refuses scripts.
+  scope "/", BreeWeb do
+    get "/activity/assets/:file", ActivityPageController, :asset
+  end
+
   scope "/", BreeWeb do
     pipe_through :browser
 
+    get "/activity", ActivityPageController, :show
+    get "/activity/token", ActivityPageController, :token
     get "/device", DeviceController, :show
     post "/device", DeviceController, :lookup
     post "/device/approve", DeviceController, :approve

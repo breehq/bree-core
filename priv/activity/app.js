@@ -1,0 +1,593 @@
+// Bree's activity page: follows GET /api/v0/activity and draws what happens.
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const org = new URLSearchParams(location.search).get("org");
+  const clearKey = "bree-activity-cleared:" + org;
+
+  const S = {
+    agents: new Map(), // agent id -> {id, kind, actor, conversation, task, run, seenAt}
+    actors: new Map(), // actor name -> {state, worker, since, wakeMs, freezeMs, seenAt}
+    tasks: new Map(),
+    builds: new Map(),
+    convs: new Map(),
+    warm: new Set(), // actors that build environments
+    workers: [],
+    nodes: [],
+    chat: [],
+    doing: new Map(), // agent id -> text
+    lastWake: null,
+    nodeHit: null,
+    clearedAt: Number(localStorage.getItem(clearKey) || 0),
+  };
+
+  // ---------- connection ----------
+
+  async function connect() {
+    setLive("connecting", "connecting");
+    try {
+      const t = await fetch("/activity/token?org=" + encodeURIComponent(org), { credentials: "same-origin" });
+      if (t.status === 403) {
+        const body = await t.json().catch(() => ({}));
+        setLive("off", body.error === "signed_out" ? "signed out" : "not allowed");
+        caption("🔒", "You can't follow this organization's activity.", "Sign in as one of its owners, then reload.");
+        return;
+      }
+      const { access_token, name } = await t.json();
+      $("org").textContent = name;
+      document.title = name + " · Bree, behind the curtain";
+
+      const res = await fetch("/api/v0/activity?wait=600", {
+        headers: { authorization: "Bearer " + access_token, "bree-org": org, accept: "application/x-ndjson, application/json" },
+      });
+      if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+      setLive("on", "live");
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line) handle(JSON.parse(line));
+        }
+      }
+      setLive("connecting", "reconnecting");
+      setTimeout(connect, 300);
+    } catch (e) {
+      setLive("off", "reconnecting…");
+      setTimeout(connect, 2000);
+    }
+  }
+
+  function setLive(cls, text) {
+    $("live").className = "live " + cls;
+    $("live-text").textContent = text;
+  }
+
+  function handle(msg) {
+    if (msg.type === "snapshot") applySnapshot(msg.snapshot);
+    else if (msg.type === "event") applyEvent(msg.event);
+  }
+
+  // ---------- state ----------
+
+  function applySnapshot(s) {
+    S.nodes = s.nodes || [];
+    S.workers = s.workers || [];
+    S.convs = new Map((s.conversations || []).map((c) => [c.id, c]));
+    S.tasks = new Map((s.tasks || []).map((t) => [t.id, t]));
+    S.builds = new Map(
+      (s.builds || []).map((b) => [b.id, { ...b, order: Object.keys(b.steps || {}), at: parseAt(b.started_at) }]),
+    );
+    S.warm = new Set((s.builds || []).map((b) => b.warm_actor).filter(Boolean));
+    const now = Date.now();
+    const known = new Map(S.actors);
+    S.actors = new Map(
+      (s.actors || []).map((a) => [a.name, { ...(known.get(a.name) || {}), state: a.state, worker: a.worker, since: a.since || known.get(a.name)?.since || now }]),
+    );
+    S.agents = new Map(
+      (s.agents || []).map((a) => [a.id, { ...a, seenAt: a.run ? parseAt(a.run.started_at) : 0 }]),
+    );
+    renderAll();
+  }
+
+  function agent(id, hint = {}) {
+    if (!id) return null;
+    let a = S.agents.get(id);
+    if (!a) {
+      a = { id, kind: hint.agent_kind || kindOf(hint.actor), actor: hint.actor, seenAt: Date.now() };
+      S.agents.set(id, a);
+    }
+    if (hint.actor && !a.actor) a.actor = hint.actor;
+    a.seenAt = Date.now();
+    return a;
+  }
+
+  const kindOf = (actor) => (actor?.startsWith("f-") ? "front" : actor?.startsWith("t-") ? "task" : "agent");
+  const agentByActor = (name) => [...S.agents.values()].find((a) => a.actor === name);
+
+  function role(a) {
+    return a?.kind === "front" ? "Front agent" : a?.kind === "task" ? "Task agent" : "Agent";
+  }
+
+  function title(a) {
+    if (!a) return "";
+    if (a.kind === "task") return S.tasks.get(a.task_id)?.title || a.task || "a task";
+    return S.convs.get(a.conversation_id)?.title || a.conversation || "a Slack conversation";
+  }
+
+  function label(a) {
+    if (!a) return "an agent";
+    return a.kind === "task" ? `the task agent for “${trim(title(a), 44)}”` : "the front agent";
+  }
+
+  function actorLabel(name) {
+    const a = agentByActor(name);
+    if (a) return label(a);
+    if (S.warm.has(name)) return "the environment builder";
+    return kindOf(name) === "front" ? "a front agent" : kindOf(name) === "task" ? "a task agent" : "a sandbox";
+  }
+
+  const short = (name) => {
+    const a = agentByActor(name);
+    if (a) return a.kind === "task" ? "Task · " + trim(title(a), 22) : "Front agent";
+    if (S.warm.has(name)) return "Environment builder";
+    return kindOf(name) === "front" ? "Front agent" : kindOf(name) === "task" ? "Task agent" : "Sandbox";
+  };
+
+  const parseAt = (t) => (!t ? 0 : Date.parse(/Z$|[+-]\d\d:?\d\d$/.test(t) ? t : t + "Z"));
+  const trim = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
+  const ms = (n) => (n == null ? "–" : n < 1000 ? Math.round(n) + " ms" : (n / 1000).toFixed(n < 10000 ? 2 : 1) + " s");
+  const ago = (t) => {
+    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m " + (s % 60) + "s" : Math.floor(s / 3600) + "h";
+  };
+
+  // ---------- events ----------
+
+  function applyEvent(e) {
+    hitNode(e.node);
+    const fn = HANDLERS[e.kind];
+    if (fn) fn(e);
+    renderAll();
+  }
+
+  const HANDLERS = {
+    "slack.message"(e) {
+      S.chat.push({ who: e.from, text: e.text, kind: "human", at: Date.now() });
+      if (e.conversation_id) S.convs.set(e.conversation_id, { id: e.conversation_id, title: e.conversation });
+      feed("💬", `<b>${esc(e.from)}</b> wrote to Bree in Slack`, `“${esc(trim(e.text, 140))}”`);
+      caption("💬", `${e.from} asked Bree something in Slack`, "Slack sends it to Bree's core, which checks who it's from and hands it to this conversation's agent.");
+      lit("zone-slack"); pulse("wire-1"); duty("route"); lit("zone-core");
+    },
+
+    "conversation.message"(e) {
+      S.chat.push({ who: e.from + " · via the API", text: e.text, kind: "human", at: Date.now() });
+      if (e.conversation_id) S.convs.set(e.conversation_id, { id: e.conversation_id, title: e.conversation });
+      feed("💬", `<b>${esc(e.from)}</b> wrote to Bree`, `“${esc(trim(e.text, 140))}”`);
+      caption("💬", `${e.from} asked Bree something`, "The core checks who it's from and hands it to this conversation's agent.");
+      lit("zone-slack"); pulse("wire-1"); duty("route"); lit("zone-core");
+    },
+
+    "slack.reply"(e) {
+      S.chat.push({ who: "Bree", text: "Replied in the thread", kind: "bree", at: Date.now() });
+      S.doing.delete(e.agent_id);
+      feed("✉️", "Bree posted its reply in Slack");
+      caption("✉️", "Bree's reply is in Slack", "The core posts what the agent wrote, then the agent's sandbox can freeze until the next message.");
+      pulse("wire-1", true); lit("zone-slack");
+    },
+
+    "agent.setting_up"(e) {
+      const a = agent(e.agent_id, e);
+      S.doing.set(a.id, "Getting its own sandbox…");
+      feed("🧱", `Creating a sandbox for ${esc(label(a))}`);
+      caption("🧱", `Creating a fresh sandbox for ${label(a)}`, "Every agent works in its own isolated machine. Nothing inside it holds a password or an API key.");
+      duty("agents"); pulse("wire-2"); lit("zone-floor");
+    },
+
+    "agent.created"(e) {
+      const a = agent(e.agent_id, e);
+      S.doing.set(a.id, "Sandbox ready");
+      feed("✨", `${esc(cap(label(a)))} has its own sandbox`, "an isolated machine, started from a snapshot");
+    },
+
+    actor(e) {
+      const prev = S.actors.get(e.actor) || {};
+      const a = { ...prev, state: e.state, worker: e.worker, since: Date.now(), changed: Date.now() };
+      const who = actorLabel(e.actor);
+      if (e.state === "deleted") {
+        S.actors.delete(e.actor);
+        return;
+      }
+      S.actors.set(e.actor, a);
+
+      if (e.state === "resuming") {
+        feed("☀️", `Waking ${esc(who)} from its snapshot`, "", "k-actor");
+        caption("☀️", `Waking ${who}`, "While it waited it was frozen: no CPU, no memory. Agent Substrate restores it onto a free worker.");
+        pulse("wire-2"); duty("agents"); lit("zone-floor");
+      } else if (e.state === "running" && e.previous === "resuming") {
+        a.wakeMs = e.previous_ms;
+        S.lastWake = e.previous_ms;
+        bump("stat-wake");
+        feed("🟢", `${esc(cap(who))} is awake in <b>${ms(e.previous_ms)}</b>`, "same memory, files and processes as when it froze", "k-actor");
+        caption("🟢", `${cap(who)} is awake in ${ms(e.previous_ms)}`, "It picks up exactly where it left off: same memory, same files, same running processes.");
+      } else if (e.state === "running") {
+        feed("🟢", `${esc(cap(who))} is running`, "", "k-actor");
+      } else if (e.state === "suspending") {
+        feed("❄️", `Freezing ${esc(who)} into a snapshot`, "", "k-actor");
+        caption("❄️", `Its turn is done, so Bree freezes ${who}`, "Front agents freeze after every reply; task agents after a short pause. The snapshot keeps everything.");
+        pulse("wire-2", true); duty("agents");
+      } else if (e.state === "suspended" && e.previous === "suspending") {
+        a.freezeMs = e.previous_ms;
+        feed("🧊", `${esc(cap(who))} frozen in <b>${ms(e.previous_ms)}</b>`, "the worker is free for someone else", "k-actor");
+        caption("🧊", `Frozen in ${ms(e.previous_ms)}: it costs nothing while it waits`, "The snapshot sits in storage; the worker it used is free for the next agent.");
+      }
+    },
+
+    "run.started"(e) {
+      const a = agent(e.agent_id, e);
+      a.run = { status: "running", started_at: new Date().toISOString() };
+      S.doing.set(a.id, a.kind === "task" ? "Working on the task…" : "Reading the message…");
+      feed("▶️", `${esc(cap(label(a)))} started working`);
+      if (a.kind === "task") caption("🛠", "The task agent is at work", "It runs commands in a real copy of the app: its own checkout, database and server.");
+      else caption("🧠", "The front agent is reading the message", "It decides what to do: answer directly, or hand real work to a task agent.");
+      duty("agents");
+    },
+
+    "run.ended"(e) {
+      const a = agent(e.agent_id, e);
+      a.run = { status: e.status };
+      S.doing.set(a.id, e.status === "completed" ? "Done for now" : "Stopped: " + (e.error || e.status));
+      feed(e.status === "completed" ? "✔️" : "⚠️", `${esc(cap(label(a)))} finished its turn`, e.status === "completed" ? "" : esc(e.error || e.status));
+    },
+
+    "agent.thinking"(e) {
+      const a = agent(e.agent_id, e);
+      S.doing.set(a.id, "Thinking…");
+      gateway("gw-model");
+    },
+
+    "agent.writing"(e) {
+      const a = agent(e.agent_id, e);
+      S.doing.set(a.id, "Writing its reply…");
+      gateway("gw-model");
+      feed("✍️", `${esc(cap(label(a)))} is writing a reply`);
+    },
+
+    "agent.tool"(e) {
+      const a = agent(e.agent_id, e);
+      gateway("gw-model");
+      if (e.tool === "bree:start_task") {
+        S.doing.set(a.id, "Starting a task…");
+        feed("🧩", `${esc(cap(label(a)))} asked Bree to start a task`);
+        caption("🧩", "The front agent is handing the work to a task agent", "Bree checks the request, then gives the task its own agent and its own copy of the app.");
+        duty("tasks");
+      } else if (e.tool === "bree:open_pull_request") {
+        S.doing.set(a.id, "Opening a pull request…");
+        feed("📬", `${esc(cap(label(a)))} asked Bree to open a pull request`);
+        caption("📬", "Opening a pull request", "Bree opens it on GitHub as the person who asked, never as a robot account.");
+        duty("policy");
+      } else if (e.tool) {
+        S.doing.set(a.id, `Using Bree: ${e.tool.replace("bree:", "").replace(/_/g, " ")}`);
+        feed("🔧", `${esc(cap(label(a)))} used <code>${esc(e.tool)}</code>`);
+      } else {
+        S.doing.set(a.id, `<code>${esc(trim(e.title, 70))}</code>`);
+        feed("🔧", `${esc(cap(label(a)))} ran <code>${esc(trim(e.title, 90))}</code>`);
+        caption("🔧", `${cap(label(a))} is running commands`, "Inside its sandbox: a real shell, a real checkout, a real running app.");
+      }
+    },
+
+    "agent.waiting"(e) {
+      const a = agent(e.agent_id, e);
+      if (e.reason === "no_room") {
+        S.doing.set(a.id, "Waiting for a free worker…");
+        feed("⏳", `Every worker is busy; ${esc(label(a))} waits for one`);
+        caption("⏳", "Every worker is busy", "The agent waits its turn. A worker frees up the moment another agent freezes.");
+      } else {
+        S.doing.set(a.id, "Waking up…");
+      }
+    },
+
+    "task.started"(e) {
+      S.tasks.set(e.task_id, { id: e.task_id, title: e.title, status: "working", repository: e.repository, environment: e.environment, build_id: e.build_id });
+      const a = agent(e.agent_id, { agent_kind: "task" });
+      a.kind = "task";
+      a.task_id = e.task_id;
+      a.task = e.title;
+      S.doing.set(a.id, "Starting…");
+      feed("🧩", `New task: <b>“${esc(trim(e.title, 70))}”</b>`, `${esc(e.repository || "")}${e.environment ? " · " + esc(e.environment) + " environment" : ""}`);
+      caption("🧩", `New task: “${trim(e.title, 60)}”`, `It gets its own agent, in its own sandbox, with a running copy of ${e.repository || "the repository"}.`);
+      duty("tasks"); lit("zone-core");
+    },
+
+    "task.status"(e) {
+      const t = S.tasks.get(e.task_id);
+      if (t) t.status = e.status;
+      if (e.status !== "working") feed("🏁", `Task “${esc(trim(t?.title, 60))}” is ${esc(e.status.replace(/_/g, " "))}`);
+    },
+
+    build(e) {
+      let b = S.builds.get(e.build_id);
+      if (!b) {
+        b = { id: e.build_id, environment: e.environment, status: "building", steps: {}, order: [], at: Date.now() };
+        S.builds.set(e.build_id, b);
+        if (e.task_id) S.tasks.get(e.task_id) && (S.tasks.get(e.task_id).build_id = e.build_id);
+      }
+      const env = e.environment || b.environment;
+      duty("builds");
+      if (e.event === "step") {
+        if (!b.order.includes(e.step)) b.order.push(e.step);
+        b.steps[e.step] = { status: e.status, seconds: e.seconds ?? b.steps[e.step]?.seconds };
+        b.status = "building";
+        if (e.status === "running") {
+          feed("🏗", `Building <b>${esc(env)}</b>: ${esc(stepName(e.step))}`);
+          caption("🏗", `Building the ${env} environment: ${stepName(e.step)}`, "Bree builds a running copy of the app once, then snapshots it, so every task starts in seconds.");
+        } else if (e.status === "done") {
+          feed("✅", `${esc(stepName(e.step))} done in ${ms((e.seconds || 0) * 1000)}`, esc(env));
+        } else if (e.status === "cached") {
+          feed("♻️", `${esc(stepName(e.step))} reused from cache`, esc(env));
+        } else if (e.status === "failed") {
+          feed("❌", `${esc(stepName(e.step))} failed`, esc(env));
+        }
+      } else if (e.event === "warming") {
+        b.status = "warming";
+        feed("🔥", `Starting <b>${esc(env)}</b> once to snapshot it warm`);
+        caption("🔥", `Starting the ${env} app once, then freezing it warm`, "Tasks resume this warm snapshot: database up, server running, in well under a second.");
+      } else if (e.event === "ready") {
+        b.status = "ready";
+        feed("🎉", `The <b>${esc(env)}</b> environment is ready`, "snapshotted, so the next task starts from it instantly");
+        caption("🎉", `The ${env} environment is ready`, "From now on, a task in this repository starts from this snapshot in seconds.");
+      } else if (e.event === "reused") {
+        b.status = "reused";
+        feed("⚡", `Reusing the <b>${esc(env)}</b> environment`, "already built for this code: no waiting");
+        caption("⚡", `The ${env} environment is already built`, "Same code, same definition: the task starts straight from the existing snapshot.");
+      } else if (e.event === "failed") {
+        b.status = "failed";
+        feed("❌", `The <b>${esc(env)}</b> environment failed to build`, esc(e.error || e.message || ""));
+      }
+    },
+
+    "gateway.git"(e) {
+      const a = agent(e.agent_id, e);
+      const push = e.action === "git.push";
+      gateway("gw-git", !e.allowed);
+      duty("policy");
+      pulse("wire-2", true);
+      if (!e.allowed) {
+        feed("⛔", `${push ? "Push" : "Fetch"} refused by Bree's rules`, esc(e.reason || ""));
+        caption("⛔", `Bree refused the ${push ? "push" : "fetch"}`, e.reason || "The rule lives in the core, outside the agent's reach.");
+      } else if (push) {
+        feed("🔐", `Push to <b>${esc(e.repository)}</b> checked and allowed`, `as ${esc(e.as || "the person who asked")}; the gateway added the GitHub credential, the agent never saw it`);
+        caption("🔐", `Bree checked the push to ${e.repository} and let it through`, `It goes out as ${e.as || "the person who asked"}. The credential is added at the gateway; the agent never sees it.`);
+      } else if (Date.now() - (a.fetchedAt || 0) > 15000) {
+        a.fetchedAt = Date.now();
+        feed("📥", `${esc(cap(label(a)))} fetched <b>${esc(e.repository)}</b>`, "through the git gateway, with a read-only token");
+      }
+    },
+
+    workers(e) {
+      S.workers = e.workers || [];
+    },
+  };
+
+  const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+  const stepName = (s) => (s === "warm" ? "start the app and snapshot it" : s);
+
+  // ---------- effects ----------
+
+  function caption(icon, text, why) {
+    $("caption-icon").textContent = icon;
+    $("caption-text").textContent = text;
+    $("caption-why").textContent = why || "";
+    const c = $("caption");
+    c.classList.remove("flash");
+    void c.offsetWidth;
+    c.classList.add("flash");
+  }
+
+  function feed(icon, html, small = "", cls = "") {
+    const li = document.createElement("li");
+    li.className = cls;
+    const t = new Date();
+    li.innerHTML =
+      `<span class="t">${t.toLocaleTimeString([], { hour12: false })}</span><span class="i">${icon}</span>` +
+      `<span class="x">${html}${small ? `<small>${small}</small>` : ""}</span>`;
+    const list = $("feed");
+    list.prepend(li);
+    while (list.children.length > 200) list.lastChild.remove();
+  }
+
+  function pulse(id, back = false) {
+    const w = $(id);
+    w.classList.remove("go", "back");
+    void w.offsetWidth;
+    w.classList.add(back ? "back" : "go");
+  }
+
+  const timers = new Map();
+  function flag(el, cls, msLong) {
+    if (!el) return;
+    el.classList.add(cls);
+    clearTimeout(timers.get(el.id + cls));
+    timers.set(el.id + cls, setTimeout(() => el.classList.remove(cls), msLong));
+  }
+  const lit = (id) => flag($(id), "lit", 1600);
+  const duty = (d) => flag(document.querySelector(`[data-duty="${d}"]`), "hit", 2200);
+  function gateway(id, denied = false) {
+    flag($(id), "hit", 2000);
+    if (denied) flag($(id), "denied", 3000);
+  }
+  function bump(id) {
+    flag($(id), "bump", 350);
+  }
+  function hitNode(node) {
+    if (!node) return;
+    if (!S.nodes.includes(node)) S.nodes.push(node);
+    S.nodeHit = { node, at: Date.now() };
+  }
+
+  // ---------- render ----------
+
+  function renderAll() {
+    renderChat();
+    renderNodes();
+    renderFloor();
+    renderAgents();
+    renderBuilds();
+    renderStats();
+  }
+
+  let chatKey = "";
+  function renderChat() {
+    const items = S.chat.filter((m) => m.at > S.clearedAt).slice(-12);
+    const key = items.map((m) => m.at).join(",");
+    if (key === chatKey) return;
+    chatKey = key;
+    $("chat").innerHTML = items.length
+      ? items.map((m) => `<div class="msg ${m.kind}"><div class="who">${esc(m.who)}</div><div class="text">${esc(m.text)}</div></div>`).join("")
+      : `<div class="empty">Messages to Bree appear here.</div>`;
+    $("chat").scrollTop = $("chat").scrollHeight;
+  }
+
+  function renderNodes() {
+    const nodes = S.nodes.filter((n) => !/^probe/.test(n));
+    const hit = S.nodeHit && Date.now() - S.nodeHit.at < 1500 ? S.nodeHit.node : null;
+    $("nodes").innerHTML = nodes
+      .map((n) => `<div class="node ${n === hit ? "hit" : ""}"><span class="led"></span><div><div class="n-name">${esc(n)}</div><div class="n-note">core node</div></div></div>`)
+      .join("");
+  }
+
+  function relevant(name) {
+    const a = agentByActor(name);
+    const act = S.actors.get(name);
+    if (act && ["running", "resuming", "suspending"].includes(act.state)) return true;
+    if (act?.changed && act.changed > S.clearedAt) return true;
+    return !!(a && (a.seenAt || 0) > S.clearedAt) || (S.warm.has(name) && S.clearedAt === 0);
+  }
+
+  function renderFloor() {
+    const live = [...S.actors.entries()].filter(([, a]) => ["running", "resuming", "suspending"].includes(a.state));
+    const workers = S.workers.length ? S.workers.map((w) => w.name) : [];
+    const deskCount = Math.max(workers.length, live.length, 1);
+    const placed = new Map();
+    const unplaced = [];
+    for (const [name, a] of live) {
+      if (a.worker && workers.includes(a.worker) && !placed.has(a.worker)) placed.set(a.worker, [name, a]);
+      else unplaced.push([name, a]);
+    }
+    const desks = [];
+    for (let i = 0; i < deskCount; i++) desks.push({ n: i + 1, occ: placed.get(workers[i]) });
+    for (const d of desks) if (!d.occ && unplaced.length) d.occ = unplaced.shift();
+    $("desks").innerHTML = desks
+      .map(({ n, occ }) => {
+        if (!occ) return `<div class="desk"><span class="d-label">Worker ${n}</span><span class="d-state">free</span></div>`;
+        const [name, a] = occ;
+        const st = a.state === "running" ? `awake ${ago(a.since)}` : a.state === "resuming" ? "waking…" : "freezing…";
+        const fresh = Date.now() - (a.changed || 0) < 900 ? "arrive" : "";
+        return `<div class="desk busy ${a.state !== "running" ? "waking" : ""} ${fresh}"><span class="d-label">Worker ${n}</span><span class="d-who">${esc(short(name))}</span><span class="d-state">${st}</span></div>`;
+      })
+      .join("");
+    $("floor-sub").textContent = `${deskCount} worker${deskCount === 1 ? "" : "s"} · ${live.length} in use`;
+
+    const frozen = [...S.actors.entries()].filter(([name, a]) => a.state === "suspended" && relevant(name));
+    const hidden = [...S.actors.values()].filter((a) => a.state === "suspended").length - frozen.length;
+    $("vault").innerHTML =
+      (frozen.length
+        ? frozen
+            .map(([name, a]) => `<span class="cube ${Date.now() - (a.changed || 0) < 1200 ? "new" : ""}">❄ ${esc(short(name))}${a.freezeMs ? ` · ${ms(a.freezeMs)}` : ""}</span>`)
+            .join("")
+        : `<div class="empty">Idle agents freeze here.</div>`) +
+      (hidden > 0 ? `<span class="cube more">+${hidden} more from earlier</span>` : "");
+  }
+
+  function renderAgents() {
+    const list = [...S.agents.values()]
+      .filter((a) => a.actor && relevant(a.actor))
+      .sort((x, y) => rank(y) - rank(x) || (y.seenAt || 0) - (x.seenAt || 0))
+      .slice(0, 9);
+    $("agents").innerHTML = list.length
+      ? list
+          .map((a) => {
+            const act = S.actors.get(a.actor);
+            const st = act?.state || (S.doing.get(a.id) ? "creating" : "unknown");
+            const word = { running: "awake", suspended: "frozen", resuming: "waking", suspending: "freezing", creating: "starting", unknown: "–" }[st] || st;
+            const since = act?.since ? (st === "suspended" ? `frozen <b>${ago(act.since)}</b>` : st === "running" ? `awake <b>${ago(act.since)}</b>` : "") : "";
+            const doing = S.doing.get(a.id) || (st === "suspended" ? "Waiting in its snapshot" : "");
+            return `<div class="agent ${st}">
+              <div class="a-top"><span class="a-role">${role(a)}</span><span class="pill ${st}">${word}</span></div>
+              <div class="a-name">${esc(a.kind === "task" ? title(a) : title(a))}</div>
+              <div class="a-doing">${doing}</div>
+              <div class="a-meta">${since ? `<span>${since}</span>` : ""}${act?.wakeMs ? `<span>woke in <b>${ms(act.wakeMs)}</b></span>` : ""}${act?.freezeMs ? `<span>froze in <b>${ms(act.freezeMs)}</b></span>` : ""}</div>
+            </div>`;
+          })
+          .join("")
+      : `<div class="empty">No agents yet.</div>`;
+  }
+
+  const rank = (a) => ({ running: 3, resuming: 2, suspending: 2 })[S.actors.get(a.actor)?.state] || 0;
+
+  function renderBuilds() {
+    const list = [...S.builds.values()]
+      .filter((b) => (b.at || 0) > S.clearedAt || ["building", "warming"].includes(b.status))
+      .sort((x, y) => (y.at || 0) - (x.at || 0))
+      .slice(0, 3);
+    $("builds").innerHTML = list.length
+      ? list
+          .map((b) => {
+            const order = b.order?.length ? b.order : Object.keys(b.steps || {});
+            const stations = [...order];
+            if (!stations.includes("warm")) stations.push("warm");
+            const parts = stations.map((s, i) => {
+              const st = b.steps?.[s]?.status || (s === "warm" && ["ready", "reused"].includes(b.status) ? "done" : s === "warm" && b.status === "warming" ? "running" : "pending");
+              const sec = b.steps?.[s]?.seconds;
+              const icon = st === "done" ? "✓" : st === "running" ? "●" : st === "failed" ? "✕" : st === "cached" ? "♻" : i + 1;
+              const track = i < stations.length - 1 ? `<div class="track ${st === "done" || st === "cached" ? "done" : ""}"></div>` : "";
+              return `<div class="station ${st}"><div class="s-dot">${icon}</div><div class="s-name">${esc(s === "warm" ? "snapshot" : s)}</div><div class="s-time">${sec ? ms(sec * 1000) : "&nbsp;"}</div></div>${track}`;
+            });
+            const status = { building: "building…", warming: "starting it warm…", ready: "ready", reused: "reused", failed: "failed" }[b.status] || b.status;
+            return `<div class="build"><div class="b-top"><span class="b-name">${esc(b.environment)}</span><span class="b-repo">${esc(b.repository || "")} · ${esc(status)}</span></div><div class="line">${parts.join("")}</div></div>`;
+          })
+          .join("")
+      : `<div class="empty">No environment builds yet.</div>`;
+  }
+
+  function renderStats() {
+    const states = [...S.actors.entries()];
+    $("stat-awake").textContent = states.filter(([, a]) => a.state === "running").length;
+    $("stat-frozen").textContent = states.filter(([, a]) => a.state === "suspended").length;
+    $("stat-wake").textContent = S.lastWake == null ? "–" : ms(S.lastWake);
+  }
+
+  // ---------- controls ----------
+
+  $("clear").addEventListener("click", () => {
+    S.clearedAt = Date.now();
+    localStorage.setItem(clearKey, String(S.clearedAt));
+    S.chat = [];
+    S.doing.clear();
+    $("feed").innerHTML = "";
+    caption("✦", "Stage cleared. Mention Bree in Slack.", "Everything Bree does behind that conversation will appear here as it happens.");
+    renderAll();
+  });
+
+  setInterval(() => {
+    renderFloor();
+    renderAgents();
+    renderNodes();
+  }, 1000);
+
+  if (!org) {
+    caption("❓", "Which organization?", "Open this page as /activity?org=<organization>.");
+  } else {
+    connect();
+  }
+})();

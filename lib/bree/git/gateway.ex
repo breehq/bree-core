@@ -72,6 +72,15 @@ defmodule Bree.Git.Gateway do
       {:ok, repo, provider, credential} ->
         Logger.info("#{action} #{repository} allowed", org_id: org.id, agent_id: agent.id)
 
+        Bree.Activity.publish(org.id, "gateway.git", %{
+          agent_id: agent.id,
+          actor: agent.actor_name,
+          action: action,
+          repository: repository,
+          allowed: true,
+          as: principal && (principal.name || principal.handle)
+        })
+
         {:ok,
          %{
            upstream: provider.clone_url(repo),
@@ -85,6 +94,15 @@ defmodule Bree.Git.Gateway do
           org_id: org.id,
           agent_id: agent.id
         )
+
+        Bree.Activity.publish(org.id, "gateway.git", %{
+          agent_id: agent.id,
+          actor: agent.actor_name,
+          action: action,
+          repository: repository,
+          allowed: false,
+          reason: message
+        })
 
         denied
     end

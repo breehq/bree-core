@@ -426,6 +426,13 @@ defmodule Bree.Agents.Server do
 
   defp provision(%{agent: agent, org: org} = state) do
     Agents.broadcast(agent.id, {:waiting, :setting_up})
+
+    Bree.Activity.publish(org.id, "agent.setting_up", %{
+      agent_id: agent.id,
+      actor: agent.actor_name,
+      agent_kind: agent.kind
+    })
+
     step(state, :provision, fn -> set_up(agent, org) end)
   end
 
@@ -458,6 +465,7 @@ defmodule Bree.Agents.Server do
       )
 
     Agents.broadcast(agent.id, {:waiting, nil})
+    Bree.Activity.publish(org.id, "agent.created", %{agent_id: agent.id, actor: agent.actor_name})
     if agent.kind == "task", do: Bree.Tasks.provisioned(agent)
     %{state | agent: agent}
   end
@@ -639,6 +647,13 @@ defmodule Bree.Agents.Server do
           reason = waiting_reason(e.message)
           Logger.warning("#{state.agent.actor_name} is unreachable (#{e.message}); retrying")
           Agents.broadcast(state.agent.id, {:waiting, reason})
+
+          Bree.Activity.publish(state.org.id, "agent.waiting", %{
+            agent_id: state.agent.id,
+            actor: state.agent.actor_name,
+            reason: reason
+          })
+
           Process.send_after(self(), :kick, 2_000)
 
           {:retry,

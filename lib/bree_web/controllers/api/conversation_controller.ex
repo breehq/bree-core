@@ -28,6 +28,15 @@ defmodule BreeWeb.Api.ConversationController do
   def message(conn, %{"id" => id} = params) do
     with {:ok, c} <- fetch(conn, id),
          {:ok, m} <- Conversations.say(conn.assigns.scope, c, params["body"] || "") do
+      %{org: org, principal: principal} = conn.assigns.scope
+
+      Bree.Activity.publish(org.id, "conversation.message", %{
+        conversation_id: c.id,
+        conversation: c.title,
+        from: principal.name || principal.handle,
+        text: String.slice(params["body"] || "", 0, 400)
+      })
+
       conn |> put_status(202) |> json(%{message: JSON.render(m)})
     else
       {:error, %Ecto.Changeset{} = cs} ->

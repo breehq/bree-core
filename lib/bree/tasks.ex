@@ -93,6 +93,17 @@ defmodule Bree.Tasks do
       }
     )
 
+    Bree.Activity.publish(org.id, "task.started", %{
+      task_id: task.id,
+      agent_id: task.agent_id,
+      title: task.title,
+      repository: repo.path,
+      environment: env,
+      build_id: task.build_id,
+      conversation_id: origin,
+      front_agent_id: front && front.id
+    })
+
     source = if front, do: "front_agent", else: "human"
 
     {:ok, _} =
@@ -656,6 +667,12 @@ defmodule Bree.Tasks do
     changes = if result, do: [status: status, result: result], else: [status: status]
     task = task |> Ecto.Changeset.change(changes) |> Repo.update!()
     Bree.Slack.Threads.task_changed(task)
+
+    Bree.Activity.publish(task.org_id, "task.status", %{
+      task_id: task.id,
+      agent_id: task.agent_id,
+      status: status
+    })
 
     if task.conversation_id do
       Repo.after_commit(fn ->

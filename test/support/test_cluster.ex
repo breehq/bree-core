@@ -253,5 +253,7 @@ defmodule Bree.TestCluster.Substrate do
   def put_egress_policy(_atespace, _name, _rules), do: {:ok, %{}}
   def suspend_actor(_atespace, _name, _mode), do: {:ok, %{}}
   def get_actor(_atespace, name), do: {:ok, %Bree.Substrate.Actor{name: name, state: :running}}
+  def list_actors(_atespace), do: {:ok, []}
+  def list_workers, do: {:ok, []}
   def delete_actor(_atespace, _name), do: {:ok, %{}}
 end

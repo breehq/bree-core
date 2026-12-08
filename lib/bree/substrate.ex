@@ -35,6 +35,8 @@ defmodule Bree.Substrate do
   @callback delete_actor(atespace, name) :: result(Actor.t())
   @callback put_egress_policy(atespace, name, [EgressPolicy.rule()]) ::
               result(EgressPolicy.t())
+  @callback list_actors(atespace) :: result([Actor.t()])
+  @callback list_workers() :: result([%{name: String.t(), pool: String.t()}])
 
   @doc "Creates an atespace. One that exists already is `{:ok, :ok}`."
   def create_atespace(atespace), do: impl().create_atespace(atespace)
@@ -63,6 +65,12 @@ defmodule Bree.Substrate do
   @doc "Fetches an actor."
   @spec get_actor(atespace, name) :: result(Actor.t())
   def get_actor(atespace, name), do: impl().get_actor(atespace, name)
+
+  @doc "Every actor in an atespace, with its state and the worker it's on."
+  def list_actors(atespace), do: impl().list_actors(atespace)
+
+  @doc "The workers sandboxes can run on."
+  def list_workers, do: impl().list_workers()
 
   @doc """
   Suspends an actor to a snapshot. `:sync` returns once the snapshot is in

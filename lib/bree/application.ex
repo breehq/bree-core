@@ -33,6 +33,8 @@ defmodule Bree.Application do
         {Bree.ClusterPeers, Application.get_env(:bree, :cluster_nodes, [])},
         {Phoenix.PubSub, name: Bree.PubSub},
         Bree.Substrate,
+        {Registry, keys: :unique, name: Bree.Activity.Registry},
+        {DynamicSupervisor, name: Bree.Activity.Watchers, strategy: :one_for_one},
         Bree.ActorAuth,
         {Oban, Application.fetch_env!(:bree, Oban)},
         {Bree.Owning, owning},
