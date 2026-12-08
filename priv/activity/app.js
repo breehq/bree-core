@@ -322,6 +322,7 @@
         S.builds.set(e.build_id, b);
         if (e.task_id) S.tasks.get(e.task_id) && (S.tasks.get(e.task_id).build_id = e.build_id);
       }
+      b.at = Date.now();
       const env = e.environment || b.environment;
       duty("builds");
       if (e.event === "step") {
@@ -466,16 +467,17 @@
       .join("");
   }
 
+  // After "Clear stage", only what has happened since counts; before, recent work does.
   function relevant(name) {
     const a = agentByActor(name);
     const act = S.actors.get(name);
+    if (S.clearedAt) return Math.max(act?.changed || 0, act?.since || 0, a?.seenAt || 0) > S.clearedAt;
     if (act && ["running", "resuming", "suspending"].includes(act.state)) return true;
-    if (act?.changed && act.changed > S.clearedAt) return true;
-    return !!(a && (a.seenAt || 0) > S.clearedAt) || (S.warm.has(name) && S.clearedAt === 0);
+    return !!(act?.changed || (a && a.seenAt)) || S.warm.has(name);
   }
 
   function renderFloor() {
-    const live = [...S.actors.entries()].filter(([, a]) => ["running", "resuming", "suspending"].includes(a.state));
+    const live = [...S.actors.entries()].filter(([name, a]) => ["running", "resuming", "suspending"].includes(a.state) && relevant(name));
     const workers = S.workers.length ? S.workers.map((w) => w.name) : [];
     const deskCount = Math.max(workers.length, live.length, 1);
     const placed = new Map();
@@ -499,7 +501,7 @@
     $("floor-sub").textContent = `${deskCount} worker${deskCount === 1 ? "" : "s"} · ${live.length} in use`;
 
     const frozen = [...S.actors.entries()].filter(([name, a]) => a.state === "suspended" && relevant(name));
-    const hidden = [...S.actors.values()].filter((a) => a.state === "suspended").length - frozen.length;
+    const hidden = S.clearedAt ? 0 : [...S.actors.values()].filter((a) => a.state === "suspended").length - frozen.length;
     $("vault").innerHTML =
       (frozen.length
         ? frozen
@@ -511,7 +513,7 @@
 
   function renderAgents() {
     const list = [...S.agents.values()]
-      .filter((a) => a.actor && relevant(a.actor))
+      .filter((a) => (a.actor && relevant(a.actor)) || (S.clearedAt && (a.seenAt || 0) > S.clearedAt))
       .sort((x, y) => rank(y) - rank(x) || (y.seenAt || 0) - (x.seenAt || 0))
       .slice(0, 9);
     $("agents").innerHTML = list.length
@@ -537,7 +539,7 @@
 
   function renderBuilds() {
     const list = [...S.builds.values()]
-      .filter((b) => (b.at || 0) > S.clearedAt || ["building", "warming"].includes(b.status))
+      .filter((b) => (b.at || 0) > S.clearedAt || (!S.clearedAt && ["building", "warming"].includes(b.status)))
       .sort((x, y) => (y.at || 0) - (x.at || 0))
       .slice(0, 3);
     $("builds").innerHTML = list.length
@@ -561,7 +563,7 @@
   }
 
   function renderStats() {
-    const states = [...S.actors.entries()];
+    const states = [...S.actors.entries()].filter(([name]) => !S.clearedAt || relevant(name));
     $("stat-awake").textContent = states.filter(([, a]) => a.state === "running").length;
     $("stat-frozen").textContent = states.filter(([, a]) => a.state === "suspended").length;
     $("stat-wake").textContent = S.lastWake == null ? "–" : ms(S.lastWake);
@@ -574,6 +576,7 @@
     localStorage.setItem(clearKey, String(S.clearedAt));
     S.chat = [];
     S.doing.clear();
+    S.lastWake = null;
     $("feed").innerHTML = "";
     caption("✦", "Stage cleared. Mention Bree in Slack.", "Everything Bree does behind that conversation will appear here as it happens.");
     renderAll();
