@@ -118,6 +118,7 @@ defmodule Bree.Secrets do
         if Grant.agent_hosts(before) != [] or Grant.agent_hosts(saved.grant) != [],
           do: refresh_agents(org.id)
 
+        retry_builds(org.id)
         {:ok, saved}
       end
     end
@@ -186,6 +187,11 @@ defmodule Bree.Secrets do
       true ->
         :ok
     end
+  end
+
+  defp retry_builds(org_id) do
+    if Application.get_env(:bree, :retry_builds_on_secrets, true),
+      do: Task.Supervisor.start_child(Bree.Background, fn -> Bree.Builds.retry_failed(org_id) end)
   end
 
   # Running agents get the new rules; their gateway resolves values at each request.

@@ -480,6 +480,12 @@ defmodule Bree.EnvironmentsTest do
     assert Repo.get!(Bree.Accounts.Principal, build.principal_id).kind == "bree"
     wait_until(fn -> Builds.get(ctx.org.id, id).status == "failed" end)
 
+    # A definition that failed isn't built again by the next push, only when asked.
+    assert {:ok, []} = Builds.on_push(ctx.repo, "feature")
+    assert {:ok, [again]} = Builds.on_push(ctx.repo, "feature", retry_failed: true)
+    assert Builds.get(ctx.org.id, again).environment == "web"
+    wait_until(fn -> Builds.get(ctx.org.id, again).status == "failed" end)
+
     assert {:ok, %{repository: "42", branch: "x"}} =
              Bree.GitProviders.GitHub.pushed_branch("push", %{
                "ref" => "refs/heads/x",

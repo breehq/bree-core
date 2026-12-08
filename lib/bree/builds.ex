@@ -191,10 +191,51 @@ defmodule Bree.Builds do
   whose contents no build holds is built too, one at a time, and the branch
   is checked again when that build ends (ADR 0026).
   """
-  def on_push(%Repository{} = repo, branch) do
+  def on_push(%Repository{} = repo, branch, opts \\ []) do
     with {:ok, fetched} <- Bree.Git.fetch(repo, branch) do
-      {:ok, build_pushed(repo, branch, fetched)}
+      {:ok, build_pushed(repo, branch, fetched, opts)}
     end
+  end
+
+  @doc """
+  After the organization's secrets changed: builds of its repositories'
+  default branches that failed are tried again, since one may have failed for
+  want of a secret.
+  """
+  def retry_failed(org_id) do
+    repos =
+      Repo.with_org(org_id, fn ->
+        Repo.all(
+          from r in Repository,
+            where:
+              r.org_id == ^org_id and
+                r.id in subquery(
+                  from b in Build,
+                    where: b.org_id == ^org_id and b.status == "failed" and is_nil(b.task_id),
+                    select: b.repository_id
+                )
+        )
+      end)
+
+    for repo <- repos do
+      case Repo.with_org(org_id, fn -> on_push(repo, repo.default_branch, retry_failed: true) end) do
+        {:ok, []} ->
+          :ok
+
+        {:ok, ids} ->
+          Logger.info("secrets changed: building #{length(ids)} environments again",
+            org_id: org_id,
+            repository: repo.path
+          )
+
+        {:error, e} ->
+          Logger.warning("secrets changed: fetching #{repo.path} failed: #{inspect(e)}",
+            org_id: org_id
+          )
+      end
+    end
+
+    :ok
   end
 
   @doc """
@@ -208,7 +249,7 @@ defmodule Bree.Builds do
     with true <- branch == repo.default_branch,
          {:ok, fetched} <- Bree.Git.fetch(repo, branch),
          true <- fetched.commit != build.commit do
-      ids = build_pushed(repo, branch, fetched)
+      ids = build_pushed(repo, branch, fetched, [])
       if ids != [], do: Logger.info("following #{branch}: building #{length(ids)} environments")
       :ok
     else
@@ -219,12 +260,14 @@ defmodule Bree.Builds do
 
   def follow_branch(_build), do: :ok
 
-  defp build_pushed(repo, branch, fetched) do
+  defp build_pushed(repo, branch, fetched, opts) do
     org = Repo.get!(Organization, repo.org_id)
     bree = Repo.get_by!(Principal, org_id: org.id, kind: "bree")
     default? = branch == repo.default_branch
 
-    for name <- fetched.environments, build?(org, repo, name, fetched, default?) do
+    for name <- fetched.environments,
+        not failed_already?(org.id, repo.id, name, fetched, opts),
+        build?(org, repo, name, fetched, default?) do
       create(org, bree, repo, name, fetched, []).id
     end
   end
@@ -238,6 +281,15 @@ defmodule Bree.Builds do
       holding(org.id, repo.id, name, contents_of(fetched, name)) -> false
       mark_behind(org.id, repo.id, name, fetched.ref) > 0 -> false
       true -> true
+    end
+  end
+
+  # A push leaves a definition that failed alone: building it again fails the same way.
+  defp failed_already?(org_id, repo_id, name, fetched, opts) do
+    case !opts[:retry_failed] &&
+           latest(org_id, repo_id, name, digest_of(fetched, name), ["failed" | @live]) do
+      %Build{status: "failed", contents: c} -> c == contents_of(fetched, name)
+      _ -> false
     end
   end
 

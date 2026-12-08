@@ -86,3 +86,5 @@ config :bree, Bree.GitProviders.GitHub,
   redeliver_after_ms: nil
 
 config :bree, Bree.Slack.API, req_options: [plug: {Req.Test, Bree.Slack.API}]
+
+config :bree, retry_builds_on_secrets: false
