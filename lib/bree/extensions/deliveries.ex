@@ -301,7 +301,7 @@ defmodule Bree.Extensions.Deliveries do
       {:ok,
        %{
          "protocol" => 1,
-         "api" => api_url(),
+         "api" => api_url(version),
          "delivery" => %{
            "id" => d.id,
            "attempt" => lease.attempt,
@@ -891,6 +891,9 @@ defmodule Bree.Extensions.Deliveries do
   end
 
   @doc "The base URL workers call actions at."
+  def api_url(%Bree.Extensions.Version{origin: "build"}), do: Bree.Extensions.Hosting.api_url()
+  def api_url(_version), do: api_url()
+
   def api_url do
     Application.get_env(:bree, Bree.Extensions, [])[:api_url] ||
       String.trim_trailing(Application.get_env(:bree, :public_url) || "", "/") <> "/ext/v1"

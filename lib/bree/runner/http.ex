@@ -194,43 +194,72 @@ defmodule Bree.Runner.HTTP do
     end
   end
 
-  defp request(target, method, path, opts \\ []) do
+  @impl true
+  def proxy(t, method, port, path, body, timeout_ms) do
+    opts = [
+      body: body || "",
+      decode_body: false,
+      headers: [
+        {"content-type", "application/json"},
+        {"bree-proxy-timeout-ms", Integer.to_string(timeout_ms)}
+      ],
+      receive_timeout: timeout_ms + 15_000
+    ]
+
+    case Req.request(new_request(t, method, "/v1/proxy/#{port}#{path}"), opts) do
+      {:ok, %Req.Response{status: status, body: body} = resp} ->
+        if Req.Response.get_header(resp, "bree-proxied") != [],
+          do: {:ok, %{status: status, body: body}},
+          else: {:error, runner_error(status, body, method, path)}
+
+      {:error, exception} ->
+        {:error, %{status: nil, error: "unreachable", message: Exception.message(exception)}}
+    end
+  end
+
+  defp runner_error(status, body, method, path) do
+    body =
+      cond do
+        is_map(body) -> body
+        is_binary(body) -> with({:ok, %{} = m} <- Jason.decode(body), do: m, else: (_ -> %{}))
+        true -> %{}
+      end
+
+    %{
+      status: status,
+      error: body["error"] || "http_#{status}",
+      message: body["message"] || "#{method} #{path} returned #{status}",
+      epoch: body["epoch"]
+    }
+  end
+
+  defp new_request(target, method, path) do
     {atespace, actor} = target
     config = config()
 
-    req =
-      Req.new(
-        method: method,
-        base_url: config[:router_url],
-        url: path,
-        retry: false,
-        receive_timeout: 60_000,
-        headers: [
-          {"ate-target-actor", "#{atespace}/#{actor}"},
-          {"authorization", "Bearer " <> token("#{atespace}/#{actor}", config)}
-        ],
-        connect_options: connect_options(config)
-      )
+    Req.new(
+      method: method,
+      base_url: config[:router_url],
+      url: path,
+      retry: false,
+      receive_timeout: 60_000,
+      headers: [
+        {"ate-target-actor", "#{atespace}/#{actor}"},
+        {"authorization", "Bearer " <> token("#{atespace}/#{actor}", config)}
+      ],
+      connect_options: connect_options(config)
+    )
+  end
+
+  defp request(target, method, path, opts \\ []) do
+    req = new_request(target, method, path)
 
     case Req.request(req, opts) do
       {:ok, %Req.Response{status: status, body: body} = resp} when status in 200..299 ->
         {:ok, if(is_map(body), do: body, else: resp)}
 
       {:ok, %Req.Response{status: status, body: body}} ->
-        body =
-          cond do
-            is_map(body) -> body
-            is_binary(body) -> with({:ok, %{} = m} <- Jason.decode(body), do: m, else: (_ -> %{}))
-            true -> %{}
-          end
-
-        {:error,
-         %{
-           status: status,
-           error: body["error"] || "http_#{status}",
-           message: body["message"] || "#{method} #{path} returned #{status}",
-           epoch: body["epoch"]
-         }}
+        {:error, runner_error(status, body, method, path)}
 
       {:error, exception} ->
         {:error, %{status: nil, error: "unreachable", message: Exception.message(exception)}}

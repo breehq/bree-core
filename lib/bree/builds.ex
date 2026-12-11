@@ -560,6 +560,7 @@ defmodule Bree.Builds do
             audit.(build)
             if report?(build), do: Jobs.enqueue(BuildReport.for(build))
             if follow?(build), do: Jobs.enqueue(FollowBranch.for(build))
+            Bree.Extensions.Hosting.build_finished(build)
             {:ok, {:ok, build}}
           else
             :stopped -> {:ok, :stopped}

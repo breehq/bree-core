@@ -41,7 +41,9 @@ defmodule Bree.Golden.LinearToPrTest do
             "prefix" => "Bearer ",
             "for" => ["extensions"]
           }
-        }, grant: true)
+        },
+        grant: true
+      )
 
     FakeAPI.answer(:golden_linear, fn _ ->
       {200, %{"data" => %{"issueUpdate" => %{"success" => true}}}}

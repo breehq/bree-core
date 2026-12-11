@@ -1,0 +1,805 @@
+defmodule Bree.Extensions.Hosting do
+  @moduledoc """
+  Extensions Bree builds and runs (ADR 0030). An owner names the
+  organization's extensions repository and the environment that builds it.
+  The environment defines a command service, `extension-worker`, that serves
+  the repository's extensions on a port (`bree-extension host`).
+
+  A push to the default branch records its head and who pushed it. Once a
+  build of the head is ready, a deploy lists and describes the extensions in
+  a throwaway sandbox of the build, and records a version of each one that
+  changed. Each new version runs in a worker of its own, a sandbox forked
+  from the build that serves that extension alone, reached only through its
+  runner (`Bree.Runner.proxy/6`). A version that needs nothing new goes live
+  once its worker is ready, if a member pushed or merged the head; any other
+  waits for an owner's approval. Workers of versions that are no longer live
+  are retired, and idle ones suspended: a request resumes them.
+  """
+
+  import Ecto.Query
+  require Logger
+
+  alias Bree.{Audit, Builds, Repo, Runner, Substrate}
+  alias Bree.Scope
+  alias Bree.Accounts.{Organization, Principal}
+  alias Bree.Agents.Provisioner
+  alias Bree.Builds.Build
+  alias Bree.Extensions
+  alias Bree.Extensions.{Actor, Approvals, Extension, Host, HostedWorker, Manifest, Version}
+  alias Bree.Git.Repository
+  alias Bree.Jobs
+
+  @service "extension-worker"
+  @describe_timeout_ms 30_000
+  @touch_every_s 30
+
+  ## Configuration
+
+  @doc """
+  Makes `path` the organization's extensions repository, built in
+  `environment`, for an owner. Its head deploys now: with nobody recorded as
+  having merged it, every version waits for an owner's approval.
+  """
+  def configure(scope, path, environment \\ "extensions")
+
+  def configure(%Scope{principal: %{role: "owner", kind: "human"} = owner, org: org}, path, env)
+      when is_binary(path) and is_binary(env) do
+    with :ok <- valid_environment(env),
+         {:ok, repo} <- Bree.Git.get_repository(org.id, path) do
+      Repo.with_org(org.id, fn ->
+        {existing, write} =
+          case Repo.get_by(Host, org_id: org.id) do
+            nil -> {%Host{id: UUIDv7.generate(), org_id: org.id}, &Repo.insert!/1}
+            host -> {host, &Repo.update!/1}
+          end
+
+        host =
+          existing
+          |> Ecto.Changeset.change(
+            repository_id: repo.id,
+            environment: env,
+            head_commit: nil,
+            head_contents: nil,
+            head_pushed_by_id: nil,
+            status: "waiting",
+            error: nil,
+            configured_by_id: owner.id
+          )
+          |> write.()
+
+        Audit.record!(org.id, "extension.hosting_configured",
+          principal_id: owner.id,
+          subject: host,
+          data: %{repository: repo.path, environment: env}
+        )
+
+        Jobs.enqueue(Jobs.ExtensionHostSync.for(host))
+        {:ok, host}
+      end)
+    end
+  end
+
+  def configure(%Scope{}, _path, _env), do: {:error, :not_an_owner}
+
+  defp valid_environment(env) do
+    if Regex.match?(~r/^[a-z0-9][a-z0-9-]{0,39}$/, env),
+      do: :ok,
+      else: {:error, "#{inspect(env)} isn't an environment name"}
+  end
+
+  @doc "Stops deploying from the extensions repository, for an owner. Running versions keep running."
+  def disable(%Scope{principal: %{role: "owner", kind: "human"} = owner, org: org}) do
+    Repo.with_org(org.id, fn ->
+      case Repo.get_by(Host, org_id: org.id) do
+        nil ->
+          {:error, :not_found}
+
+        host ->
+          Repo.delete!(host)
+
+          Audit.record!(org.id, "extension.hosting_disabled",
+            principal_id: owner.id,
+            subject: host
+          )
+
+          :ok
+      end
+    end)
+  end
+
+  def disable(%Scope{}), do: {:error, :not_an_owner}
+
+  @doc "The organization's extensions repository and its deploy, as a map, or nil."
+  def show(%Scope{org: org}) do
+    Repo.with_org(org.id, fn ->
+      with %Host{} = host <- Repo.get_by(Host, org_id: org.id) do
+        repo = Repo.get(Repository, host.repository_id)
+
+        workers =
+          Repo.all(
+            from w in HostedWorker,
+              join: v in Version,
+              on: v.id == w.version_id,
+              join: e in Extension,
+              on: e.id == v.extension_id,
+              where: w.org_id == ^org.id and w.status != "deleted",
+              order_by: [e.name, desc: w.inserted_at],
+              select: %{
+                extension: e.name,
+                version: v.digest,
+                version_status: v.status,
+                actor: w.actor_name,
+                status: w.status,
+                error: w.error,
+                suspended: not is_nil(w.suspended_at),
+                last_active_at: w.last_active_at
+              }
+          )
+
+        %{
+          repository: repo && repo.path,
+          environment: host.environment,
+          status: host.status,
+          error: host.error,
+          head_commit: host.head_commit,
+          deployed_build_id: host.deployed_build_id,
+          workers: workers
+        }
+      end
+    end)
+  end
+
+  ## The head
+
+  @doc """
+  After a push to `branch` of `repo`: if it's the default branch of the
+  organization's extensions repository, records its head and who pushed it,
+  and deploys the head's build once there is one.
+  """
+  def pushed(%Repository{} = repo, branch, delivery_id) do
+    with %Host{} = host <- host_for(repo),
+         true <- branch == repo.default_branch,
+         {:ok, fetched} <- Bree.Git.fetch(repo, branch) do
+      pusher = pusher(repo.org_id, delivery_id, fetched.commit)
+      advance_head(host, fetched, pusher)
+    else
+      {:error, e} -> {:error, e}
+      _ -> :ok
+    end
+  end
+
+  @doc "Records the default branch's head as it is now, with nobody as its pusher."
+  def sync(%Host{} = host) do
+    repo = Repo.get!(Repository, host.repository_id)
+
+    with {:ok, fetched} <- Bree.Git.fetch(repo, repo.default_branch) do
+      Builds.on_push(repo, repo.default_branch)
+      advance_head(host, fetched, nil)
+    end
+  end
+
+  defp advance_head(host, fetched, pusher) do
+    contents = get_in(fetched, [:contents, host.environment])
+
+    host =
+      Repo.update!(
+        Ecto.Changeset.change(host,
+          head_commit: fetched.commit,
+          head_contents: contents,
+          head_pushed_by_id: pusher,
+          status: if(contents, do: "waiting", else: "failed"),
+          error:
+            if(contents,
+              do: nil,
+              else: "the repository's default branch has no #{host.environment} environment"
+            )
+        )
+      )
+
+    if build = ready_build(host), do: Jobs.enqueue(Jobs.ExtensionDeploy.for(build))
+    :ok
+  end
+
+  # The member who pushed: the push's sender when GitHub says it's a person
+  # who is a member, and the push is the head's. An extension's commit, a bot
+  # or someone outside the organization is nobody.
+  defp pusher(_org_id, nil, _commit), do: nil
+
+  defp pusher(org_id, delivery_id, commit) do
+    event =
+      Repo.one(
+        from e in Bree.Events.Event,
+          where:
+            e.org_id == ^org_id and e.source == "github" and e.type == "push" and
+              e.source_delivery_id == ^delivery_id,
+          limit: 1
+      )
+
+    with %{payload: %{"after" => ^commit}, causation: causation} <- event,
+         %{"kind" => "human", "member" => true, "id" => id} <- causation["principal"],
+         nil <- causation["extension"] do
+      id
+    else
+      _ -> nil
+    end
+  end
+
+  defp host_for(%Repository{id: id, org_id: org_id}) do
+    Repo.one(from h in Host, where: h.org_id == ^org_id and h.repository_id == ^id)
+  end
+
+  defp ready_build(%Host{head_contents: nil}), do: nil
+
+  defp ready_build(host) do
+    Repo.one(
+      from b in Build,
+        where:
+          b.org_id == ^host.org_id and b.repository_id == ^host.repository_id and
+            b.environment == ^host.environment and b.contents == ^host.head_contents and
+            b.status == "ready" and is_nil(b.task_id),
+        order_by: [desc: b.finished_at],
+        limit: 1
+    )
+  end
+
+  @doc "A build ended: one of the extensions repository's head deploys, or its failure is the host's."
+  def build_finished(%Build{task_id: nil, contents: contents} = build) when is_binary(contents) do
+    Repo.with_org(build.org_id, fn ->
+      with %Host{} = host <-
+             Repo.one(
+               from h in Host,
+                 where:
+                   h.org_id == ^build.org_id and h.repository_id == ^build.repository_id and
+                     h.environment == ^build.environment and h.head_contents == ^build.contents
+             ) do
+        case build.status do
+          "ready" ->
+            Jobs.enqueue(Jobs.ExtensionDeploy.for(build))
+
+          "failed" ->
+            Repo.update!(
+              Ecto.Changeset.change(host,
+                status: "failed",
+                error:
+                  "the build of #{String.slice(build.commit || "", 0, 12)} failed: #{build.error}"
+              )
+            )
+
+          _ ->
+            :ok
+        end
+      end
+
+      :ok
+    end)
+  end
+
+  def build_finished(_build), do: :ok
+
+  ## Deploy
+
+  @doc """
+  Deploys a ready build of the head: describes its extensions and records a
+  version of each that changed, each with a worker to start. A build that is
+  no longer the head's does nothing.
+  """
+  def deploy(org_id, build_id) do
+    with %Build{status: "ready"} = build <- Repo.get(Build, build_id),
+         %Host{} = host <- current_host(build),
+         org = Repo.get!(Organization, org_id),
+         {:ok, spec} <- worker_service(build),
+         _ = Repo.update!(Ecto.Changeset.change(host, status: "deploying", error: nil)),
+         {:ok, manifests} <- describe_build(org, build, spec) do
+      record(org, build, manifests)
+    else
+      nil ->
+        :ok
+
+      %Build{} ->
+        :ok
+
+      {:error, message} when is_binary(message) ->
+        fail_host(org_id, build_id, message)
+        {:error, message}
+
+      {:error, e} ->
+        fail_host(org_id, build_id, inspect(e))
+        {:error, e}
+    end
+  end
+
+  defp current_host(%Build{contents: nil}), do: nil
+
+  defp current_host(build) do
+    Repo.one(
+      from h in Host,
+        where:
+          h.org_id == ^build.org_id and h.repository_id == ^build.repository_id and
+            h.environment == ^build.environment and h.head_contents == ^build.contents
+    )
+  end
+
+  defp fail_host(org_id, build_id, message) do
+    build = Repo.get(Build, build_id)
+
+    if host = build && current_host(build) do
+      Repo.update!(Ecto.Changeset.change(host, status: "failed", error: message))
+    end
+
+    Logger.error("deploying extensions failed: #{message}", org_id: org_id, build_id: build_id)
+  end
+
+  defp worker_service(build) do
+    case get_in(build.runtime || %{}, ["services", @service]) do
+      %{"run" => run, "port" => port} = spec when is_binary(run) and is_integer(port) ->
+        {:ok, Map.take(spec, ["run", "port", "ready", "env"])}
+
+      _ ->
+        {:error,
+         "the #{build.environment} environment defines no #{@service} command service with a port"}
+    end
+  end
+
+  # A throwaway sandbox of the build, with no egress, lists the extensions
+  # and describes each.
+  defp describe_build(org, build, spec) do
+    name = actor_name("xd")
+    target = {org.atespace, name}
+
+    try do
+      with :ok <- create_sandbox(org, name, build, []),
+           {:ok, _} <- Runner.start_services(target, %{@service => spec}),
+           {:ok, index} <- proxy_json(target, spec, :get, "/", nil),
+           names when is_list(names) <- index["extensions"] || {:error, "no extensions listed"} do
+        Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
+          with {:ok, raw} <-
+                 proxy_json(target, spec, :post, "/#{name}/describe", %{"protocol" => 1}),
+               {:ok, manifest} <- Manifest.parse(raw),
+               true <-
+                 manifest["name"] == name ||
+                   {:error, "#{name} describes itself as #{manifest["name"]}"} do
+            {:cont, {:ok, [manifest | acc]}}
+          else
+            {:error, e} -> {:halt, {:error, "describing #{name}: #{message(e)}"}}
+          end
+        end)
+        |> case do
+          {:ok, manifests} -> {:ok, Enum.reverse(manifests)}
+          error -> error
+        end
+      else
+        {:error, e} -> {:error, "listing the extensions: #{message(e)}"}
+      end
+    after
+      Substrate.delete_actor(org.atespace, name)
+    end
+  end
+
+  defp message(%{message: m}), do: m
+  defp message(m) when is_binary(m), do: m
+  defp message(e), do: inspect(e)
+
+  defp proxy_json(target, spec, method, path, body) do
+    case Runner.proxy(
+           target,
+           method,
+           spec["port"],
+           path,
+           body && Jason.encode!(body),
+           @describe_timeout_ms
+         ) do
+      {:ok, %{status: 200, body: raw}} ->
+        case Jason.decode(raw) do
+          {:ok, %{} = map} -> {:ok, map}
+          _ -> {:error, "#{path} answered with something other than a JSON object"}
+        end
+
+      {:ok, %{status: status, body: raw}} ->
+        {:error, "#{path} answered #{status}: #{String.slice(raw || "", 0, 500)}"}
+
+      {:error, e} ->
+        {:error, e}
+    end
+  end
+
+  defp create_sandbox(org, name, build, rules) do
+    with {:ok, source} <- Builds.template(build),
+         :ok <- created(fork(org.atespace, name, source)),
+         {:ok, _} <- Substrate.put_egress_policy(org.atespace, name, rules) do
+      :ok
+    else
+      {:wait, why} -> {:error, why}
+      {:error, %Bree.Agents.SetupError{message: m}} -> {:error, m}
+      {:error, e} -> {:error, e}
+    end
+  end
+
+  defp fork(atespace, name, {template, tag}),
+    do: Substrate.fork_actor(atespace, name, template, tag)
+
+  defp fork(atespace, name, template), do: Substrate.create_actor(atespace, name, template)
+
+  defp created({:ok, _}), do: :ok
+  defp created({:error, %Substrate.Error{code: :already_exists}}), do: :ok
+  defp created({:error, e}), do: {:error, e}
+
+  # Under the host's lock, so a newer head's deploy and this one don't interleave.
+  defp record(org, build, manifests) do
+    Repo.transact(fn ->
+      host =
+        Repo.one(
+          from h in Host,
+            where:
+              h.org_id == ^org.id and h.repository_id == ^build.repository_id and
+                h.environment == ^build.environment,
+            lock: "FOR UPDATE"
+        )
+
+      if host && host.head_contents == build.contents do
+        {:ok, record_locked(org, host, build, manifests)}
+      else
+        {:ok, []}
+      end
+    end)
+    |> case do
+      {:ok, pending} ->
+        for {version, new} <- pending, do: Approvals.request(version, new)
+        :ok
+
+      error ->
+        error
+    end
+  end
+
+  defp record_locked(org, host, build, manifests) do
+    bree = Repo.get_by!(Principal, org_id: org.id, kind: "bree")
+    repo = Repo.get!(Repository, host.repository_id)
+
+    created =
+      for manifest <- manifests,
+          {version, new} <- [store_version(org, bree, host, build, manifest)],
+          version != nil do
+        worker =
+          Repo.insert!(%HostedWorker{
+            id: UUIDv7.generate(),
+            org_id: org.id,
+            version_id: version.id,
+            actor_name: actor_name("xw"),
+            status: "starting"
+          })
+
+        Jobs.enqueue(Jobs.ExtensionWorkerStart.for(worker))
+        {version, new}
+      end
+
+    names = Enum.map(manifests, & &1["name"])
+    removed(org, bree, repo, names)
+
+    Repo.update!(Ecto.Changeset.change(host, status: "deployed", deployed_build_id: build.id))
+
+    Audit.record!(org.id, "extension.deployed",
+      principal_id: bree.id,
+      subject: host,
+      data: %{
+        build_id: build.id,
+        commit: build.commit,
+        merged_by_id: host.head_pushed_by_id,
+        versions: for({v, _} <- created, do: v.digest)
+      }
+    )
+
+    Logger.info("deployed #{length(created)} extension versions from #{repo.path}",
+      org_id: org.id,
+      build_id: build.id
+    )
+
+    for {%Version{} = v, new} <- created, needs_owner?(v, new), do: {v, new}
+  end
+
+  defp needs_owner?(%Version{merged_by_id: nil}, _new), do: true
+
+  defp needs_owner?(version, new),
+    do: new != [] or Repo.get!(Extension, version.extension_id).active_version_id == nil
+
+  # nil for a manifest whose version exists: nothing of it changed.
+  defp store_version(org, bree, host, build, manifest) do
+    extension = Extensions.ensure_extension(org.id, manifest["name"])
+
+    digest =
+      "build:" <>
+        sha256(build.digest <> "\n" <> manifest["name"] <> "\n" <> Extensions.canonical(manifest))
+
+    case Repo.get_by(Version, extension_id: extension.id, digest: digest) do
+      nil ->
+        active = Extensions.active_version(extension)
+
+        version =
+          Repo.insert!(%Version{
+            id: UUIDv7.generate(),
+            org_id: org.id,
+            extension_id: extension.id,
+            digest: digest,
+            origin: "build",
+            build_id: build.id,
+            manifest: manifest,
+            permissions: manifest["permissions"],
+            status: "pending",
+            registered_by_id: bree.id,
+            merged_by_id: host.head_pushed_by_id
+          })
+
+        Audit.record!(org.id, "extension.registered",
+          principal_id: bree.id,
+          subject: version,
+          data: %{
+            extension: extension.name,
+            digest: digest,
+            origin: "build",
+            build_id: build.id
+          }
+        )
+
+        {version, Manifest.new_approval(manifest, active && active.manifest)}
+
+      _ ->
+        {nil, []}
+    end
+  end
+
+  # An extension whose live version Bree built, and which the head no longer has, is paused.
+  defp removed(org, bree, repo, names) do
+    gone =
+      Repo.all(
+        from e in Extension,
+          join: v in Version,
+          on: v.id == e.active_version_id,
+          where:
+            e.org_id == ^org.id and v.origin == "build" and e.status == "active" and
+              e.name not in ^names
+      )
+
+    for e <- gone do
+      e =
+        Repo.update!(
+          Ecto.Changeset.change(e, status: "paused", paused_reason: "removed from #{repo.path}")
+        )
+
+      Audit.record!(org.id, "extension.paused",
+        principal_id: bree.id,
+        subject: e,
+        data: %{reason: e.paused_reason}
+      )
+    end
+  end
+
+  ## Workers
+
+  @doc """
+  Starts a version's worker: a sandbox forked from its build, reaching only
+  the core, serving that extension alone. Once it describes itself as the
+  version did, it's ready, and a version that needs nothing new and that a
+  member merged goes live.
+  """
+  def start_worker(org_id, worker_id) do
+    with %HostedWorker{status: "starting"} = worker <- Repo.get(HostedWorker, worker_id) do
+      org = Repo.get!(Organization, org_id)
+      version = Repo.get!(Version, worker.version_id)
+      build = version.build_id && Repo.get(Build, version.build_id)
+      target = {org.atespace, worker.actor_name}
+      name = version.manifest["name"]
+
+      result =
+        with %Build{} <- build || {:error, "its build is gone"},
+             {:ok, spec} <- worker_service(build),
+             spec = put_in(spec, [Access.key("env", %{}), "BREE_EXTENSION"], name),
+             :ok <- create_sandbox(org, worker.actor_name, build, [Provisioner.core_rule()]),
+             {:ok, _} <- Runner.start_services(target, %{@service => spec}),
+             {:ok, raw} <-
+               proxy_json(target, spec, :post, "/#{name}/describe", %{"protocol" => 1}),
+             {:ok, manifest} <- Manifest.parse(raw),
+             true <-
+               Extensions.canonical(manifest) == Extensions.canonical(version.manifest) ||
+                 {:error, "it describes itself differently from when it was deployed"} do
+          :ok
+        end
+
+      case result do
+        :ok ->
+          Repo.update!(
+            Ecto.Changeset.change(worker, status: "ready", error: nil, last_active_at: now())
+          )
+
+          Logger.info("extension worker #{worker.actor_name} is ready",
+            org_id: org_id,
+            extension: name,
+            version: version.digest
+          )
+
+          go_live(version)
+          :ok
+
+        {:error, e} ->
+          message = message(e)
+
+          Repo.update!(Ecto.Changeset.change(worker, status: "failed", error: message))
+
+          Audit.record!(org_id, "extension.worker_failed",
+            subject: version,
+            outcome: "error",
+            data: %{actor: worker.actor_name, error: message}
+          )
+
+          Logger.error("extension worker #{worker.actor_name} failed: #{message}",
+            org_id: org_id,
+            extension: name
+          )
+
+          {:error, message}
+      end
+    else
+      _ -> :ok
+    end
+  end
+
+  defp go_live(%Version{status: "pending", merged_by_id: merged_by} = v)
+       when is_binary(merged_by) do
+    case Extensions.deploy_merged(v) do
+      {:ok, _} -> :ok
+      {:error, _} -> :ok
+    end
+  end
+
+  defp go_live(_version), do: :ok
+
+  @doc """
+  Sends `body` to `path` (`/handle` or `/tool`) of the version's worker.
+  `{:ok, %{status, body}}` is the worker's answer.
+  """
+  def call(%Version{origin: "build"} = version, path, body, timeout_ms) do
+    case Repo.get_by(HostedWorker, version_id: version.id) do
+      %HostedWorker{status: "ready"} = worker ->
+        org = Repo.get!(Organization, version.org_id)
+        touch(worker)
+
+        Runner.proxy(
+          {org.atespace, worker.actor_name},
+          :post,
+          port(version),
+          "/#{version.manifest["name"]}#{path}",
+          body,
+          timeout_ms
+        )
+
+      %HostedWorker{status: status, error: error} ->
+        {:error,
+         %{
+           message: "the extension's worker is #{status}" <> if(error, do: ": #{error}", else: "")
+         }}
+
+      nil ->
+        {:error, %{message: "the extension's version has no worker"}}
+    end
+  end
+
+  defp port(%Version{build_id: id}) do
+    with %Build{} = build <- Repo.get(Build, id),
+         {:ok, spec} <- worker_service(build) do
+      spec["port"]
+    else
+      _ -> 8080
+    end
+  end
+
+  # Activity is written at most every few seconds; a suspended worker is resumed by the request itself.
+  defp touch(worker) do
+    stale = DateTime.add(now(), -@touch_every_s)
+
+    if worker.suspended_at || is_nil(worker.last_active_at) ||
+         DateTime.compare(worker.last_active_at, stale) == :lt do
+      Repo.update_all(from(w in HostedWorker, where: w.id == ^worker.id),
+        set: [last_active_at: now(), suspended_at: nil]
+      )
+    end
+  end
+
+  @doc """
+  Whether `identity`, an actor JWT's, is a worker of the extension: a
+  delivery's calls must come from the sandbox it was sent to.
+  """
+  def worker_of?(%Extension{} = ext, %Organization{atespace: atespace}, %{
+        atespace: atespace,
+        actor: actor
+      }) do
+    Repo.exists?(
+      from w in HostedWorker,
+        join: v in Version,
+        on: v.id == w.version_id,
+        where: v.extension_id == ^ext.id and w.actor_name == ^actor and w.status == "ready"
+    )
+  end
+
+  def worker_of?(_ext, _org, _identity), do: false
+
+  @doc "The core's action API as workers reach it."
+  def api_url, do: Provisioner.core_url() <> "/ext/v1"
+
+  ## Sweep
+
+  @doc """
+  Suspends workers idle for longer than `idle_ms` whose extension has nothing
+  leased, retires workers of versions no longer pending or live, and deletes
+  the sandboxes of workers retired more than `grace_ms` ago.
+  """
+  def sweep(idle_ms \\ config(:idle_ms, 300_000), grace_ms \\ config(:retire_grace_ms, 900_000)) do
+    rows =
+      Repo.system(fn ->
+        Repo.all(
+          from w in HostedWorker,
+            join: v in Version,
+            on: v.id == w.version_id,
+            where: w.status in ["ready", "failed", "retired"],
+            select: {w, v}
+        )
+      end)
+
+    for {worker, version} <- rows do
+      Repo.with_org(worker.org_id, fn -> sweep_one(worker, version, idle_ms, grace_ms) end)
+    end
+
+    :ok
+  end
+
+  defp sweep_one(worker, version, idle_ms, grace_ms) do
+    atespace = Repo.get!(Organization, worker.org_id).atespace
+    live? = version.status in ["active", "pending"]
+
+    cond do
+      worker.status == "retired" and
+          DateTime.diff(now(), worker.retired_at, :millisecond) > grace_ms ->
+        case Substrate.delete_actor(atespace, worker.actor_name) do
+          {:ok, _} -> set(worker, status: "deleted")
+          {:error, %Substrate.Error{code: :not_found}} -> set(worker, status: "deleted")
+          {:error, e} -> Logger.warning("deleting #{worker.actor_name} failed: #{message(e)}")
+        end
+
+      worker.status in ["ready", "failed"] and not live? ->
+        set(worker, status: "retired", retired_at: now())
+
+      worker.status == "ready" and is_nil(worker.suspended_at) and idle?(worker, idle_ms) and
+          not leased?(version) ->
+        case Substrate.suspend_actor(atespace, worker.actor_name, :async) do
+          {:ok, _} -> set(worker, suspended_at: now())
+          {:error, e} -> Logger.warning("suspending #{worker.actor_name} failed: #{message(e)}")
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  defp set(worker, changes), do: Repo.update!(Ecto.Changeset.change(worker, changes))
+
+  defp idle?(%{last_active_at: nil}, _idle_ms), do: true
+
+  defp idle?(%{last_active_at: at}, idle_ms),
+    do: DateTime.diff(now(), at, :millisecond) > idle_ms
+
+  defp leased?(version) do
+    now = Bree.Clock.now()
+
+    Repo.exists?(
+      from a in Actor,
+        where: a.extension_id == ^version.extension_id and a.lease_expires_at > ^now
+    )
+  end
+
+  ## Helpers
+
+  defp actor_name(prefix) do
+    prefix <> "-" <> (:crypto.strong_rand_bytes(8) |> Base.encode32(case: :lower, padding: false))
+  end
+
+  defp sha256(s), do: :crypto.hash(:sha256, s) |> Base.encode16(case: :lower)
+  defp now, do: Bree.Clock.now()
+  defp config(key, default), do: Application.get_env(:bree, __MODULE__, [])[key] || default
+end

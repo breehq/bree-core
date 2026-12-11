@@ -15,8 +15,25 @@ defmodule Bree.Golden.ReviewLoopTest do
 
   test "a pull request is reviewed, fixed by a task, re-reviewed after CI, nudged when quiet, and let go when merged",
        ctx do
-    Bree.FakeRunner.hold_all()
     install(ctx, @entry)
+    review_loop(ctx)
+  end
+
+  test "the same loop with the extension Bree built from the organization's repository, in a sandbox of its own",
+       ctx do
+    [version] = install_hosted(ctx, ["reference/review-loop"])
+    assert version.origin == "build"
+    review_loop(ctx)
+
+    # Every delivery and tool call reached the worker through its sandbox's runner.
+    worker = Repo.get_by!(Bree.Extensions.HostedWorker, version_id: version.id)
+    proxied = Bree.FakeRunner.proxied({ctx.org.atespace, worker.actor_name})
+    assert Enum.count(proxied, &match?({:post, 8080, "/review-loop/handle"}, &1)) >= 5
+    assert {:post, 8080, "/review-loop/tool"} in proxied
+  end
+
+  defp review_loop(ctx) do
+    Bree.FakeRunner.hold_all()
 
     # A member opens a pull request: an actor starts and asks a reviewer.
     FakeGitHub.open_pull(42)

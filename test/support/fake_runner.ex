@@ -420,7 +420,72 @@ defmodule Bree.FakeRunner do
   end
 
   @impl true
-  def start_services(_t, services), do: {:ok, %{"services" => Map.keys(services)}}
+  def start_services({_, actor} = t, services) do
+    serve = Agent.get(__MODULE__, &Map.get(&1, :serve))
+
+    for {name, spec} <- services, serve, port = spec[:port] || spec["port"] do
+      url = serve.(t, to_string(name), spec)
+      Agent.update(__MODULE__, &put_in(&1, [Access.key(:served, %{}), {actor, port}], url))
+    end
+
+    Agent.update(__MODULE__, fn state ->
+      Map.update(state, :services, %{actor => services}, &Map.put(&1, actor, services))
+    end)
+
+    {:ok, %{"services" => Map.keys(services)}}
+  end
+
+  @doc """
+  Backs the services fake sandboxes start: `fun.(target, name, spec)` returns
+  the base URL of a server standing in for it, which `proxy` forwards to, or
+  a function `(method, path, body) -> {status, body}` answering in its place.
+  """
+  def serve_services(fun), do: Agent.update(__MODULE__, &Map.put(&1, :serve, fun))
+
+  @doc "The services started in the actor's sandbox, by name."
+  def services({_, actor}), do: Agent.get(__MODULE__, &get_in(&1, [:services, actor]))
+
+  @doc "The requests proxied to the actor's services, in order: `{method, port, path}`."
+  def proxied({_, actor}), do: Agent.get(__MODULE__, &(get_in(&1, [:proxied, actor]) || []))
+
+  @impl true
+  def proxy({_, actor} = t, method, port, path, body, timeout_ms) do
+    fenced(t, fn ->
+      Agent.update(__MODULE__, fn state ->
+        Map.update(state, :proxied, %{actor => [{method, port, path}]}, fn p ->
+          Map.update(p, actor, [{method, port, path}], &(&1 ++ [{method, port, path}]))
+        end)
+      end)
+
+      case Agent.get(__MODULE__, &get_in(&1, [:served, {actor, port}])) do
+        nil ->
+          {:error,
+           %{status: 404, error: "service_not_found", message: "no service listens on #{port}"}}
+
+        answer when is_function(answer, 3) ->
+          {status, body} = answer.(method, path, body)
+          {:ok, %{status: status, body: if(is_binary(body), do: body, else: Jason.encode!(body))}}
+
+        url ->
+          case Req.request(
+                 method: method,
+                 url: url <> path,
+                 body: body || "",
+                 headers: [{"content-type", "application/json"}],
+                 decode_body: false,
+                 retry: false,
+                 receive_timeout: timeout_ms
+               ) do
+            {:ok, %Req.Response{status: status, body: body}} ->
+              {:ok, %{status: status, body: body}}
+
+            {:error, e} ->
+              {:error,
+               %{status: 502, error: "upstream_unreachable", message: Exception.message(e)}}
+          end
+      end
+    end)
+  end
 
   @impl true
   def exec({_, actor}, body) do

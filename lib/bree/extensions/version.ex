@@ -2,7 +2,8 @@ defmodule Bree.Extensions.Version do
   @moduledoc """
   One build of an extension, identified by its digest, with the manifest it
   described and the permissions it needs. `origin` is `url` for a worker
-  registered by URL, or `build` for one Bree built.
+  registered by URL, or `build` for one Bree built from the organization's
+  extensions repository (`build_id`), which runs in a worker of its own.
   """
   use Bree.Schema
 
@@ -15,6 +16,7 @@ defmodule Bree.Extensions.Version do
     field :origin, :string
     field :worker_url, :string
     field :worker_secret, :binary, redact: true
+    field :build_id, :binary_id
     field :manifest, :map
     field :permissions, :map
     field :status, :string
