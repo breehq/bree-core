@@ -43,6 +43,7 @@ config :bree, Bree.ActorAuth,
 config :bree, Bree.Tools,
   tools: [
     Bree.Tools.Whoami,
+    Bree.Tools.Respond,
     Bree.Tools.Git.ListRepositories,
     Bree.Tools.Tasks.ListTasks,
     Bree.Tools.Tasks.StartTask,

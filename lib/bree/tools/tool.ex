@@ -8,7 +8,7 @@ defmodule Bree.Tools.Tool do
 
   alias Bree.Tools.Context
 
-  @type agent_kind :: :front | :task
+  @type agent_kind :: :front | :task | :run
 
   @callback name() :: String.t()
   @callback description() :: String.t()

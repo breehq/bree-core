@@ -11,8 +11,21 @@ defmodule Bree.Tools do
   @doc "Every registered tool module."
   def registry, do: :bree |> Application.get_env(__MODULE__, []) |> Keyword.get(:tools, [])
 
-  @doc "The tools available to the calling agent."
-  def list(%Context{} = ctx), do: Enum.filter(registry(), &Bree.Tools.Tool.offered?(&1, ctx))
+  @doc """
+  The tools available to the calling agent: registered modules it's offered,
+  then the provenance-scoped tools of the extension that started it, as maps.
+  """
+  def list(%Context{} = ctx),
+    do:
+      Enum.filter(registry(), &Bree.Tools.Tool.offered?(&1, ctx)) ++
+        Bree.Extensions.Tools.for(ctx)
+
+  @doc "A tool's name, description and input schema, module or map."
+  def spec(%{name: n, description: d, input_schema: s}),
+    do: %{name: n, description: d, input_schema: s}
+
+  def spec(tool),
+    do: %{name: tool.name(), description: tool.description(), input_schema: tool.input_schema()}
 
   @doc """
   Validates the arguments, calls the tool and audits the call. Returns `{:ok, text_or_map}`,
@@ -22,18 +35,29 @@ defmodule Bree.Tools do
           {:ok, String.t() | map} | {:error, String.t() | :unknown_tool}
   def call(%Context{} = ctx, name, args) do
     result =
-      case Enum.find(list(ctx), &(&1.name() == name)) do
+      case Enum.find(list(ctx), &(spec(&1).name == name)) do
         nil ->
           {:error, :unknown_tool}
 
         tool ->
-          with :ok <- validate(tool.input_schema(), args),
+          with :ok <- validate(spec(tool).input_schema, args),
                :ok <- Bree.Tools.Policy.check(ctx, name, args),
                do: run(tool, ctx, args)
       end
 
     audit(ctx, name, result)
     result
+  end
+
+  defp run(%{call: fun} = tool, ctx, args) do
+    case fun.(ctx, args) do
+      {:ok, value} when is_binary(value) or is_map(value) -> {:ok, value}
+      {:error, message} when is_binary(message) -> {:error, message}
+    end
+  rescue
+    e ->
+      Logger.error("tool #{tool.name} failed: " <> Exception.format(:error, e, __STACKTRACE__))
+      {:error, "internal error"}
   end
 
   defp run(tool, ctx, args) do

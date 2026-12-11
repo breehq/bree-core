@@ -43,6 +43,7 @@ defmodule Bree.Git.Gateway do
 
     outcome =
       with {:ok, repo, connection, provider} <- task_repository(agent, repository),
+           :ok <- may_push?(agent, service),
            {:ok, updates} <- parse_updates(updates),
            {:ok, credential} <-
              credential(service, updates, repo, connection, provider, principal) do
@@ -190,6 +191,11 @@ defmodule Bree.Git.Gateway do
     end
   end
 
+  defp may_push?(%{kind: "run"}, "git-receive-pack"),
+    do: forbidden("a short-lived agent reads its repository; it can't push")
+
+  defp may_push?(_agent, _service), do: :ok
+
   defp task_repository(%{kind: "task"} = agent, repository) do
     with %Task{repository_id: id} when is_binary(id) <- Repo.get_by(Task, agent_id: agent.id),
          %Repository{} = repo <- Repo.get(Repository, id),
@@ -199,6 +205,17 @@ defmodule Bree.Git.Gateway do
       {:ok, repo, connection, provider}
     else
       _ -> forbidden("this task doesn't work in #{repository}")
+    end
+  end
+
+  defp task_repository(%{kind: "run"} = agent, repository) do
+    with {repo, _} <- Bree.Extensions.AgentRuns.checkout_for(agent),
+         true <- same_repository?(repo, repository),
+         %Connection{} = connection <- Repo.get(Connection, repo.connection_id),
+         provider when provider != nil <- GitProvider.get(repo.provider) do
+      {:ok, repo, connection, provider}
+    else
+      _ -> forbidden("this agent doesn't read #{repository}")
     end
   end
 

@@ -294,7 +294,7 @@ defmodule Bree.Extensions.Deliveries do
     do: {:ok, Events.synthetic("bree", "wait.expired", %{"wait" => name}, at: at)}
 
   defp event_for(%Delivery{kind: kind, payload: %{"event" => event}}, _)
-       when kind in ["emitted", "schedule", "installed", "answer"],
+       when kind in ["emitted", "schedule", "installed", "agent_run"],
        do: {:ok, event}
 
   defp event_for(%Delivery{kind: kind}, _), do: {:error, "a #{kind} delivery has no event"}
