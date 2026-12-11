@@ -64,6 +64,7 @@ defmodule Bree.GoldenCase do
     slack = Bree.TestSlack.start()
     linear = FakeAPI.start(:golden_linear)
     deploy = FakeAPI.start(:golden_deploy)
+    admin = FakeAPI.start(:golden_admin)
     [api1, hooks1, api2, hooks2] = free_ports(4)
     proxy = RoundRobin.start(["http://127.0.0.1:#{api1}", "http://127.0.0.1:#{api2}"])
 
@@ -76,7 +77,13 @@ defmodule Bree.GoldenCase do
       {Bree.Extensions, [url_workers: true, api_url: proxy <> "/ext/v1"]},
       {Bree.Extensions.Worker, [req_options: []]},
       {Bree.Extensions.Actions.HTTP,
-       [upstreams: %{"api.linear.app" => linear, "deploy.acme.test" => deploy}]},
+       [
+         upstreams: %{
+           "api.linear.app" => linear,
+           "deploy.acme.test" => deploy,
+           "admin.acme.test" => admin
+         }
+       ]},
       {Bree.Extensions.Deliveries, [backoff_ms: fn _ -> 200 end]},
       {Bree.Tools, Config.Reader.read!("config/config.exs", env: :prod)[:bree][Bree.Tools]}
     ]
@@ -247,6 +254,51 @@ defmodule Bree.GoldenCase do
       headers: headers,
       retry: false
     ).status
+  end
+
+  @doc "Sends a Slack message event to one of the nodes, signed. Returns the event's `ts`."
+  def slack_message(ctx, slack_user, channel, text, opts \\ []) do
+    ts = opts[:ts] || "#{System.system_time(:second)}.#{System.unique_integer([:positive])}"
+
+    event =
+      %{
+        "type" => "message",
+        "user" => slack_user,
+        "text" => text,
+        "ts" => ts,
+        "channel" => channel,
+        "channel_type" => "channel",
+        "team" => "T0CLUSTER"
+      }
+      |> then(&if opts[:thread_ts], do: Map.put(&1, "thread_ts", opts[:thread_ts]), else: &1)
+
+    body =
+      Jason.encode!(%{
+        type: "event_callback",
+        team_id: "T0CLUSTER",
+        event_id: "Ev" <> ts,
+        event: event
+      })
+
+    now = to_string(System.system_time(:second))
+
+    sig =
+      "v0=" <>
+        (:crypto.mac(:hmac, :sha256, "golden-signing-secret", "v0:#{now}:#{body}")
+         |> Base.encode16(case: :lower))
+
+    200 =
+      Req.post!(Enum.random(ctx.hooks) <> "/webhooks/slack/events",
+        body: body,
+        headers: [
+          {"content-type", "application/json"},
+          {"x-slack-request-timestamp", now},
+          {"x-slack-signature", sig}
+        ],
+        retry: false
+      ).status
+
+    ts
   end
 
   @doc "Clicks a Slack button as `slack_user`, at one of the nodes."
