@@ -91,7 +91,7 @@ defmodule Bree.Extensions.Actions.Tasks do
           new: args["new"] != false
         }
 
-        case Tasks.start(ctx.principal, attrs) do
+        case Tasks.start(ctx.on_behalf_of || ctx.principal, attrs) do
           {:ok, task} ->
             Origins.record(ctx, "task", task.id, tools)
             Origins.record(ctx, "task_call", "#{ctx.delivery_id}:#{seq}=#{task.id}")

@@ -229,7 +229,7 @@ defmodule Bree.Extensions.Actions.Slack do
 
   defp audit(ctx, what, where) do
     Bree.Audit.record!(ctx.org_id, "extension.slack",
-      principal_id: ctx.principal.id,
+      principal_id: Bree.Extensions.Actions.attributed(ctx),
       subject: ctx.actor,
       data: %{extension: ctx.extension.name, what: what, where: where}
     )

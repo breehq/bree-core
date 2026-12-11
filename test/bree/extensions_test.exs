@@ -505,4 +505,94 @@ defmodule Bree.ExtensionsTest do
       assert actor("pr:555#1").state == %{"reviewed_via_claim" => 2}
     end
   end
+
+  describe "connectors" do
+    defp linear_manifest do
+      manifest(%{
+        "name" => "linear-flow",
+        "actors" => [
+          %{
+            "type" => "issue",
+            "subscriptions" => [
+              %{
+                "id" => "connector.linear.Issue",
+                "source" => "connector",
+                "type" => "Issue",
+                "where" => %{"$connector" => "linear", "data.labels[].name" => "bree"},
+                "key" => "linear:{data.id}",
+                "start" => true,
+                "non_members" => true
+              }
+            ]
+          }
+        ],
+        "connectors" => [
+          %{
+            "name" => "linear",
+            "secret" => "linear-webhook",
+            "verify" => %{
+              "algorithm" => "sha256",
+              "encoding" => "hex",
+              "header" => "Linear-Signature"
+            },
+            "delivery_id" => %{"header" => "linear-delivery"},
+            "type" => %{"path" => "type"},
+            "action" => %{"path" => "action"}
+          }
+        ],
+        "permissions" => %{"secrets" => [%{"name" => "linear-webhook", "hosts" => []}]}
+      })
+    end
+
+    defp signed(body, secret),
+      do: :crypto.mac(:hmac, :sha256, secret, body) |> Base.encode16(case: :lower)
+
+    test "a verified request becomes an event its extension's subscription sees, once", ctx do
+      {:ok, _} = Bree.Secrets.put(ctx.scope, "linear-webhook", "secret", "whsec-linear-test")
+
+      install(ctx, linear_manifest(), fn body ->
+        %{
+          "state" => %{
+            "title" => body["event"]["payload"]["data"]["title"],
+            "connector" => body["event"]["connector"]
+          }
+        }
+      end)
+
+      alias Bree.Extensions.Connectors
+
+      body =
+        Jason.encode!(%{
+          "type" => "Issue",
+          "action" => "update",
+          "data" => %{"id" => "ENG-1", "title" => "Fix it", "labels" => [%{"name" => "bree"}]}
+        })
+
+      headers = [
+        {"linear-signature", signed(body, "whsec-linear-test")},
+        {"linear-delivery", "d-1"}
+      ]
+
+      assert {:error, :bad_signature} =
+               Connectors.receive(
+                 "acme",
+                 "linear-flow",
+                 "linear",
+                 [{"linear-signature", "00"}, {"linear-delivery", "d-0"}],
+                 body
+               )
+
+      assert {:error, :not_found} =
+               Connectors.receive("acme", "linear-flow", "other", headers, body)
+
+      assert :ok = Connectors.receive("acme", "linear-flow", "linear", headers, body)
+      assert :duplicate = Connectors.receive("acme", "linear-flow", "linear", headers, body)
+      route_and_run(ctx)
+
+      assert actor("linear:ENG-1").state == %{"title" => "Fix it", "connector" => "linear"}
+
+      assert [%{type: "Issue", action: "update", source: "connector"}] =
+               Repo.all(Bree.Events.Event)
+    end
+  end
 end

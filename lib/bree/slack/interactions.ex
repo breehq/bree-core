@@ -33,7 +33,9 @@ defmodule Bree.Slack.Interactions do
 
       %Connection{} = connection ->
         for action <- payload["actions"] || [] do
-          case SlackAction.for(connection, payload, action) do
+          case (Bree.Extensions.Interactions.ours?(action) && :extension) ||
+                 SlackAction.for(connection, payload, action) do
+            :extension -> Bree.Extensions.Interactions.receive(connection, payload, action)
             nil -> Logger.info("slack action #{action["action_id"]} ignored")
             job -> Jobs.enqueue(job)
           end

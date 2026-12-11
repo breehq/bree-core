@@ -12,6 +12,7 @@ defmodule Bree.Extensions.Manifest do
   @name ~r/^[a-z][a-z0-9-]{1,39}$/
   @ident ~r/^[a-z][a-z0-9_]{0,39}$/
   @tool_name ~r/^[a-z][a-z0-9_]{0,47}$/
+  @subscription_id ~r/^[A-Za-z0-9_.:+#-]{1,128}$/
   @sources ~w(github slack bree schedule connector)
   @github_permissions %{
     "pull_requests" => ~w(read write),
@@ -104,8 +105,8 @@ defmodule Bree.Extensions.Manifest do
 
     with :ok <-
            check(
-             Regex.match?(@ident, id),
-             "subscription id #{inspect(id)} in #{actor} must be lowercase letters, digits and underscores"
+             Regex.match?(@subscription_id, id),
+             "subscription id #{inspect(id)} in #{actor} must be letters, digits and _.:+#-, at most 128"
            ),
          :ok <-
            check(
@@ -126,19 +127,14 @@ defmodule Bree.Extensions.Manifest do
              "subscription #{id}: actions is a list of strings"
            ),
          :ok <- prefixed(Conditions.validate(where), "subscription #{id}"),
-         :ok <- prefixed(Conditions.validate_key(key), "subscription #{id}"),
-         :ok <-
-           check(
-             source != "connector" or is_binary(s["connector"]),
-             "subscription #{id}: a connector subscription names its connector"
-           ) do
+         :ok <- prefixed(Conditions.validate_key(key), "subscription #{id}") do
       {:ok,
        %{
          "id" => id,
          "source" => source,
          "type" => type,
          "actions" => actions,
-         "connector" => if(source == "connector", do: s["connector"]),
+         "connector" => if(source == "connector", do: s["connector"] || connector_of(where)),
          "where" => where,
          "key" => key,
          "start" => s["start"] == true,
@@ -149,6 +145,9 @@ defmodule Bree.Extensions.Manifest do
 
   defp subscription(actor, _),
     do: {:error, "a subscription in #{actor} needs id, source, type and key"}
+
+  defp connector_of(%{"$connector" => name}) when is_binary(name), do: name
+  defp connector_of(_), do: nil
 
   defp schedules(list, actors) when is_list(list) do
     types = Enum.map(actors, & &1["type"])
