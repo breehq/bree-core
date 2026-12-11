@@ -37,7 +37,21 @@ defmodule Bree.Golden.IncidentTest do
 
   setup ctx do
     {:ok, _} = Bree.Secrets.put(ctx.scope, "pagerduty-webhook", "secret", "whsec-pd-golden")
-    {:ok, _} = Bree.Secrets.put(ctx.scope, "deploy-api", "secret", "deploy-token-golden")
+
+    {:ok, _} =
+      Bree.Secrets.set(
+        ctx.scope,
+        "deploy-api",
+        "deploy-token-golden",
+        %{
+          "egress" => %{
+            "hosts" => ["deploy.acme.test"],
+            "header" => "Authorization",
+            "prefix" => "Bearer ",
+            "for" => ["extensions"]
+          }
+        }, grant: true)
+
     FakeAPI.answer(:golden_deploy, fn _ -> {202, %{"rolled_back" => true}} end)
     Bree.FakeRunner.hold_all()
     install(ctx, @entry)

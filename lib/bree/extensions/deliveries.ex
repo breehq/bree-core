@@ -37,6 +37,8 @@ defmodule Bree.Extensions.Deliveries do
   @max_waits 50
   @max_timers 50
   @park_breaker {5, 600}
+  @runaway_count 300
+  @runaway_window_s 600
 
   def deadline_ms, do: config(:deadline_ms, @deadline_ms)
   def max_attempts, do: config(:max_attempts, @max_attempts)
@@ -91,6 +93,29 @@ defmodule Bree.Extensions.Deliveries do
     now = Bree.Clock.now()
     token = :crypto.strong_rand_bytes(32)
 
+    if extension_busy?(actor_id, now), do: :busy, else: lease(actor_id, now, token)
+  end
+
+  @per_extension 10
+
+  # One extension runs at most this many deliveries at once, across nodes,
+  # so a slow one can't take every slot of the queue.
+  defp extension_busy?(actor_id, now) do
+    case Repo.one(from a in Actor, where: a.id == ^actor_id, select: a.extension_id) do
+      nil ->
+        false
+
+      ext ->
+        Repo.aggregate(
+          from(a in Actor,
+            where: a.extension_id == ^ext and a.lease_expires_at > ^now and a.id != ^actor_id
+          ),
+          :count
+        ) >= config(:per_extension, @per_extension)
+    end
+  end
+
+  defp lease(actor_id, now, token) do
     Repo.transact(fn ->
       {n, actors} =
         Repo.update_all(
@@ -104,7 +129,8 @@ defmodule Bree.Extensions.Deliveries do
           set: [
             lease_token_hash: hash(token),
             lease_expires_at: DateTime.add(now, deadline_ms() + @grace_ms, :millisecond),
-            lease_delivery_id: nil
+            lease_delivery_id: nil,
+            lease_hops: 0
           ]
         )
 
@@ -144,6 +170,16 @@ defmodule Bree.Extensions.Deliveries do
         release(actor)
         {:ok, :idle}
 
+      runaway?(actor, now) ->
+        park(
+          actor,
+          extension,
+          "it handled more than #{@runaway_count} deliveries in #{div(@runaway_window_s, 60)} minutes; a loop is likely",
+          now
+        )
+
+        {:ok, :idle}
+
       DateTime.compare(head.available_at, now) == :gt ->
         release(actor)
         {:ok, {:later, head.available_at}}
@@ -174,6 +210,43 @@ defmodule Bree.Extensions.Deliveries do
     end
   end
 
+  defp runaway?(actor, now) do
+    since = DateTime.add(now, -@runaway_window_s, :second)
+
+    Repo.aggregate(
+      from(d in Delivery,
+        where: d.actor_id == ^actor.id and d.status == "done" and d.finished_at > ^since
+      ),
+      :count
+    ) >= @runaway_count
+  end
+
+  defp park(actor, extension, reason, now) do
+    Repo.update!(
+      Ecto.Changeset.change(actor,
+        status: "parked",
+        parked_reason: reason,
+        parked_at: now,
+        lease_expires_at: nil,
+        lease_token_hash: nil,
+        lease_delivery_id: nil
+      )
+    )
+
+    Audit.record!(actor.org_id, "extension.actor_parked",
+      principal_id: extension.principal_id,
+      subject: actor,
+      outcome: "error",
+      data: %{error: reason}
+    )
+
+    Logger.error("extension actor parked: #{reason}",
+      org_id: actor.org_id,
+      extension: extension.name,
+      actor: actor.id
+    )
+  end
+
   # Waits registered while handling this delivery match events after this point.
   defp basis_seq(%Delivery{event_seq: seq}) when is_integer(seq), do: seq
   defp basis_seq(%Delivery{org_id: org_id}), do: Events.last_seq(org_id)
@@ -190,10 +263,12 @@ defmodule Bree.Extensions.Deliveries do
     started = System.monotonic_time(:millisecond)
 
     result =
-      case body(lease) do
-        {:ok, body} -> Worker.handle(lease.version, body, deadline_ms())
-        {:error, _} = e -> e
-      end
+      safely(fn ->
+        case body(lease) do
+          {:ok, body} -> Worker.handle(lease.version, body, deadline_ms())
+          {:error, _} = e -> e
+        end
+      end)
 
     elapsed = System.monotonic_time(:millisecond) - started
 
@@ -314,7 +389,7 @@ defmodule Bree.Extensions.Deliveries do
         case Repo.one(
                from a in Actor,
                  where: a.id == ^lease.actor.id and a.lease_attempt == ^lease.attempt,
-                 lock: "FOR UPDATE"
+                 lock: "FOR NO KEY UPDATE"
              ) do
           nil -> {:ok, :stale}
           actor -> {:ok, commit(actor, lease, result)}
@@ -329,8 +404,28 @@ defmodule Bree.Extensions.Deliveries do
     end
   end
 
-  defp commit(%Actor{created: false} = actor, lease, %{decline: true}) do
-    Repo.delete!(actor)
+  # A declined delivery is done; the actor stays unaccepted while anything else
+  # waits for it (a later starter is offered as new again, a schedule keeps
+  # ticking), and goes when nothing does.
+  defp commit(%Actor{created: false} = actor, lease, %{decline: true} = result) do
+    finish_delivery(lease, Map.put(result, :done, false), Bree.Clock.now())
+
+    waiting? =
+      Repo.exists?(from d in Delivery, where: d.actor_id == ^actor.id and d.status == "pending") or
+        Repo.exists?(from t in Timer, where: t.actor_id == ^actor.id and t.kind == "schedule")
+
+    if waiting? do
+      Repo.update!(
+        Ecto.Changeset.change(actor,
+          lease_expires_at: nil,
+          lease_token_hash: nil,
+          lease_delivery_id: nil
+        )
+      )
+    else
+      Repo.delete!(actor)
+    end
+
     Logger.info("extension declined a new actor", meta(lease))
     :ok
   end
@@ -344,7 +439,7 @@ defmodule Bree.Extensions.Deliveries do
     )
 
     Repo.delete_all(from w in Wait, where: w.actor_id == ^actor.id)
-    Repo.delete_all(from t in Timer, where: t.actor_id == ^actor.id)
+    Repo.delete_all(from t in Timer, where: t.actor_id == ^actor.id and t.kind != "schedule")
 
     Repo.update_all(
       from(d in Delivery, where: d.actor_id == ^actor.id and d.status == "pending"),
@@ -656,7 +751,7 @@ defmodule Bree.Extensions.Deliveries do
       case Repo.one(
              from a in Actor,
                where: a.id == ^lease.actor.id and a.lease_attempt == ^lease.attempt,
-               lock: "FOR UPDATE"
+               lock: "FOR NO KEY UPDATE"
            ) do
         nil ->
           {:ok, :stale}
@@ -757,6 +852,28 @@ defmodule Bree.Extensions.Deliveries do
 
       Logger.error("extension paused: #{reason}", meta(lease))
     end
+  end
+
+  @doc """
+  Wakes every actor with a due delivery and no live lease: a wake-up lost to
+  a crash, or a node that died mid-delivery, is found within a minute.
+  """
+  def sweep do
+    now = Bree.Clock.now()
+
+    Repo.system(fn ->
+      Repo.all(
+        from a in Actor,
+          join: d in Delivery,
+          on: d.actor_id == a.id and d.status == "pending" and d.available_at <= ^now,
+          where:
+            a.status == "active" and (is_nil(a.lease_expires_at) or a.lease_expires_at < ^now),
+          distinct: true,
+          select: {a.org_id, a.id},
+          limit: 1000
+      )
+    end)
+    |> Enum.each(fn {org_id, id} -> wake_id(org_id, id) end)
   end
 
   @doc "Log metadata for a lease."

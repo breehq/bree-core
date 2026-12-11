@@ -38,6 +38,31 @@ defmodule Bree.Extensions.Timers do
     end)
   end
 
+  # A wait's deadline takes the wait first, as a match does, so the two never deadlock.
+  defp fire(%Timer{kind: "deadline"} = timer) do
+    {:ok, fired?} =
+      Repo.transact(fn ->
+        {w, _} =
+          Repo.delete_all(
+            from w in Wait, where: w.actor_id == ^timer.actor_id and w.name == ^timer.name
+          )
+
+        {n, _} =
+          Repo.delete_all(
+            from t in Timer, where: t.id == ^timer.id and t.fire_at == ^timer.fire_at
+          )
+
+        if w == 1 and n == 1 do
+          deliver(timer, "wait_expired", %{wait: timer.name})
+          Deliveries.wake_id(timer.org_id, timer.actor_id)
+        end
+
+        {:ok, w == 1 and n == 1}
+      end)
+
+    fired?
+  end
+
   defp fire(%Timer{} = timer) do
     {:ok, fired?} =
       Repo.transact(fn ->
@@ -50,26 +75,17 @@ defmodule Bree.Extensions.Timers do
           n == 0 ->
             {:ok, false}
 
-          timer.kind == "deadline" ->
-            {w, _} =
-              Repo.delete_all(
-                from w in Wait, where: w.actor_id == ^timer.actor_id and w.name == ^timer.name
-              )
-
-            if w == 1, do: deliver(timer, "wait_expired", %{wait: timer.name})
-            {:ok, w == 1}
-
           timer.kind == "schedule" ->
             Bree.Extensions.Schedules.fire(timer)
             {:ok, true}
 
           true ->
             deliver(timer, "timer", %{timer: timer.name})
+            Deliveries.wake_id(timer.org_id, timer.actor_id)
             {:ok, true}
         end
       end)
 
-    if fired?, do: Deliveries.wake_id(timer.org_id, timer.actor_id)
     fired?
   end
 

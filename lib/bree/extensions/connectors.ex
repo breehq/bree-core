@@ -14,6 +14,8 @@ defmodule Bree.Extensions.Connectors do
   alias Bree.Extensions.{Conditions, Extension, Version}
 
   @rate_per_minute 600
+  # Before a request is verified, only a flood is refused, so forged requests can't lock the real source out.
+  @flood_per_minute 20_000
 
   @spec receive(String.t(), String.t(), String.t(), [{String.t(), String.t()}], binary) ::
           :ok | :duplicate | {:error, atom}
@@ -21,10 +23,11 @@ defmodule Bree.Extensions.Connectors do
     with %{id: org_id} <- Bree.Accounts.get_organization_by_slug(org_slug) || {:error, :not_found},
          {:ok, ext, connector} <- connector(org_id, ext_name, name),
          :ok <- size(connector, body),
-         :ok <- rate(org_id, ext, name),
+         :ok <- rate(org_id, ext, name, :unverified, @flood_per_minute),
          :ok <- verify(org_id, connector, headers, body),
+         :ok <- rate(org_id, ext, name, :verified, @rate_per_minute),
          {:ok, payload} <- decode(body) do
-      record(org_id, ext, connector, headers, payload)
+      record(org_id, ext, connector, headers, payload, body)
     end
   end
 
@@ -45,10 +48,10 @@ defmodule Bree.Extensions.Connectors do
     do: if(byte_size(body) <= c["max_bytes"], do: :ok, else: {:error, :too_large})
 
   # A fixed window per connector and node: enough to keep a flood off the database.
-  defp rate(org_id, ext, name) do
+  defp rate(org_id, ext, name, kind, limit) do
     minute = div(System.system_time(:second), 60)
-    n = Bree.Extensions.TokenCache.count({:connector, org_id, ext.id, name}, minute)
-    if n <= @rate_per_minute, do: :ok, else: {:error, :rate_limited}
+    n = Bree.Extensions.TokenCache.count({:connector, kind, org_id, ext.id, name}, minute)
+    if n <= limit, do: :ok, else: {:error, :rate_limited}
   end
 
   @doc "Whether the request carries a valid signature for the connector."
@@ -108,11 +111,11 @@ defmodule Bree.Extensions.Connectors do
     end
   end
 
-  defp record(org_id, ext, c, headers, payload) do
+  defp record(org_id, ext, c, headers, payload, body) do
     headers = Map.new(headers, fn {k, v} -> {String.downcase(k), v} end)
     type = locate(c["type"], headers, payload) || "event"
     action = locate(c["action"], headers, payload)
-    delivery_id = locate(c["delivery_id"], headers, payload)
+    delivery_id = delivery_id(c, headers, payload, body)
 
     Repo.with_org(org_id, fn ->
       case Events.record(org_id, %{
@@ -130,6 +133,18 @@ defmodule Bree.Extensions.Connectors do
       end
     end)
   end
+
+  # What a delivery is recognized by must be signed: a header the signature
+  # doesn't cover could be changed to replay a captured request.
+  defp delivery_id(
+         %{"delivery_id" => %{"header" => _}, "verify" => %{"signed" => "{body}"}},
+         _headers,
+         _payload,
+         body
+       ),
+       do: "body:" <> (:crypto.hash(:sha256, body) |> Base.encode16(case: :lower))
+
+  defp delivery_id(c, headers, payload, _body), do: locate(c["delivery_id"], headers, payload)
 
   defp locate(nil, _headers, _payload), do: nil
   defp locate(%{"header" => h}, headers, _payload), do: headers[h]

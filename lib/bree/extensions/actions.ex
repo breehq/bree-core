@@ -70,7 +70,7 @@ defmodule Bree.Extensions.Actions do
          attempt: actor.lease_attempt,
          basis_seq: (delivery && delivery.event_seq) || Bree.Events.last_seq(actor.org_id),
          event_id: delivery && delivery.event_id,
-         hops: hops(delivery),
+         hops: if(delivery, do: hops(delivery), else: actor.lease_hops),
          delivery: delivery
        }}
     else
@@ -87,6 +87,7 @@ defmodule Bree.Extensions.Actions do
     end
   end
 
+  defp hops(%{payload: %{"event" => %{"causation" => %{"hops" => h}}}}) when is_integer(h), do: h
   defp hops(_), do: 0
 
   @doc """
@@ -160,100 +161,150 @@ defmodule Bree.Extensions.Actions do
         {:error, "nondeterministic",
          "call #{seq} of this delivery was a different #{action} call in an earlier attempt; handlers must make the same calls in the same order"}
 
-      :none when is_map_key(args, "as") ->
-        case Bree.Extensions.Actions.AsPerson.authorize(ctx, action, args) do
-          {:ok, person} ->
-            args = Map.drop(args, ["as", "intent"])
-            ctx = %{ctx | on_behalf_of: person}
-
-            if action in @internal,
-              do: internal(ctx, action, args, seq),
-              else: external(ctx, action, args, seq)
-
-          error ->
-            error
-        end
-
-      :none when action in @internal ->
-        internal(ctx, action, args, seq)
-
       :none ->
-        external(ctx, action, args, seq)
+        fresh(ctx, action, args, seq)
     end
+  end
+
+  # A call not journaled yet. The journal row is claimed before anything is
+  # done, so two requests at one position can't both act; it's keyed by the
+  # arguments as sent, `as` and `intent` included.
+  defp fresh(ctx, action, args, seq) do
+    with :ok <- loop_guard(ctx, action, args),
+         {:ok, ctx, perform_args, intent} <- as_person(ctx, action, args) do
+      if action in @internal,
+        do: internal(ctx, action, args, perform_args, intent, seq),
+        else: external(ctx, action, args, perform_args, intent, seq)
+    end
+  end
+
+  defp as_person(ctx, action, %{"as" => _} = args) do
+    case Bree.Extensions.Actions.AsPerson.authorize(ctx, action, args) do
+      {:ok, person, intent} ->
+        {:ok, %{ctx | on_behalf_of: person}, Map.drop(args, ["as", "intent"]), intent}
+
+      error ->
+        error
+    end
+  end
+
+  defp as_person(ctx, _action, args), do: {:ok, ctx, args, nil}
+
+  # Effects that reach people or other systems stop where a chain of
+  # extension-caused events has grown too long.
+  @guarded ~w(tasks.start tasks.message agents.run slack.post slack.dm slack.update actors.emit github.request http.request)
+
+  defp loop_guard(ctx, action, _args) do
+    if action in @guarded and ctx.hops >= max_hops(),
+      do:
+        {:error, "limited",
+         "this is #{ctx.hops} steps of extensions acting on each other's effects from anything a person did; it stops here"},
+      else: :ok
   end
 
   @doc "Who an effect is attributed to: the person a click authorized it for, else the extension."
   def attributed(%Context{on_behalf_of: %{id: id}}), do: id
   def attributed(%Context{principal: p}), do: p.id
 
-  defp internal(ctx, action, args, seq) do
+  defp internal(ctx, action, args, perform_args, intent, seq) do
     Repo.transact(fn ->
       fenced!(ctx)
-
-      case perform(ctx, action, args, seq) do
-        {:ok, result} = ok ->
-          Journal.record(ctx, seq, action, args, "done", %{"ok" => true, "result" => result})
-          {:ok, ok}
-
-        {:error, code, message} = error ->
-          Journal.record(ctx, seq, action, args, "done", %{
-            "ok" => false,
-            "code" => code,
-            "message" => message
-          })
-
-          {:ok, error}
-      end
+      claim!(ctx, seq, action, args)
+      use_intent!(ctx, intent)
+      result = perform(ctx, action, perform_args, seq)
+      Journal.complete(ctx, seq, response(result))
+      {:ok, result}
     end)
     |> case do
       {:ok, result} -> result
       {:error, :stale} -> {:error, "stale", "the delivery's lease moved on"}
+      {:error, :claimed} -> journaled(ctx, action, args, seq)
+      {:error, {:intent, _, _} = e} -> intent_error(e)
     end
   end
 
-  defp external(ctx, action, args, seq) do
-    {:ok, fresh?} =
-      Repo.transact(fn ->
-        fenced!(ctx)
-        Journal.record(ctx, seq, action, args, "pending")
-        {:ok, true}
-      end)
-      |> case do
-        {:error, :stale} -> {:ok, false}
-        ok -> ok
-      end
+  defp external(ctx, action, args, perform_args, intent, seq) do
+    Repo.transact(fn ->
+      fenced!(ctx)
+      claim!(ctx, seq, action, args)
+      use_intent!(ctx, intent)
+      {:ok, :claimed}
+    end)
+    |> case do
+      {:ok, :claimed} ->
+        result =
+          try do
+            perform(ctx, action, perform_args, seq)
+          rescue
+            e ->
+              Logger.error(
+                "extension action #{action} crashed: " <>
+                  Exception.format(:error, e, __STACKTRACE__)
+              )
 
-    if fresh? do
-      result = perform(ctx, action, args, seq)
+              {:error, "invalid", "the core couldn't perform #{action} with these arguments"}
+          end
 
-      response =
-        case result do
-          {:ok, r} ->
-            %{"ok" => true, "result" => r}
+        if nothing_happened?(result),
+          do: Journal.forget(ctx, seq),
+          else: Journal.complete(ctx, seq, response(result))
 
-          {:error, code, message} ->
-            %{"ok" => false, "code" => code, "message" => message}
+        result
 
-          {:error, code, message, extra} ->
-            %{"ok" => false, "code" => code, "message" => message, "extra" => extra}
-        end
+      {:error, :stale} ->
+        {:error, "stale", "the delivery's lease moved on"}
 
-      Journal.complete(ctx, seq, response)
-      result
-    else
-      {:error, "stale", "the delivery's lease moved on"}
+      {:error, :claimed} ->
+        journaled(ctx, action, args, seq)
+
+      {:error, {:intent, _, _} = e} ->
+        intent_error(e)
     end
   end
+
+  # Failures where the request didn't take effect: a retry may send it again.
+  defp nothing_happened?({:error, "invalid", _}), do: true
+  defp nothing_happened?({:error, "limited", _}), do: true
+  defp nothing_happened?({:error, "limited", _, _}), do: true
+  defp nothing_happened?({:error, "failed", _}), do: true
+
+  defp nothing_happened?({:error, "failed", _, %{"status" => s}}) when s in [429, 502, 503, 504],
+    do: true
+
+  defp nothing_happened?(_), do: false
+
+  defp claim!(ctx, seq, action, args) do
+    if Journal.claim(ctx, seq, action, args), do: :ok, else: Repo.rollback(:claimed)
+  end
+
+  defp use_intent!(_ctx, nil), do: :ok
+
+  defp use_intent!(ctx, intent) do
+    case Bree.Extensions.Actions.AsPerson.use_once(intent, ctx.on_behalf_of, ctx) do
+      :ok -> :ok
+      {:error, code, message} -> Repo.rollback({:intent, code, message})
+    end
+  end
+
+  defp intent_error({:intent, code, message}), do: {:error, code, message}
+
+  defp response({:ok, r}), do: %{"ok" => true, "result" => r}
+  defp response({:error, c, m}), do: %{"ok" => false, "code" => c, "message" => m}
+
+  defp response({:error, c, m, e}),
+    do: %{"ok" => false, "code" => c, "message" => m, "extra" => e}
 
   defp replay(%{"ok" => true, "result" => r}), do: {:ok, r}
   defp replay(%{"ok" => false, "code" => c, "message" => m, "extra" => e}), do: {:error, c, m, e}
   defp replay(%{"ok" => false, "code" => c, "message" => m}), do: {:error, c, m}
 
-  # The lease is still this attempt's; locks the actor row for the transaction.
+  # The lease is still this attempt's, for this delivery; locks the actor row for the transaction.
   defp fenced!(ctx) do
     case Repo.one(
            from a in Actor,
-             where: a.id == ^ctx.actor.id and a.lease_attempt == ^ctx.attempt,
+             where:
+               a.id == ^ctx.actor.id and a.lease_attempt == ^ctx.attempt and
+                 a.lease_delivery_id == ^ctx.delivery_id,
              lock: "FOR SHARE",
              select: a.id
          ) do

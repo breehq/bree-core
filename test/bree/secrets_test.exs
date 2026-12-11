@@ -149,7 +149,7 @@ defmodule Bree.SecretsTest do
            }, "not both"},
           {%{"egress" => %{"hosts" => ["a.example.com"], "for" => ["builds"]}}, "not both"},
           {%{"egress" => %{"hosts" => ["a.example.com"], "header" => "X"}},
-           "builds, agents or both"},
+           "builds, agents, extensions"},
           {%{"egress" => %{"hosts" => ["a.example.com"], "header" => "X", "for" => ["people"]}},
            "invalid entry"},
           {%{"egress" => %{"hosts" => ["a.example.com"], "username" => "u", "for" => ["agents"]}},

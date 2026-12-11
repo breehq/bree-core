@@ -449,7 +449,7 @@ defmodule Bree.ExtensionsTest do
                 1
               )
 
-            send(self(), {:result, n, result})
+            send(test_pid(), {:result, n, result})
             if n == 1, do: {:status, 500, "crash"}, else: %{}
           else
             %{}
@@ -467,7 +467,7 @@ defmodule Bree.ExtensionsTest do
 
     test "a stale token is refused", ctx do
       install(ctx, manifest(), fn body ->
-        send(self(), {:token, body["delivery"]["token"]})
+        send(test_pid(), {:token, body["delivery"]["token"]})
         %{}
       end)
 

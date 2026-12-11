@@ -32,31 +32,30 @@ defmodule Bree.Extensions.Worker do
   end
 
   defp secret!(%Version{org_id: org_id, id: id, worker_secret: sealed}) do
-    {:ok, secret} = Bree.Secrets.unseal(org_id, "extension_worker:" <> id, sealed)
-    secret
+    case Bree.Secrets.unseal(org_id, "extension_worker:" <> id, sealed) do
+      {:ok, secret} -> secret
+      {:error, _} -> raise "the worker's secret can't be opened with this install's keyring"
+    end
   end
+
+  @max_answer 2_000_000
 
   defp post(url, secret, path, body, timeout) do
     json = Jason.encode!(body)
 
-    request =
-      Req.new(
-        [
-          url: String.trim_trailing(url, "/") <> path,
-          body: json,
-          headers: [
-            {"content-type", "application/json"},
-            {"bree-signature", signature(secret, json)}
-          ],
-          receive_timeout: timeout,
-          connect_options: [timeout: min(timeout, 5_000)],
-          retry: false,
-          redirect: false,
-          decode_body: false
-        ] ++ req_options()
-      )
+    opts =
+      [
+        method: :post,
+        url: String.trim_trailing(url, "/") <> path,
+        body: json,
+        headers: [
+          {"content-type", "application/json"},
+          {"bree-signature", signature(secret, json)}
+        ],
+        connect_options: [timeout: min(timeout, 5_000)]
+      ] ++ req_options()
 
-    case Req.post(request) do
+    case Bree.Extensions.Fetch.request(opts, @max_answer, timeout) do
       {:ok, %{status: 200, body: raw}} ->
         case Jason.decode(raw) do
           {:ok, %{} = map} -> {:ok, map}
@@ -64,14 +63,17 @@ defmodule Bree.Extensions.Worker do
         end
 
       {:ok, %{status: status, body: raw}} ->
-        {:error,
-         "the worker answered #{path} with #{status}: #{String.slice(to_string(raw), 0, 500)}"}
+        {:error, "the worker answered #{path} with #{status}: #{String.slice(raw, 0, 500)}"}
 
-      {:error, %{reason: :timeout}} ->
+      {:error, :timeout} ->
         {:error, "the worker didn't answer #{path} within #{timeout} ms"}
 
+      {:error, :too_large} ->
+        {:error, "the worker's answer to #{path} was larger than #{@max_answer} bytes"}
+
       {:error, e} ->
-        {:error, "the worker couldn't be reached for #{path}: #{Exception.message(e)}"}
+        {:error,
+         "the worker couldn't be reached for #{path}: #{Bree.Extensions.Fetch.describe(e)}"}
     end
   end
 

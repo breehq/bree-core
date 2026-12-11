@@ -12,7 +12,7 @@ defmodule Bree.Golden.UpkeepTest do
     Repo.one(from t in Task, where: t.repository_id == ^repo.id)
   end
 
-  test "Monday's tick fans out per repository, waits for the task budget, and tells a task when CI fails",
+  test "Monday's tick fans out per repository, keeps to the task budget, and tells a task when CI fails",
        ctx do
     Bree.FakeRunner.hold_all()
     install(ctx, @entry)
@@ -28,14 +28,21 @@ defmodule Bree.Golden.UpkeepTest do
 
     advance(ctx, DateTime.diff(timer.fire_at, Bree.Clock.now(), :millisecond) + 1_000)
 
-    # One task at a time: acme/api starts, acme/web waits for the budget.
-    api = eventually(fn -> task("acme/api") end)
-    assert api.title == "Update dependencies"
-    eventually(fn -> actor("repo:acme/web") && actor("repo:acme/web").state != nil end)
-    assert task("acme/web") == nil
+    # One task at a time, across both nodes: whichever repository wins the slot starts, the other waits.
+    first = eventually(fn -> Repo.one(Task) end)
+    assert first.title == "Update dependencies"
+    first_path = Repo.get!(Bree.Git.Repository, first.repository_id).path
+    other_path = if first_path == "acme/api", do: "acme/web", else: "acme/api"
 
-    # The api task opens its pull request; CI fails on it, and the task hears it should split.
-    agent = Repo.get!(Agent, api.agent_id)
+    eventually(fn ->
+      actor("repo:" <> other_path) && actor("repo:" <> other_path).state != nil
+    end)
+
+    Process.sleep(500)
+    assert task(other_path) == nil
+
+    # The task opens its pull request; CI fails on it, and the task hears it should split.
+    agent = Repo.get!(Agent, first.agent_id)
     eventually(fn -> prompts(ctx, agent) != [] end)
 
     {:ok, opened} =
@@ -46,22 +53,25 @@ defmodule Bree.Golden.UpkeepTest do
       })
 
     %{"number" => number} = Jason.decode!(opened)
+    repo_id = if first_path == "acme/api", do: 555, else: 556
 
     eventually(fn ->
       Repo.one(
-        from k in "extension_actor_keys", where: k.key == ^"pr:555##{number}", select: k.key
+        from k in "extension_actor_keys",
+          where: k.key == ^"pr:#{repo_id}##{number}",
+          select: k.key
       )
     end)
 
     github(ctx, "check_suite", FakeGitHub.check_suite(number, "failure"))
     eventually(fn -> Enum.any?(prompts(ctx, agent), &(&1 =~ "Split the pull request")) end)
 
-    # The steered run ends; the budget frees up, and acme/web's turn comes when it retries.
-    eventually(fn -> Repo.reload(api).status == "idle" end)
+    # The steered run ends; the budget frees up, and the other repository's turn comes when it retries.
+    eventually(fn -> Repo.reload(first).status == "idle" end)
     advance(ctx, 120_000)
-    web = eventually(fn -> task("acme/web") end)
-    assert web.title == "Update dependencies"
-    assert Repo.get!(Bree.Accounts.Principal, web.requested_by_id).kind == "extension"
+    second = eventually(fn -> task(other_path) end)
+    assert second.title == "Update dependencies"
+    assert Repo.get!(Bree.Accounts.Principal, second.requested_by_id).kind == "extension"
 
     # The next week's tick is already set.
     [next] =

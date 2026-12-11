@@ -123,6 +123,12 @@ defmodule Bree.Extensions.AgentRuns do
 
     with :ok <-
            check(
+             ctx.version.permissions["github"]["contents"] == "read",
+             "denied",
+             "a checkout needs the github contents: read permission"
+           ),
+         :ok <-
+           check(
              repos == "all" or path in repos,
              "denied",
              "#{path} isn't among the extension's repositories"
@@ -155,6 +161,22 @@ defmodule Bree.Extensions.AgentRuns do
     org = Repo.get!(Bree.Accounts.Organization, ctx.org_id)
     id = UUIDv7.generate()
 
+    {:ok, agent} =
+      Repo.transact(fn -> {:ok, record(ctx, args, seq, name, tools, checkout, org, id)} end)
+
+    Bree.Activity.publish(ctx.org_id, "extension.agent_run", %{
+      extension: ctx.extension.name,
+      actor: ctx.actor.key,
+      name: name,
+      run_id: id,
+      agent_id: agent.id
+    })
+
+    {:ok, %{"run_id" => id, "agent_id" => agent.id}}
+  end
+
+  # The agent, the run, its origin and its first message commit together.
+  defp record(ctx, args, seq, name, tools, checkout, org, id) do
     agent =
       Agents.create_agent!(org, nil, "run",
         model: if(is_binary(args["model"]), do: args["model"])
@@ -201,15 +223,7 @@ defmodule Bree.Extensions.AgentRuns do
       data: %{extension: ctx.extension.name, name: name, run_id: id}
     )
 
-    Bree.Activity.publish(ctx.org_id, "extension.agent_run", %{
-      extension: ctx.extension.name,
-      actor: ctx.actor.key,
-      name: name,
-      run_id: id,
-      agent_id: agent.id
-    })
-
-    {:ok, %{"run_id" => id, "agent_id" => agent.id}}
+    agent
   end
 
   defp first_message(args) do
@@ -274,12 +288,13 @@ defmodule Bree.Extensions.AgentRuns do
             "name" => run.name,
             "answer" => answer
           })
+
+          Deliveries.wake_id(run.org_id, run.actor_id)
         end
 
         {:ok, :ok}
       end)
 
-      Deliveries.wake_id(run.org_id, run.actor_id)
       :ok
     end
   end
@@ -313,14 +328,52 @@ defmodule Bree.Extensions.AgentRuns do
             "name" => run.name,
             "error" => reason
           })
+
+          Deliveries.wake_id(run.org_id, run.actor_id)
         end
 
         {:ok, :ok}
       end)
     end)
 
-    Deliveries.wake_id(run.org_id, run.actor_id)
     :ok
+  end
+
+  @stale_after_s 7200
+
+  @doc """
+  Fails runs that can't answer any more: their agent failed to set up, or
+  they've run longer than two hours. Their actors hear why.
+  """
+  def reap do
+    cutoff = DateTime.add(DateTime.utc_now(), -@stale_after_s, :second)
+
+    Repo.system(fn ->
+      Repo.all(
+        from r in "extension_agent_runs",
+          left_join: a in Agent,
+          on: a.id == type(r.agent_id, :binary_id),
+          where: r.status == "running" and (r.inserted_at < ^cutoff or a.status == "failed"),
+          select: %{
+            id: type(r.id, :binary_id),
+            org_id: type(r.org_id, :binary_id),
+            extension_id: type(r.extension_id, :binary_id),
+            actor_id: type(r.actor_id, :binary_id),
+            name: r.name,
+            agent_failed: a.status == "failed",
+            error: a.last_error
+          },
+          limit: 500
+      )
+    end)
+    |> Enum.each(fn run ->
+      reason =
+        if run.agent_failed,
+          do: "the agent couldn't start: #{run.error}",
+          else: "the agent didn't answer within #{div(@stale_after_s, 60)} minutes"
+
+      fail(run, reason)
+    end)
   end
 
   defp finish(id, status, answer, error) do

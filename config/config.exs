@@ -20,7 +20,7 @@ config :bree, BreeWeb.Endpoint,
 config :bree, Oban,
   repo: Bree.Repo.Postgres,
   engine: Oban.Engines.Basic,
-  queues: [events: 10, provisioning: 5, sweeps: 1, extensions: 20],
+  queues: [events: 10, provisioning: 5, sweeps: 1, extensions: 20, extension_routing: 5],
   # How long a stopping node lets its running jobs finish.
   shutdown_grace_period: 60_000,
   plugins: [

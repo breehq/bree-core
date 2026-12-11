@@ -47,9 +47,9 @@ defmodule Bree.Extensions.Actions.AsPerson do
            ),
          %Principal{kind: "human"} = person <-
            Repo.get(Principal, pid) || {:error, "denied", "the person isn't a member"},
-         :ok <- may(person, action, intent.arguments, ctx),
-         :ok <- use_once(intent, person, ctx) do
-      {:ok, person}
+         :ok <- check(intent.used_at == nil, "conflict", "that button was already used"),
+         :ok <- may(person, action, intent.arguments, ctx) do
+      {:ok, person, intent}
     else
       {:error, _, _} = e -> e
       %Principal{} -> {:error, "denied", "only a person can authorize this"}
@@ -68,13 +68,10 @@ defmodule Bree.Extensions.Actions.AsPerson do
     end
   end
 
+  # A task started for a person pushes as them: they must be able to push.
   defp may(person, "tasks.start", %{"repository" => path}, _ctx) when is_binary(path) do
-    with {:ok, repo} <- Git.get_repository(person.org_id, path) |> repo() do
-      case Git.check_readable(repo, person) do
-        :ok -> :ok
-        {:error, m} -> {:error, "denied", m}
-      end
-    end
+    with {:ok, repo} <- Git.get_repository(person.org_id, path) |> repo(),
+         do: writable(repo, person)
   end
 
   defp may(_person, "http.request", _args, _ctx), do: :ok
@@ -98,7 +95,8 @@ defmodule Bree.Extensions.Actions.AsPerson do
     end
   end
 
-  defp use_once(intent, person, ctx) do
+  @doc "Marks the intent used, in the caller's transaction; once only."
+  def use_once(intent, person, ctx) do
     {n, _} =
       Repo.update_all(
         from(i in Intent, where: i.id == ^intent.id and is_nil(i.used_at)),

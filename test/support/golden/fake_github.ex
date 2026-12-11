@@ -1,16 +1,18 @@
 defmodule Bree.Golden.FakeGitHub do
   @moduledoc """
   GitHub for golden tests (ADR 0030), over HTTP so every node reaches the
-  same one: installation tokens, repositories, pull requests with their
-  files, reviews, comments, merges and check suites. It records every call,
-  and `webhook/3` sends a signed delivery to a core node's webhook listener
-  the way GitHub would, so a test says "CI passed on PR 42" and extensions
-  hear it as they would in production.
+  same one: installation tokens, the repositories acme/api (555) and
+  acme/web (556), pull requests with their files, reviews, comments,
+  requested reviewers, merges and check suites. It records every call, and
+  `webhook/3` sends a signed delivery to a core node's webhook listener the
+  way GitHub would, so a test says "CI passed on PR 42" and extensions hear
+  it as they would in production.
   """
   @behaviour Plug
   import Plug.Conn
 
   @installation 7
+  @repos %{"acme/api" => 555, "acme/web" => 556}
 
   def start do
     {:ok, _} =
@@ -19,7 +21,6 @@ defmodule Bree.Golden.FakeGitHub do
           %{
             calls: [],
             next_id: 1000,
-            repos: %{555 => %{"id" => 555, "full_name" => "acme/api", "default_branch" => "main"}},
             pulls: %{},
             reviews: %{},
             readers: MapSet.new(),
@@ -39,11 +40,11 @@ defmodule Bree.Golden.FakeGitHub do
   @doc "Every call so far, `{method, path, body}`, oldest first."
   def calls, do: Agent.get(__MODULE__, & &1.calls)
 
-  @doc "Calls matching a method and a path regex."
+  @doc "Calls matching a method and a path regex, as `{path, body}`."
   def calls(method, path_re),
     do: for({^method, path, body} <- calls(), path =~ path_re, do: {path, body})
 
-  @doc "Lets `login`'s linked token read (and, with `write: true`, write) the repository."
+  @doc "Lets `login`'s linked token read (and, with `write: true`, push to) the repositories."
   def grant(login, opts \\ []) do
     Agent.update(__MODULE__, fn s ->
       s = %{s | readers: MapSet.put(s.readers, login)}
@@ -51,8 +52,11 @@ defmodule Bree.Golden.FakeGitHub do
     end)
   end
 
-  @doc "Opens a pull request in acme/api. Returns its payload."
+  @doc "Opens a pull request, in acme/api unless `repository` says otherwise. Returns its payload."
   def open_pull(number, attrs \\ %{}) do
+    {path, attrs} = Map.pop(attrs, "repository", "acme/api")
+    id = @repos[path]
+
     pull =
       Map.merge(
         %{
@@ -67,10 +71,10 @@ defmodule Bree.Golden.FakeGitHub do
           "head" => %{
             "sha" => sha(number, 1),
             "ref" => "feature-#{number}",
-            "repo" => %{"id" => 555}
+            "repo" => %{"id" => id}
           },
-          "base" => %{"ref" => "main", "repo" => %{"id" => 555}},
-          "html_url" => "https://github.com/acme/api/pull/#{number}",
+          "base" => %{"ref" => "main", "repo" => %{"id" => id, "full_name" => path}},
+          "html_url" => "https://github.com/#{path}/pull/#{number}",
           "additions" => 10,
           "deletions" => 2,
           "labels" => [],
@@ -105,17 +109,12 @@ defmodule Bree.Golden.FakeGitHub do
 
   @doc """
   Sends `event` with `payload` to the core's webhook listener at `url`,
-  signed with the installation's secret. Returns the HTTP status.
+  signed with the app's webhook secret. Returns the HTTP status.
   """
   def webhook(url, event, payload) do
     body =
       payload
-      |> Map.put_new("repository", %{
-        "id" => 555,
-        "full_name" => "acme/api",
-        "name" => "api",
-        "owner" => %{"login" => "acme"}
-      })
+      |> Map.put_new("repository", repository("acme/api"))
       |> Map.put_new("installation", %{"id" => @installation})
       |> Map.put_new("sender", %{"login" => "ada", "type" => "User"})
       |> Jason.encode!()
@@ -135,10 +134,29 @@ defmodule Bree.Golden.FakeGitHub do
     ).status
   end
 
+  defp repository(path),
+    do: %{
+      "id" => @repos[path],
+      "full_name" => path,
+      "name" => path |> String.split("/") |> List.last(),
+      "owner" => %{"login" => "acme"}
+    }
+
+  defp repository_of(pull), do: repository(pull["base"]["repo"]["full_name"] || "acme/api")
+
   @doc "A pull_request event payload for a pull request's current state."
   def pull_event(action, number, extra \\ %{}) do
     pull = pull(number) |> Map.drop(["files"])
-    Map.merge(%{"action" => action, "number" => number, "pull_request" => pull}, extra)
+
+    Map.merge(
+      %{
+        "action" => action,
+        "number" => number,
+        "pull_request" => pull,
+        "repository" => repository_of(pull)
+      },
+      extra
+    )
   end
 
   @doc "A completed check_suite payload for a pull request's head."
@@ -147,6 +165,7 @@ defmodule Bree.Golden.FakeGitHub do
 
     %{
       "action" => "completed",
+      "repository" => repository_of(pull),
       "check_suite" => %{
         "id" => System.unique_integer([:positive]),
         "head_sha" => pull["head"]["sha"],
@@ -167,14 +186,9 @@ defmodule Bree.Golden.FakeGitHub do
     {:ok, raw, conn} = read_body(conn)
     body = if raw == "", do: nil, else: Jason.decode!(raw)
     path = conn.request_path
-    login = login(conn)
     Agent.update(__MODULE__, &%{&1 | calls: &1.calls ++ [{conn.method, path, body}]})
-
-    {status, answer} = answer(conn.method, path, body, login)
-
-    conn
-    |> put_resp_content_type("application/json")
-    |> send_resp(status, Jason.encode!(answer))
+    {status, answer} = answer(conn.method, String.split(path, "/", trim: true), body, login(conn))
+    conn |> put_resp_content_type("application/json") |> send_resp(status, Jason.encode!(answer))
   end
 
   defp login(conn) do
@@ -184,7 +198,7 @@ defmodule Bree.Golden.FakeGitHub do
     end
   end
 
-  defp answer("POST", "/app/installations/" <> _, _body, _login),
+  defp answer("POST", ["app", "installations", _, "access_tokens"], _, _),
     do:
       {201,
        %{
@@ -192,13 +206,14 @@ defmodule Bree.Golden.FakeGitHub do
          expires_at: DateTime.utc_now() |> DateTime.add(3600) |> DateTime.to_iso8601()
        }}
 
-  defp answer("GET", "/repositories/555", _body, login) when is_binary(login) do
+  defp answer("GET", ["repositories", id], _, login) when is_binary(login) do
     s = Agent.get(__MODULE__, & &1)
+    path = Enum.find_value(@repos, fn {p, i} -> if to_string(i) == id, do: p end)
 
     {200,
      %{
-       id: 555,
-       full_name: "acme/api",
+       id: String.to_integer(id),
+       full_name: path,
        permissions: %{
          pull: MapSet.member?(s.readers, login),
          push: MapSet.member?(s.writers, login)
@@ -206,63 +221,72 @@ defmodule Bree.Golden.FakeGitHub do
      }}
   end
 
-  defp answer("GET", "/repositories/555/pulls/" <> n, _body, _login), do: pull_answer(n)
+  defp answer("GET", ["repositories", _id, "pulls", n], _, _), do: pull_answer(n)
 
-  defp answer("GET", "/repos/acme/api", _body, _login),
-    do: {200, %{id: 555, full_name: "acme/api", default_branch: "main"}}
+  defp answer(method, ["repos", owner, name | rest], body, _login) do
+    path = owner <> "/" <> name
 
-  defp answer("GET", "/repos/acme/api/pulls/" <> rest, _body, _login), do: pulls_get(rest)
+    case @repos[path] do
+      nil -> {404, %{message: "Not Found"}}
+      id -> repo(method, path, id, rest, body)
+    end
+  end
 
-  defp answer("POST", "/repos/acme/api/pulls", body, _login) do
+  defp answer(_, _, _, _), do: {404, %{message: "Not Found"}}
+
+  defp repo("GET", path, id, [], _), do: {200, %{id: id, full_name: path, default_branch: "main"}}
+
+  defp repo("POST", path, id, ["pulls"], body) do
     number = Agent.get(__MODULE__, &(map_size(&1.pulls) + 100))
 
     pull =
       open_pull(number, %{
+        "repository" => path,
         "title" => body["title"],
         "body" => body["body"],
-        "head" => %{"sha" => sha(number, 1), "ref" => body["head"], "repo" => %{"id" => 555}}
+        "head" => %{"sha" => sha(number, 1), "ref" => body["head"], "repo" => %{"id" => id}}
       })
 
     {201, Map.drop(pull, ["files"])}
   end
 
-  defp answer("POST", "/repos/acme/api/pulls/" <> rest, body, _login) do
-    case String.split(rest, "/") do
-      [n, "reviews"] ->
-        n = String.to_integer(n)
-        id = next_id()
+  defp repo("GET", _, _, ["pulls", n], _), do: pull_answer(n)
 
-        review = %{
-          "id" => id,
-          "body" => body["body"],
-          "event" => body["event"],
-          "comments" => body["comments"] || [],
-          "state" => review_state(body["event"])
-        }
+  defp repo("GET", _, _, ["pulls", n, "files"], _),
+    do: {200, (pull(String.to_integer(n)) || %{})["files"] || []}
 
-        Agent.update(__MODULE__, fn s ->
-          %{s | reviews: Map.update(s.reviews, n, [review], &(&1 ++ [review]))}
-        end)
+  defp repo("GET", _, _, ["pulls", n, "reviews"], _), do: {200, reviews(String.to_integer(n))}
 
-        {200, review}
+  defp repo("POST", _, _, ["pulls", n, "reviews"], body) do
+    n = String.to_integer(n)
 
-      [_n, "comments"] ->
-        {201, %{"id" => next_id(), "body" => body["body"]}}
+    review = %{
+      "id" => next_id(),
+      "body" => body["body"],
+      "event" => body["event"],
+      "comments" => body["comments"] || [],
+      "state" => review_state(body["event"])
+    }
 
-      [n, "requested_reviewers"] ->
-        {201,
-         %{
-           "number" => String.to_integer(n),
-           "requested_reviewers" => Enum.map(body["reviewers"] || [], &%{"login" => &1})
-         }}
+    Agent.update(__MODULE__, fn s ->
+      %{s | reviews: Map.update(s.reviews, n, [review], &(&1 ++ [review]))}
+    end)
 
-      _ ->
-        {404, %{message: "Not Found"}}
-    end
+    {200, review}
   end
 
-  defp answer("PUT", "/repos/acme/api/pulls/" <> rest, _body, _login) do
-    [n, "merge"] = String.split(rest, "/")
+  defp repo("POST", _, _, ["pulls", _n, "comments"], body),
+    do: {201, %{"id" => next_id(), "body" => body["body"]}}
+
+  defp repo("POST", _, _, ["pulls", n, "requested_reviewers"], body),
+    do:
+      {201,
+       %{
+         "number" => String.to_integer(n),
+         "requested_reviewers" => Enum.map(body["reviewers"] || [], &%{"login" => &1})
+       }}
+
+  defp repo("PUT", _, _, ["pulls", n, "merge"], _) do
     n = String.to_integer(n)
 
     case pull(n) do
@@ -275,27 +299,12 @@ defmodule Bree.Golden.FakeGitHub do
     end
   end
 
-  defp answer("POST", "/repos/acme/api/issues/" <> rest, body, _login) do
-    case String.split(rest, "/") do
-      [_n, "comments"] -> {201, %{"id" => next_id(), "body" => body["body"]}}
-      [_n, "labels"] -> {200, []}
-      _ -> {404, %{message: "Not Found"}}
-    end
-  end
+  defp repo("POST", _, _, ["issues", _n, "comments"], body),
+    do: {201, %{"id" => next_id(), "body" => body["body"]}}
 
-  defp answer("GET", "/repos/acme/api/commits/" <> _, _body, _login),
-    do: {200, %{check_suites: [], total_count: 0}}
-
-  defp answer(_method, _path, _body, _login), do: {404, %{message: "Not Found"}}
-
-  defp pulls_get(rest) do
-    case String.split(rest, "/") do
-      [n] -> pull_answer(n)
-      [n, "files"] -> {200, (pull(String.to_integer(n)) || %{})["files"] || []}
-      [n, "reviews"] -> {200, reviews(String.to_integer(n))}
-      _ -> {404, %{message: "Not Found"}}
-    end
-  end
+  defp repo("POST", _, _, ["issues", _n, "labels"], _), do: {200, []}
+  defp repo("GET", _, _, ["commits", _ | _], _), do: {200, %{check_suites: [], total_count: 0}}
+  defp repo(_, _, _, _, _), do: {404, %{message: "Not Found"}}
 
   defp pull_answer(n) do
     case pull(String.to_integer(n)) do

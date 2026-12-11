@@ -34,7 +34,11 @@ defmodule Bree.Events do
     end
   end
 
+  # The stream's row is locked before the duplicate check, so two concurrent
+  # deliveries of one source event can't both pass it.
   defp insert(org_id, attrs, payload) do
+    lock_stream(org_id)
+
     if duplicate?(org_id, attrs) do
       {:ok, :duplicate}
     else
@@ -78,13 +82,22 @@ defmodule Bree.Events do
 
   defp duplicate?(_, _), do: false
 
+  defp lock_stream(org_id) do
+    uuid = Ecto.UUID.dump!(org_id)
+
+    Repo.query!(
+      "INSERT INTO event_streams (org_id) VALUES ($1) ON CONFLICT (org_id) DO NOTHING",
+      [uuid]
+    )
+
+    Repo.query!("SELECT 1 FROM event_streams WHERE org_id = $1 FOR UPDATE", [uuid])
+  end
+
   defp next_seq(org_id) do
     %{rows: [[seq]]} =
       Repo.query!(
         """
-        INSERT INTO event_streams (org_id, seq) VALUES ($1, 1)
-        ON CONFLICT (org_id) DO UPDATE SET seq = event_streams.seq + 1
-        RETURNING seq
+        UPDATE event_streams SET seq = seq + 1 WHERE org_id = $1 RETURNING seq
         """,
         [Ecto.UUID.dump!(org_id)]
       )
@@ -166,21 +179,5 @@ defmodule Bree.Events do
       from s in "event_streams", where: s.org_id == type(^org_id, :binary_id), select: s.seq
     ) ||
       0
-  end
-
-  @doc "Deletes raw events received before `before`, in batches. Returns how many."
-  def prune(before) do
-    Repo.system(fn ->
-      {n, _} =
-        Repo.delete_all(
-          from e in Event,
-            where:
-              e.id in subquery(
-                from x in Event, where: x.received_at < ^before, select: x.id, limit: 5000
-              )
-        )
-
-      n
-    end)
   end
 end

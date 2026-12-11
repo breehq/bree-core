@@ -64,10 +64,12 @@ defmodule Bree.Extensions.Actions.GitHub do
       [_, owner, name | rest] ->
         rest_path = Enum.at(rest, 0) || ""
 
-        if String.contains?(path, "..") or String.contains?(path, "%2e") or
-             String.contains?(path, "%2E"),
-           do: {:error, "invalid", "path must not contain dot segments"},
-           else: {:ok, owner, name, rest_path}
+        bare = path |> String.split("?", parts: 2) |> hd()
+
+        if String.contains?(bare, ["..", "//", "%", "\\"]),
+          do:
+            {:error, "invalid", "a path has no dot segments, empty segments or percent-encoding"},
+          else: {:ok, owner, name, rest_path}
 
       nil ->
         {:error, "denied",
@@ -161,27 +163,26 @@ defmodule Bree.Extensions.Actions.GitHub do
     end
   end
 
-  defp send_request(ctx, repo, token, method, path, args, seq) do
-    req =
-      Req.new(
-        [
-          method: method |> String.downcase() |> String.to_existing_atom(),
-          url: App.api_url() <> path,
-          headers: [
-            authorization: "Bearer " <> token,
-            accept: args["accept"] || "application/vnd.github+json",
-            "x-github-api-version": "2022-11-28"
-          ],
-          retry: false,
-          redirect: false,
-          receive_timeout: 20_000
-        ] ++
-          body(args) ++
-          (Application.get_env(:bree, Bree.GitProviders.GitHub, [])[:req_options] || [])
-      )
+  @max_answer 10_000_000
 
-    case Req.request(req) do
-      {:ok, %{status: status, body: body} = resp} ->
+  defp send_request(ctx, repo, token, method, path, args, seq) do
+    opts =
+      [
+        method: method |> String.downcase() |> String.to_existing_atom(),
+        url: App.api_url() <> path,
+        headers: [
+          authorization: "Bearer " <> token,
+          accept: accept(args["accept"]),
+          "x-github-api-version": "2022-11-28"
+        ]
+      ] ++
+        body(args) ++
+        (Application.get_env(:bree, Bree.GitProviders.GitHub, [])[:req_options] || [])
+
+    case Bree.Extensions.Fetch.request(opts, @max_answer, 20_000) do
+      {:ok, %{status: status, body: raw, response: resp}} ->
+        body = Bree.Extensions.Fetch.decode(raw)
+
         if status in 200..299 and method != "GET",
           do: Origins.record_github(ctx, repo, path, body, seq)
 
@@ -194,10 +195,17 @@ defmodule Bree.Extensions.Actions.GitHub do
            %{"status" => status, "body" => body}}
         end
 
+      {:error, :too_large} ->
+        {:error, "failed", "GitHub's answer was larger than #{@max_answer} bytes; ask for less",
+         %{"status" => 502}}
+
       {:error, e} ->
-        {:error, "failed", "GitHub couldn't be reached: #{Exception.message(e)}"}
+        {:error, "failed", "GitHub couldn't be reached: #{Bree.Extensions.Fetch.describe(e)}"}
     end
   end
+
+  defp accept(a) when is_binary(a) and byte_size(a) < 200, do: a
+  defp accept(_), do: "application/vnd.github+json"
 
   defp body(%{"body" => b}) when is_map(b) or is_list(b), do: [json: b]
   defp body(_), do: []

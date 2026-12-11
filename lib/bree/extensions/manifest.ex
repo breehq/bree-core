@@ -289,6 +289,17 @@ defmodule Bree.Extensions.Manifest do
              not String.contains?(signed, "{timestamp}") or is_binary(v["timestamp_header"]),
              "connector #{name}: a signed timestamp needs timestamp_header"
            ),
+         :ok <-
+           check(
+             is_nil(v["tolerance_s"]) or
+               (is_integer(v["tolerance_s"]) and v["tolerance_s"] in 1..3600),
+             "connector #{name}: tolerance_s is 1 to 3600 seconds"
+           ),
+         :ok <-
+           check(
+             is_nil(v["prefix"]) or is_binary(v["prefix"]),
+             "connector #{name}: prefix is text"
+           ),
          {:ok, delivery_id} <- locator(c["delivery_id"], "delivery_id", name),
          {:ok, type} <- locator(c["type"], "type", name),
          {:ok, action} <- locator(c["action"], "action", name) do
@@ -540,6 +551,40 @@ defmodule Bree.Extensions.Manifest do
 
     repos ++ github ++ tasks ++ agents ++ slack ++ people ++ secrets
   end
+
+  @doc """
+  Everything an owner approves about a version, as `{area, detail}` lines:
+  its permissions, the tools it offers agents (their descriptions are prompt
+  text), its public connector endpoints, and what people outside the
+  organization can start.
+  """
+  @spec approval(map) :: [{String.t(), String.t()}]
+  def approval(manifest) do
+    tools =
+      for t <- manifest["tools"] || [],
+          do:
+            {"tools", "offers its agents #{t["name"]}: #{String.slice(t["description"], 0, 200)}"}
+
+    connectors =
+      for c <- manifest["connectors"] || [],
+          do:
+            {"connectors",
+             "receives signed requests as #{c["name"]}, verified with #{c["secret"]}"}
+
+    starters =
+      for a <- manifest["actors"] || [],
+          s <- a["subscriptions"],
+          s["start"] and s["non_members"] do
+        {"non-members",
+         "people outside the organization can start a #{a["type"]} with #{s["source"]} #{s["type"]}"}
+      end
+
+    describe(manifest["permissions"]) ++ tools ++ connectors ++ starters
+  end
+
+  @doc "What `wanted` (a manifest) asks an owner to approve beyond `granted` (one, or nil)."
+  def new_approval(wanted, nil), do: approval(wanted)
+  def new_approval(wanted, granted), do: approval(wanted) -- approval(granted)
 
   @doc """
   Whether a version's needs are covered by an approved version's, so it may

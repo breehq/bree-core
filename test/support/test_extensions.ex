@@ -55,8 +55,13 @@ defmodule Bree.TestExtensions do
   """
   def worker(manifest, handler) do
     test = self()
+    scope = Bree.Repo.scope()
 
     Req.Test.stub(Bree.Extensions.Worker, fn conn ->
+      # The core calls workers from a process of its own; the handler acts as the test would.
+      Process.put(:bree_test_pid, test)
+      with {:org, org_id} <- scope, nil <- Bree.Repo.scope(), do: Bree.Repo.put_org(org_id)
+
       {:ok, raw, conn} = Plug.Conn.read_body(conn)
       body = Jason.decode!(raw)
 
@@ -74,6 +79,9 @@ defmodule Bree.TestExtensions do
       end
     end)
   end
+
+  @doc "The test's process, from inside a worker handler."
+  def test_pid, do: Process.get(:bree_test_pid) || self()
 
   @doc "Calls an action as the worker handling `body` would."
   def act(body, action, args, seq \\ nil) do

@@ -88,7 +88,10 @@ defmodule Bree.ExtensionAgentsTest do
   defp install(ctx, handler, tool_handler \\ nil) do
     test = self()
 
+    scope = Repo.scope()
+
     Req.Test.stub(Bree.Extensions.Worker, fn conn ->
+      with {:org, org_id} <- scope, nil <- Repo.scope(), do: Repo.put_org(org_id)
       {:ok, raw, conn} = Plug.Conn.read_body(conn)
       body = Jason.decode!(raw)
 

@@ -12,7 +12,7 @@ defmodule Bree.Tools.Extensions.Deliveries do
   @impl true
   def description,
     do:
-      "Shows what an extension did: its actors (or one, by key) with their state, and their recent deliveries with the calls each made and any error. Use it to debug an extension or see why an actor is parked."
+      "Shows what an extension did: its actors (or one, by key) and their recent deliveries with any error. When you work for an owner, also each actor's state and the calls each delivery made. Use it to debug an extension or see why an actor is parked."
 
   @impl true
   def input_schema,
@@ -33,8 +33,13 @@ defmodule Bree.Tools.Extensions.Deliveries do
   def agents, do: [:front, :task]
 
   @impl true
+  def call(%{principal: nil}, _),
+    do: {:error, "no one has sent you work, so there is no one to look as"}
+
   def call(ctx, %{"extension" => name} = args) do
     scope = %Bree.Scope{org: ctx.org, principal: ctx.principal}
+    # State and calls can quote private repositories and secret-backed answers.
+    owner? = ctx.principal.role == "owner"
 
     case Extensions.get(scope, name) do
       nil ->
@@ -75,7 +80,7 @@ defmodule Bree.Tools.Extensions.Deliveries do
                  "key" => a.key,
                  "status" => a.status,
                  "parked_reason" => a.parked_reason,
-                 "state" => a.state,
+                 "state" => if(owner?, do: a.state),
                  "deliveries" =>
                    Enum.map(deliveries, fn d ->
                      %{
@@ -85,7 +90,13 @@ defmodule Bree.Tools.Extensions.Deliveries do
                        "attempts" => d.attempts,
                        "error" => d.last_error,
                        "calls" =>
-                         Enum.map(Journal.calls(d.id), &"#{&1.seq}. #{&1.action} (#{&1.status})")
+                         if(owner?,
+                           do:
+                             Enum.map(
+                               Journal.calls(d.id),
+                               &"#{&1.seq}. #{&1.action} (#{&1.status})"
+                             )
+                         )
                      }
                    end)
                }

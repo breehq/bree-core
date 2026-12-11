@@ -28,7 +28,20 @@ defmodule Bree.Golden.LinearToPrTest do
   test "a labeled issue becomes a task, its pull request moves the issue to In Review, and the merge to Done",
        ctx do
     {:ok, _} = Bree.Secrets.put(ctx.scope, "linear-webhook", "secret", "whsec-linear-golden")
-    {:ok, _} = Bree.Secrets.put(ctx.scope, "linear-api", "secret", "lin_api_golden")
+
+    {:ok, _} =
+      Bree.Secrets.set(
+        ctx.scope,
+        "linear-api",
+        "lin_api_golden",
+        %{
+          "egress" => %{
+            "hosts" => ["api.linear.app"],
+            "header" => "Authorization",
+            "prefix" => "Bearer ",
+            "for" => ["extensions"]
+          }
+        }, grant: true)
 
     FakeAPI.answer(:golden_linear, fn _ ->
       {200, %{"data" => %{"issueUpdate" => %{"success" => true}}}}

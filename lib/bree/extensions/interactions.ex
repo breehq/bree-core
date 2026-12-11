@@ -65,16 +65,19 @@ defmodule Bree.Extensions.Interactions do
             "confirmed" => intent.action != nil
           })
 
-        Router.insert_delivery(
-          %{id: intent.actor_id, org_id: intent.org_id, extension_id: intent.extension_id},
-          %{
-            kind: "interaction",
-            dedupe: "click:#{intent.id}:#{action["action_ts"]}",
-            payload: %{"event" => event, "principal_id" => person && person["principal_id"]}
-          }
-        )
+        Repo.transact(fn ->
+          Router.insert_delivery(
+            %{id: intent.actor_id, org_id: intent.org_id, extension_id: intent.extension_id},
+            %{
+              kind: "interaction",
+              dedupe: "click:#{intent.id}:#{action["action_ts"]}",
+              payload: %{"event" => event, "principal_id" => person && person["principal_id"]}
+            }
+          )
 
-        Deliveries.wake_id(intent.org_id, intent.actor_id)
+          Deliveries.wake_id(intent.org_id, intent.actor_id)
+          {:ok, :ok}
+        end)
 
         Logger.info("extension button clicked",
           org_id: intent.org_id,

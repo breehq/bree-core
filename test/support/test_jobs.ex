@@ -6,7 +6,7 @@ defmodule Bree.TestJobs do
   """
   use GenServer
 
-  @queues [:events, :provisioning, :sweeps, :extensions]
+  @queues [:events, :provisioning, :sweeps, :extensions, :extension_routing]
   @every_ms 20
 
   def start_link(_ \\ []), do: GenServer.start_link(__MODULE__, nil)

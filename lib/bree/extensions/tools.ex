@@ -60,7 +60,7 @@ defmodule Bree.Extensions.Tools do
   defp call(ctx, origin, ext, tool, args) do
     with :ok <- Bree.JSONSchema.validate(tool["input_schema"], args),
          {:ok, lease} <-
-           lease(origin.actor_id, System.monotonic_time(:millisecond) + @deadline_ms) do
+           lease(origin.actor_id, origin.hops, System.monotonic_time(:millisecond) + @deadline_ms) do
       try do
         version = Repo.get!(Version, ext.active_version_id)
         actor = Repo.get!(Actor, origin.actor_id)
@@ -113,7 +113,7 @@ defmodule Bree.Extensions.Tools do
   end
 
   # Takes the actor's lease for a call, waiting for a delivery in progress up to the deadline.
-  defp lease(actor_id, deadline) do
+  defp lease(actor_id, hops, deadline) do
     now = Bree.Clock.now()
     token = :crypto.strong_rand_bytes(32)
     call_id = UUIDv7.generate()
@@ -130,7 +130,8 @@ defmodule Bree.Extensions.Tools do
         set: [
           lease_token_hash: Deliveries.hash(token),
           lease_expires_at: DateTime.add(now, @deadline_ms + 5_000, :millisecond),
-          lease_delivery_id: call_id
+          lease_delivery_id: call_id,
+          lease_hops: hops
         ]
       )
 
@@ -147,11 +148,19 @@ defmodule Bree.Extensions.Tools do
 
       true ->
         Process.sleep(@poll_ms)
-        lease(actor_id, deadline)
+        lease(actor_id, hops, deadline)
     end
   end
 
   defp keep_state(lease, %{"state" => %{} = state} = answer, version) do
+    if byte_size(Jason.encode!(state)) > 262_144,
+      do: {:error, "the tool's state is larger than 262144 bytes; it was discarded"},
+      else: store_state(lease, state, answer, version)
+  end
+
+  defp keep_state(_lease, _answer, _version), do: :ok
+
+  defp store_state(lease, state, answer, version) do
     {n, _} =
       Repo.update_all(
         from(a in Actor, where: a.id == ^lease.actor_id and a.lease_attempt == ^lease.attempt),
@@ -165,8 +174,6 @@ defmodule Bree.Extensions.Tools do
 
     if n == 1, do: :ok, else: {:error, "the call took too long; its result was discarded"}
   end
-
-  defp keep_state(_lease, _answer, _version), do: :ok
 
   defp release(lease) do
     Repo.update_all(

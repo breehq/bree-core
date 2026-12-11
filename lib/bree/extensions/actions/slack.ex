@@ -17,6 +17,7 @@ defmodule Bree.Extensions.Actions.Slack do
   def call(ctx, "slack.post", args, _seq) do
     with {:ok, channel, thread_ts} <- where_to(ctx, args),
          {:ok, connection, token} <- connection(ctx),
+         :ok <- may_own(ctx, connection, channel, thread_ts, args["own_thread"] == true),
          {:ok, blocks} <- blocks(ctx, args) do
       params = %{
         channel: channel,
@@ -68,14 +69,14 @@ defmodule Bree.Extensions.Actions.Slack do
     with true <-
            ctx.version.permissions["slack"]["dm"] ||
              {:error, "denied", "the extension wasn't granted slack.dm"},
-         {:ok, _connection, token} <- connection(ctx),
+         {:ok, connection, token} <- connection(ctx),
          {:ok, user} <- recipient(ctx, args),
          {:ok, blocks} <- blocks(ctx, args) do
       case API.call(token, "chat.postMessage", %{channel: user, text: text(args), blocks: blocks}) do
         {:ok, %{"ts" => ts} = answer} ->
           ch = answer["channel"] || user
 
-          Origins.record(ctx, "slack_message", "#{ctx.org_id}:#{ch}:#{ts}")
+          Origins.record(ctx, "slack_message", "#{connection.team_id}:#{ch}:#{ts}")
           audit(ctx, "dm", user)
           {:ok, %{"channel" => ch, "ts" => ts}}
 
@@ -88,6 +89,28 @@ defmodule Bree.Extensions.Actions.Slack do
   def call(ctx, "slack.handoff", args, _seq), do: Bree.Extensions.SlackRouting.handoff(ctx, args)
 
   def call(_ctx, action, _args, _seq), do: {:error, "invalid", "#{action} isn't an action"}
+
+  # Owning a thread sends every reply in it to the actor, so an extension may
+  # own only a thread it started, or one in a channel it may listen to or route.
+  defp may_own(_ctx, _connection, _channel, _thread, false), do: :ok
+  defp may_own(_ctx, _connection, _channel, nil, true), do: :ok
+
+  defp may_own(ctx, connection, channel, thread, true) do
+    slack = ctx.version.permissions["slack"]
+
+    cond do
+      channel in slack["listen"] or channel in slack["route"] ->
+        :ok
+
+      Origins.find(ctx.org_id, "slack_message", "#{connection.team_id}:#{channel}:#{thread}")
+      |> owned?(ctx) ->
+        :ok
+
+      true ->
+        {:error, "denied",
+         "the extension may own only threads it started, or threads in channels it listens to or routes"}
+    end
+  end
 
   defp owned?(nil, _ctx), do: false
   defp owned?(origin, ctx), do: origin.extension_id == ctx.extension.id
@@ -224,14 +247,26 @@ defmodule Bree.Extensions.Actions.Slack do
 
   defp intent_ok(ctx, %{"action" => action, "arguments" => args})
        when is_binary(action) and is_map(args) do
+    shown =
+      Bree.Extensions.Intent.describe(%Bree.Extensions.Intent{action: action, arguments: args})
+
+    if String.length(shown) > 300 do
+      {:error, "invalid",
+       "an intent must fit its confirmation in 300 characters, so the person sees all of it; this one is #{String.length(shown)}"}
+    else
+      intent_known(ctx, action, args)
+    end
+  end
+
+  defp intent_ok(_ctx, _), do: {:error, "invalid", "an intent has action and arguments"}
+
+  defp intent_known(ctx, action, args) do
     if action in Bree.Extensions.Intent.actions(),
       do: Bree.Extensions.Intent.permitted(ctx, action, args),
       else:
         {:error, "invalid",
          "an intent's action is one of #{Enum.join(Bree.Extensions.Intent.actions(), ", ")}"}
   end
-
-  defp intent_ok(_ctx, _), do: {:error, "invalid", "an intent has action and arguments"}
 
   defp audit(ctx, what, where) do
     Bree.Audit.record!(ctx.org_id, "extension.slack",

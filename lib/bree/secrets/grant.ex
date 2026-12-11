@@ -101,8 +101,9 @@ defmodule Bree.Secrets.Grant do
     with :ok <- known_keys(e, ~w(hosts header prefix username for)),
          {:ok, hosts} <- strings(e["hosts"], "egress.hosts", &(&1 =~ @host)),
          true <- hosts != [] || {:error, "egress.hosts names at least one host"},
-         {:ok, for_} <- strings(e["for"], "egress.for", &(&1 in ["builds", "agents"])),
-         true <- for_ != [] || {:error, "egress.for names builds, agents or both"} do
+         {:ok, for_} <-
+           strings(e["for"], "egress.for", &(&1 in ["builds", "agents", "extensions"])),
+         true <- for_ != [] || {:error, "egress.for names builds, agents, extensions, or several"} do
       case {e["header"], e["username"]} do
         {nil, user} when is_binary(user) and user != "" ->
           cond do

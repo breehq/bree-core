@@ -118,6 +118,9 @@ defmodule BreeWeb.Api.ExtensionController do
     end
   end
 
+  def actor_show(conn, %{"id" => _}) when conn.assigns.scope.principal.role != "owner",
+    do: Errors.send_error(conn, 403, "forbidden", "an actor's state and calls are for owners")
+
   def actor_show(conn, %{"id" => id}) do
     case Ecto.UUID.cast(id)
          |> then(fn
@@ -175,7 +178,14 @@ defmodule BreeWeb.Api.ExtensionController do
     do: Errors.send_error(conn, 400, "invalid", "source and type are required")
 
   defp int(nil), do: nil
-  defp int(s) when is_binary(s), do: String.to_integer(s)
+
+  defp int(s) when is_binary(s) do
+    case Integer.parse(s) do
+      {n, ""} -> n
+      _ -> nil
+    end
+  end
+
   defp int(n), do: n
 
   defp summary(e, v) do

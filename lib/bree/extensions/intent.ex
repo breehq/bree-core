@@ -28,17 +28,22 @@ defmodule Bree.Extensions.Intent do
   @doc "The actions a click may authorize."
   def actions, do: @actions
 
-  @doc "What a click authorizes, in the core's words."
+  @doc "What a click authorizes, in the core's words: the whole request, so nothing is hidden behind the label."
   def describe(%__MODULE__{action: "github.request", arguments: a}),
-    do: "This will send #{a["method"] || "GET"} #{a["path"]} to GitHub as you."
+    do: "This will send #{a["method"] || "GET"} #{a["path"]} to GitHub as you#{body(a["body"])}"
 
   def describe(%__MODULE__{action: "http.request", arguments: a}),
-    do: "This will send #{a["method"] || "GET"} to #{a["url"]}, on your behalf."
+    do:
+      "This will send #{a["method"] || "GET"} to #{a["url"]}, on your behalf, using #{a["secret"]}#{body(a["body"])}"
 
   def describe(%__MODULE__{action: "tasks.start", arguments: a}),
-    do: "This will start a task in #{a["repository"]} on your behalf."
+    do:
+      "This will start a task in #{a["repository"]} that pushes as you, with these instructions: #{a["instructions"]}"
 
   def describe(%__MODULE__{}), do: "No action."
+
+  defp body(nil), do: "."
+  defp body(b), do: ", with: " <> Jason.encode!(b)
 
   @doc "Whether the extension could perform the intent's action at all."
   def permitted(ctx, "tasks.start", _args) do

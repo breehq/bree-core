@@ -120,6 +120,14 @@ defmodule Bree.Events.GitHub do
   end
 
   defp pull_request_candidates(r, payload) do
+    # A fork's pull request is never an extension's, whatever commit it carries.
+    head_repo = get_in(payload, ["pull_request", "head", "repo", "id"])
+    base_repo = get_in(payload, ["repository", "id"])
+
+    if head_repo != base_repo, do: [], else: same_repository_candidates(r, payload)
+  end
+
+  defp same_repository_candidates(r, payload) do
     case payload["action"] do
       "synchronize" ->
         [{"github_commit", "#{r}:#{payload["after"]}"}]
