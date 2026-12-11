@@ -104,14 +104,21 @@ defmodule Bree.Golden.AuthoringTest do
     assert ping["text"] =~ "acme/api#4"
 
     # And the agent can see what it did.
-    {:ok, deliveries} =
-      as_agent(ctx, agent, "extension_deliveries", %{
-        "extension" => "review-reminder",
-        "key" => "pr:555#4"
-      })
+    eventually(fn ->
+      {:ok, deliveries} =
+        as_agent(ctx, agent, "extension_deliveries", %{
+          "extension" => "review-reminder",
+          "key" => "pr:555#4"
+        })
 
-    [%{"deliveries" => ds}] = Jason.decode!(deliveries)["actors"]
-    assert Enum.any?(ds, &(&1["subscription"] == "remind" and &1["status"] == "done"))
+      [%{"deliveries" => ds}] = Jason.decode!(deliveries)["actors"]
+
+      Enum.any?(
+        ds,
+        &(&1["subscription"] == "remind" and &1["status"] == "done" and
+            &1["calls"] == ["1. slack.post (done)"])
+      )
+    end)
   end
 
   defp buttons_in(post) do
