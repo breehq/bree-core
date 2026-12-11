@@ -199,7 +199,7 @@ defmodule Bree.Extensions.Deliveries do
 
     case result do
       {:ok, answer} ->
-        case apply_result(lease, answer) do
+        case safely(fn -> apply_result(lease, answer) end) do
           :ok ->
             Logger.info("extension delivery handled in #{elapsed} ms", meta)
 
@@ -299,6 +299,13 @@ defmodule Bree.Extensions.Deliveries do
        do: {:ok, event}
 
   defp event_for(%Delivery{kind: kind}, _), do: {:error, "a #{kind} delivery has no event"}
+
+  # A crash while applying is a failed attempt like any other, not a stuck lease.
+  defp safely(fun) do
+    fun.()
+  rescue
+    e -> {:error, "applying the handler's result failed: " <> Exception.message(e)}
+  end
 
   # Applies a handler's result while the attempt is still the actor's.
   defp apply_result(lease, answer) do
@@ -621,7 +628,7 @@ defmodule Bree.Extensions.Deliveries do
   defp optional_time(s, what) when is_binary(s) do
     case DateTime.from_iso8601(s) do
       {:ok, dt, _} ->
-        {:ok, DateTime.truncate(dt, :microsecond) |> DateTime.shift_zone!("Etc/UTC")}
+        {:ok, usec(DateTime.shift_zone!(dt, "Etc/UTC"))}
 
       _ ->
         {:error, "#{what} isn't an RFC 3339 time"}
@@ -629,6 +636,8 @@ defmodule Bree.Extensions.Deliveries do
   end
 
   defp optional_time(_, what), do: {:error, "#{what} isn't an RFC 3339 time"}
+
+  defp usec(%DateTime{microsecond: {us, _}} = dt), do: %{dt | microsecond: {us, 6}}
 
   defp prefix(:ok, _), do: :ok
   defp prefix({:error, m}, what), do: {:error, "#{what}: #{m}"}

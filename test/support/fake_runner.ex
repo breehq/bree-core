@@ -128,6 +128,11 @@ defmodule Bree.FakeRunner do
     end
   end
 
+  @doc "Every new run is held, as one prompted with `hold`, until another prompt steers and ends it."
+  def hold_all, do: Agent.update(__MODULE__, &Map.put(&1, :hold_all, true))
+
+  defp hold_all?, do: Agent.get(__MODULE__, &Map.get(&1, :hold_all, false))
+
   @doc "Copies of workspace files wait from now on, until `release_copies/0`."
   def hold_copies, do: Agent.update(__MODULE__, &Map.put(&1, :hold_copies, true))
   def release_copies, do: Agent.update(__MODULE__, &Map.delete(&1, :hold_copies))
@@ -303,7 +308,7 @@ defmodule Bree.FakeRunner do
             set_held(actor, text)
             append(actor, [answer, running, chunk("Thinking.")])
 
-          String.contains?(text, "hold") ->
+          String.contains?(text, "hold") or hold_all?() ->
             set_held(actor, text)
             append(actor, [answer, running])
 

@@ -147,7 +147,11 @@ defmodule Bree.TestCluster do
       Keyword.update!(
         env,
         Oban,
-        &Keyword.merge(&1, testing: :disabled, queues: false, plugins: false)
+        &Keyword.merge(&1,
+          testing: :disabled,
+          queues: env[:peer_oban_queues] || false,
+          plugins: false
+        )
       )
 
     Application.put_all_env(

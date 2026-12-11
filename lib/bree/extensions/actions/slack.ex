@@ -27,7 +27,9 @@ defmodule Bree.Extensions.Actions.Slack do
       }
 
       case API.call(token, "chat.postMessage", params) do
-        {:ok, %{"ts" => ts, "channel" => ch}} ->
+        {:ok, %{"ts" => ts} = answer} ->
+          ch = answer["channel"] || channel
+
           if args["own_thread"] == true,
             do:
               Origins.record(
@@ -70,7 +72,9 @@ defmodule Bree.Extensions.Actions.Slack do
          {:ok, user} <- recipient(ctx, args),
          {:ok, blocks} <- blocks(ctx, args) do
       case API.call(token, "chat.postMessage", %{channel: user, text: text(args), blocks: blocks}) do
-        {:ok, %{"ts" => ts, "channel" => ch}} ->
+        {:ok, %{"ts" => ts} = answer} ->
+          ch = answer["channel"] || user
+
           Origins.record(ctx, "slack_message", "#{ctx.org_id}:#{ch}:#{ts}")
           audit(ctx, "dm", user)
           {:ok, %{"channel" => ch, "ts" => ts}}
