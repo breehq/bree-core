@@ -236,7 +236,7 @@ defmodule Bree.Git do
   def acting_as(nil, _provider),
     do: {:error, "no one has sent the agent work, so there is no one to act for"}
 
-  def acting_as(%{kind: "bree"}, _provider), do: {:ok, :app}
+  def acting_as(%{kind: kind}, _provider) when kind in ["bree", "extension"], do: {:ok, :app}
 
   def acting_as(%{user_id: user_id} = principal, provider) when is_binary(user_id) do
     case UserTokens.access(user_id, provider) do

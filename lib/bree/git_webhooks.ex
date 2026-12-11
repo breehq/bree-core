@@ -68,7 +68,13 @@ defmodule Bree.GitWebhooks do
               on_conflict: :nothing
             )
 
-          if count == 1, do: enqueue(provider, connection, id, event, payload)
+          if count == 1 do
+            enqueue(provider, connection, id, event, payload)
+
+            if provider.id() == "github",
+              do: Bree.Events.GitHub.record(connection, id, event, payload)
+          end
+
           {:ok, count == 1}
         end)
       end)

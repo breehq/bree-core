@@ -36,6 +36,7 @@ defmodule Bree.Application do
         {Registry, keys: :unique, name: Bree.Activity.Registry},
         {DynamicSupervisor, name: Bree.Activity.Watchers, strategy: :one_for_one},
         Bree.ActorAuth,
+        Bree.Extensions.TokenCache,
         {Oban, Application.fetch_env!(:bree, Oban)},
         {Bree.Owning, owning},
         BreeWeb.Endpoint

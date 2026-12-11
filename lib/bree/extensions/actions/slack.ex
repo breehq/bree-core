@@ -1,0 +1,243 @@
+defmodule Bree.Extensions.Actions.Slack do
+  @moduledoc """
+  Slack for extensions: posting and updating in channels it was granted, and
+  direct messages when granted. A button may carry an **intent**: the exact
+  action a click by a member authorizes, stored by the core when it's posted
+  (ADR 0030). A click on any of an extension's buttons is an event for the
+  actor that posted it.
+  """
+
+  import Ecto.Query
+  alias Bree.Repo
+  alias Bree.Slack.{API, Connection}
+  alias Bree.Extensions.Actions.{Origins, People}
+
+  @max_buttons 5
+
+  def call(ctx, "slack.post", args, _seq) do
+    with {:ok, channel, thread_ts} <- where_to(ctx, args),
+         {:ok, connection, token} <- connection(ctx),
+         {:ok, blocks} <- blocks(ctx, args) do
+      params = %{
+        channel: channel,
+        text: text(args),
+        thread_ts: thread_ts,
+        blocks: blocks,
+        unfurl_links: false
+      }
+
+      case API.call(token, "chat.postMessage", params) do
+        {:ok, %{"ts" => ts, "channel" => ch}} ->
+          if args["own_thread"] == true,
+            do:
+              Origins.record(
+                ctx,
+                "slack_thread",
+                "#{connection.team_id}:#{ch}:#{thread_ts || ts}"
+              )
+
+          Origins.record(ctx, "slack_message", "#{connection.team_id}:#{ch}:#{ts}")
+          audit(ctx, "post", ch)
+          {:ok, %{"channel" => ch, "ts" => ts}}
+
+        {:error, e} ->
+          slack_error(e)
+      end
+    end
+  end
+
+  def call(ctx, "slack.update", %{"channel" => ch, "ts" => ts} = args, _seq)
+      when is_binary(ch) and is_binary(ts) do
+    with {:ok, connection, token} <- connection(ctx),
+         true <-
+           Origins.find(ctx.org_id, "slack_message", "#{connection.team_id}:#{ch}:#{ts}")
+           |> owned?(ctx) || {:error, "denied", "the extension didn't post that message"},
+         {:ok, blocks} <- blocks(ctx, args) do
+      case API.call(token, "chat.update", %{channel: ch, ts: ts, text: text(args), blocks: blocks}) do
+        {:ok, _} -> {:ok, %{"channel" => ch, "ts" => ts}}
+        {:error, e} -> slack_error(e)
+      end
+    end
+  end
+
+  def call(_ctx, "slack.update", _, _), do: {:error, "invalid", "update needs channel and ts"}
+
+  def call(ctx, "slack.dm", args, _seq) do
+    with true <-
+           ctx.version.permissions["slack"]["dm"] ||
+             {:error, "denied", "the extension wasn't granted slack.dm"},
+         {:ok, _connection, token} <- connection(ctx),
+         {:ok, user} <- recipient(ctx, args),
+         {:ok, blocks} <- blocks(ctx, args) do
+      case API.call(token, "chat.postMessage", %{channel: user, text: text(args), blocks: blocks}) do
+        {:ok, %{"ts" => ts, "channel" => ch}} ->
+          Origins.record(ctx, "slack_message", "#{ctx.org_id}:#{ch}:#{ts}")
+          audit(ctx, "dm", user)
+          {:ok, %{"channel" => ch, "ts" => ts}}
+
+        {:error, e} ->
+          slack_error(e)
+      end
+    end
+  end
+
+  def call(_ctx, action, _args, _seq), do: {:error, "invalid", "#{action} isn't an action"}
+
+  defp owned?(nil, _ctx), do: false
+  defp owned?(origin, ctx), do: origin.extension_id == ctx.extension.id
+
+  defp where_to(ctx, %{"thread" => %{"channel" => ch, "ts" => ts}})
+       when is_binary(ch) and is_binary(ts) do
+    if ch in ctx.version.permissions["slack"]["post"],
+      do: {:ok, ch, ts},
+      else: {:error, "denied", "the extension may not post in #{ch}"}
+  end
+
+  defp where_to(ctx, %{"channel" => ch}) when is_binary(ch) do
+    if ch in ctx.version.permissions["slack"]["post"],
+      do: {:ok, ch, nil},
+      else: {:error, "denied", "the extension may not post in #{ch}"}
+  end
+
+  defp where_to(_ctx, _),
+    do: {:error, "invalid", "post needs channel, or thread with channel and ts"}
+
+  defp recipient(ctx, %{"person" => handle}) when is_binary(handle) do
+    case People.find(ctx.org_id, %{"handle" => handle}) do
+      nil ->
+        {:error, "not_found", "no member #{handle}"}
+
+      p ->
+        case People.view(ctx.org_id, p)["slack_user"] do
+          nil -> {:error, "not_found", "#{handle} hasn't linked Slack"}
+          user -> {:ok, user}
+        end
+    end
+  end
+
+  defp recipient(_ctx, %{"slack_user" => "U" <> _ = user}), do: {:ok, user}
+  defp recipient(_ctx, _), do: {:error, "invalid", "dm needs person (a handle) or slack_user"}
+
+  defp connection(ctx) do
+    case Repo.all(from c in Connection, where: c.org_id == ^ctx.org_id and c.status == "active") do
+      [c] ->
+        case Bree.Slack.bot_token(c) do
+          {:ok, token} -> {:ok, c, token}
+          {:error, m} -> {:error, "failed", m}
+        end
+
+      [] ->
+        {:error, "failed", "the organization has no Slack workspace connected"}
+
+      _ ->
+        {:error, "failed", "the organization has several Slack workspaces"}
+    end
+  end
+
+  defp text(%{"text" => t}) when is_binary(t), do: String.slice(t, 0, 3000)
+  defp text(_), do: ""
+
+  defp blocks(_ctx, %{"buttons" => nil}), do: {:ok, nil}
+  defp blocks(_ctx, args) when not is_map_key(args, "buttons"), do: {:ok, nil}
+
+  defp blocks(ctx, %{"buttons" => buttons} = args)
+       when is_list(buttons) and length(buttons) <= @max_buttons do
+    stored =
+      Enum.reduce_while(buttons, {:ok, []}, fn b, {:ok, acc} ->
+        case button(ctx, b) do
+          {:ok, el} -> {:cont, {:ok, [el | acc]}}
+          e -> {:halt, e}
+        end
+      end)
+
+    with {:ok, elements} <- stored do
+      {:ok,
+       [
+         %{
+           type: "section",
+           text: %{type: "mrkdwn", text: text(args) |> String.slice(0, 2900) |> nonblank()}
+         },
+         %{type: "actions", elements: Enum.reverse(elements)}
+       ]}
+    end
+  end
+
+  defp blocks(_ctx, _), do: {:error, "invalid", "buttons is a list of at most #{@max_buttons}"}
+
+  defp nonblank(""), do: " "
+  defp nonblank(t), do: t
+
+  defp button(ctx, %{"id" => id, "label" => label} = b) when is_binary(id) and is_binary(label) do
+    intent = b["intent"]
+
+    with :ok <- intent_ok(ctx, intent) do
+      record =
+        Repo.insert!(%Bree.Extensions.Intent{
+          org_id: ctx.org_id,
+          extension_id: ctx.extension.id,
+          actor_id: ctx.actor.id,
+          button: id,
+          action: intent && intent["action"],
+          arguments: (intent && intent["arguments"]) || %{},
+          label: String.slice(label, 0, 75)
+        })
+
+      element = %{
+        type: "button",
+        text: %{type: "plain_text", text: String.slice(label, 0, 75)},
+        action_id: "bree_ext:" <> record.id,
+        value: id
+      }
+
+      element =
+        if b["style"] in ["primary", "danger"],
+          do: Map.put(element, :style, b["style"]),
+          else: element
+
+      element =
+        if intent,
+          do:
+            Map.put(element, :confirm, %{
+              title: %{type: "plain_text", text: "Confirm"},
+              text: %{
+                type: "mrkdwn",
+                text: Bree.Extensions.Intent.describe(record) |> String.slice(0, 300)
+              },
+              confirm: %{type: "plain_text", text: "Do it"},
+              deny: %{type: "plain_text", text: "Cancel"}
+            }),
+          else: element
+
+      {:ok, element}
+    end
+  end
+
+  defp button(_ctx, _), do: {:error, "invalid", "a button needs id and label"}
+
+  defp intent_ok(_ctx, nil), do: :ok
+
+  defp intent_ok(ctx, %{"action" => action, "arguments" => args})
+       when is_binary(action) and is_map(args) do
+    if action in Bree.Extensions.Intent.actions(),
+      do: Bree.Extensions.Intent.permitted(ctx, action, args),
+      else:
+        {:error, "invalid",
+         "an intent's action is one of #{Enum.join(Bree.Extensions.Intent.actions(), ", ")}"}
+  end
+
+  defp intent_ok(_ctx, _), do: {:error, "invalid", "an intent has action and arguments"}
+
+  defp audit(ctx, what, where) do
+    Bree.Audit.record!(ctx.org_id, "extension.slack",
+      principal_id: ctx.principal.id,
+      subject: ctx.actor,
+      data: %{extension: ctx.extension.name, what: what, where: where}
+    )
+  end
+
+  defp slack_error({:rate_limited, s}),
+    do: {:error, "limited", "Slack is rate limiting", %{"retry_after" => s}}
+
+  defp slack_error(e) when is_binary(e), do: {:error, "failed", "Slack said #{e}"}
+  defp slack_error(e), do: {:error, "failed", inspect(e)}
+end

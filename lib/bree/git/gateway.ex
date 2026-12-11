@@ -141,9 +141,11 @@ defmodule Bree.Git.Gateway do
     end
   end
 
-  # A task works on the branch it last pushed.
-  defp pushed_branch(%{agent_id: agent_id, data: %{"updates" => updates}})
+  # A task works on the branch it last pushed, and its commits are its own (ADR 0030).
+  defp pushed_branch(%{agent_id: agent_id, data: %{"updates" => updates}} = decision)
        when is_binary(agent_id) do
+    pushed_commits(decision)
+
     branch =
       Enum.find_value(updates, fn
         %{"ref" => "refs/heads/" <> branch} -> branch
@@ -158,6 +160,19 @@ defmodule Bree.Git.Gateway do
   end
 
   defp pushed_branch(_decision), do: :ok
+
+  defp pushed_commits(%{org_id: org_id, agent_id: agent_id, data: %{"updates" => updates}}) do
+    with %Task{} = task <- Repo.get_by(Task, agent_id: agent_id),
+         %Bree.Git.Repository{} = repo <-
+           task.repository_id && Repo.get(Bree.Git.Repository, task.repository_id) do
+      shas =
+        for %{"new" => sha} <- updates, is_binary(sha), sha != String.duplicate("0", 40), do: sha
+
+      Bree.Extensions.Actions.Origins.pushed(org_id, task.id, repo.external_id, shas)
+    end
+
+    :ok
+  end
 
   defp verify(token) when is_binary(token) do
     case ActorAuth.verify(token) do
