@@ -517,15 +517,14 @@ defmodule Bree.Agents.Server do
 
   # A task's workspace starts from a clone of its repository, made once per workspace.
   defp checkout(target, agent) do
-    case Provisioner.repository(agent) do
+    case Provisioner.checkout(agent) do
       nil ->
         :ok
 
-      repo ->
-        task = Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
-        script = Provisioner.checkout_script(repo, task)
+      {repo, source, key} ->
+        script = Provisioner.checkout_script(repo, source)
 
-        case Runner.exec(target, %{command: script, timeout_s: 300}, "checkout-" <> task.id) do
+        case Runner.exec(target, %{command: script, timeout_s: 300}, "checkout-" <> key) do
           {:ok, %{"exit_code" => 0}} ->
             :ok
 
@@ -907,6 +906,7 @@ defmodule Bree.Agents.Server do
     run = Agents.end_run!(run, status: status, stop_reason: stop_reason, error: error)
     Logger.info("run #{status} (#{stop_reason || error})", run_id: run.id)
     Bree.Tasks.run_ended(state.agent, run)
+    Bree.Extensions.AgentRuns.run_ended(state.agent, run)
     Bree.Slack.Threads.run_ended(state.agent, run)
     {%{state | run: nil, restarted: false}, run}
   end
@@ -1198,6 +1198,7 @@ defmodule Bree.Agents.Server do
       if state.run do
         run = Agents.end_run!(state.run, status: "failed", error: lost)
         Bree.Tasks.run_ended(agent, run)
+        Bree.Extensions.AgentRuns.run_ended(agent, run)
         Bree.Slack.Threads.run_ended(agent, run)
         %{state | run: nil, restarted: false}
       else

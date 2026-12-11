@@ -33,7 +33,7 @@ defmodule Bree.Agents do
   runs. Front agents belong to a conversation; task agents to their task.
   """
   def create_agent!(%Organization{} = org, conversation_id, kind, opts \\ [])
-      when kind in ["front", "task"] do
+      when kind in ["front", "task", "run"] do
     Repo.insert!(%Agent{
       org_id: org.id,
       conversation_id: conversation_id,

@@ -62,7 +62,29 @@ defmodule Bree.Agents.Provisioner do
     Repo.get!(Repository, task.repository_id)
   end
 
+  def repository(%Agent{kind: "run"} = agent) do
+    case Bree.Extensions.AgentRuns.checkout_for(agent) do
+      {repo, _} -> repo
+      nil -> nil
+    end
+  end
+
   def repository(_agent), do: nil
+
+  @doc "What the agent's workspace is cloned from: `{repository, %{ref, commit}, key}`, or nil."
+  def checkout(%Agent{kind: "task"} = agent) do
+    task = Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
+    {Repo.get!(Repository, task.repository_id), task, task.id}
+  end
+
+  def checkout(%Agent{kind: "run"} = agent) do
+    case Bree.Extensions.AgentRuns.checkout_for(agent) do
+      {repo, source} -> {repo, source, agent.id}
+      nil -> nil
+    end
+  end
+
+  def checkout(_agent), do: nil
 
   defp task(%Agent{kind: "task"} = agent), do: Repo.get_by!(Bree.Tasks.Task, agent_id: agent.id)
   defp task(_agent), do: nil
@@ -73,7 +95,7 @@ defmodule Bree.Agents.Provisioner do
   placeholder header is replaced by the egress gateway with the actor's JWT.
   """
   # The snapshot may hold an older commit's files: the checkout replaces them, and files that commit has since deleted go.
-  def checkout_script(%Repository{} = repo, %Bree.Tasks.Task{ref: ref, commit: commit}) do
+  def checkout_script(%Repository{} = repo, %{ref: ref, commit: commit}) do
     gateway = String.trim_trailing(config()[:git_gateway_url], "/") <> "/"
     origin = gateway <> repo.host <> "/" <> repo.path <> ".git"
     branch = String.replace_prefix(ref, "refs/heads/", "")

@@ -55,7 +55,8 @@ defmodule BreeWeb.MCP do
   defp request("tools/list", _params, ctx) do
     tools =
       for tool <- Tools.list(ctx) do
-        %{name: tool.name(), description: tool.description(), inputSchema: tool.input_schema()}
+        spec = Tools.spec(tool)
+        %{name: spec.name, description: spec.description, inputSchema: spec.input_schema}
       end
 
     {:ok, %{tools: tools}}

@@ -29,6 +29,6 @@ defmodule Bree.Agents.Agent do
     timestamps()
   end
 
-  def kinds, do: ~w(front task)
+  def kinds, do: ~w(front task run)
   def statuses, do: ~w(pending ready failed)
 end
