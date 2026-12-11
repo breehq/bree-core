@@ -49,7 +49,7 @@ defmodule BreeWeb.GitAppWebhookTest do
     assert body["webhook"]["url"] == "https://hooks.example.test/webhooks/github"
 
     assert Enum.sort(body["webhook"]["missing_events"]) ==
-             ~w(issue_comment issues pull_request_review pull_request_review_comment)
+             ~w(check_run check_suite issue_comment issues pull_request_review pull_request_review_comment status workflow_run)
 
     assert body["webhook"]["settings_url"] =~ "/settings/apps/bree-test"
 
