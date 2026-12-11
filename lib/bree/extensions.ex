@@ -108,8 +108,12 @@ defmodule Bree.Extensions do
       {:ok, {version, new}}
     end)
     |> case do
-      {:ok, {version, new}} -> {:ok, version, new}
-      error -> error
+      {:ok, {version, new}} ->
+        if version.status == "pending", do: Bree.Extensions.Approvals.request(version, new)
+        {:ok, version, new}
+
+      error ->
+        error
     end
   end
 

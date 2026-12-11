@@ -1,0 +1,248 @@
+defmodule BreeWeb.Api.ExtensionController do
+  @moduledoc """
+  An organization's extensions (ADR 0030), for people: what's installed and
+  what it may do, registering a worker, approving or declining what a
+  version needs, pausing, the actors and their deliveries, and parked
+  actors. Approving needs a person's token with the setup scope: agents
+  have none.
+  """
+  use BreeWeb, :controller
+
+  import BreeWeb.Api.Auth
+  alias Bree.{Extensions, Repo}
+  alias Bree.Extensions.{Actor, Catalog, Delivery, Journal, Manifest, Version}
+  alias BreeWeb.Api.Errors
+
+  plug :require_scope,
+       "setup" when action in [:create, :approve, :decline, :pause, :resume, :unpark]
+
+  def action(conn, opts),
+    do: Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
+
+  def index(conn, _params) do
+    json(conn, %{
+      extensions:
+        Enum.map(Extensions.list(conn.assigns.scope), fn %{extension: e, version: v} ->
+          summary(e, v)
+        end)
+    })
+  end
+
+  def show(conn, %{"name" => name}) do
+    case Extensions.get(conn.assigns.scope, name) do
+      nil ->
+        Errors.send_error(conn, 404, "not_found", "no extension #{name}")
+
+      e ->
+        v = Extensions.active_version(e)
+
+        json(conn, %{
+          extension:
+            Map.merge(summary(e, v), %{
+              versions: Enum.map(Extensions.versions(e), &version/1),
+              manifest: v && v.manifest,
+              parked: Enum.map(Extensions.actors(e, %{status: "parked"}), &actor/1)
+            })
+        })
+    end
+  end
+
+  def create(conn, %{"url" => url, "secret" => secret})
+      when is_binary(url) and is_binary(secret) do
+    case Extensions.register_url(conn.assigns.scope, url, secret) do
+      {:ok, v, new} ->
+        json(conn, %{version: version(v), new_permissions: lines(new)})
+
+      {:error, :url_workers_disabled} ->
+        Errors.send_error(
+          conn,
+          403,
+          "disabled",
+          "this install doesn't allow workers registered by URL"
+        )
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(conn, 403, "forbidden", "only an owner can register an extension")
+
+      {:error, message} when is_binary(message) ->
+        Errors.send_error(conn, 422, "invalid", message)
+    end
+  end
+
+  def create(conn, _params),
+    do: Errors.send_error(conn, 400, "invalid", "url and secret are required")
+
+  def approve(conn, %{"id" => id}), do: decide(conn, id, &Extensions.approve/2)
+  def decline(conn, %{"id" => id}), do: decide(conn, id, &Extensions.decline/2)
+
+  defp decide(conn, id, fun) do
+    case fun.(conn.assigns.scope, id) do
+      {:ok, v} ->
+        json(conn, %{version: version(v)})
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no version #{id}")
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(conn, 403, "forbidden", "only an owner, in person, can decide")
+
+      {:error, {:not_pending, s}} ->
+        Errors.send_error(conn, 409, "conflict", "the version is #{s}, not pending")
+    end
+  end
+
+  def pause(conn, %{"name" => name}), do: toggle(conn, Extensions.pause(conn.assigns.scope, name))
+
+  def resume(conn, %{"name" => name}),
+    do: toggle(conn, Extensions.resume(conn.assigns.scope, name))
+
+  defp toggle(conn, {:ok, e}),
+    do: json(conn, %{extension: summary(e, Extensions.active_version(e))})
+
+  defp toggle(conn, {:error, :not_found}),
+    do: Errors.send_error(conn, 404, "not_found", "no such extension")
+
+  def actors(conn, %{"name" => name} = params) do
+    case Extensions.get(conn.assigns.scope, name) do
+      nil ->
+        Errors.send_error(conn, 404, "not_found", "no extension #{name}")
+
+      e ->
+        json(conn, %{
+          actors:
+            Enum.map(
+              Extensions.actors(e, %{status: params["status"], type: params["type"]}),
+              &actor/1
+            )
+        })
+    end
+  end
+
+  def actor_show(conn, %{"id" => id}) do
+    case Ecto.UUID.cast(id)
+         |> then(fn
+           {:ok, id} -> Repo.get(Actor, id)
+           _ -> nil
+         end) do
+      nil ->
+        Errors.send_error(conn, 404, "not_found", "no actor #{id}")
+
+      a ->
+        json(conn, %{
+          actor: Map.put(actor(a), :state, a.state),
+          deliveries: Enum.map(Extensions.deliveries(a), &delivery/1)
+        })
+    end
+  end
+
+  def unpark(conn, %{"id" => id} = params) do
+    case Extensions.unpark(conn.assigns.scope, id, skip: params["skip"] in [true, "true"]) do
+      {:ok, a} ->
+        json(conn, %{actor: actor(a)})
+
+      {:error, :not_parked} ->
+        Errors.send_error(conn, 409, "conflict", "the actor isn't parked")
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no actor #{id}")
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(conn, 403, "forbidden", "only an owner can unpark")
+    end
+  end
+
+  def event_types(conn, _params),
+    do:
+      json(conn, %{types: Catalog.types(conn.assigns.scope.org.id, conn.assigns.scope.principal)})
+
+  def event_samples(conn, %{"source" => source, "type" => type} = params) do
+    org = conn.assigns.scope.org.id
+    p = conn.assigns.scope.principal
+
+    json(conn, %{
+      samples:
+        Catalog.samples(org, p, source, type,
+          action: params["action"],
+          limit: int(params["limit"])
+        ),
+      shape:
+        Catalog.shape(org, p, source, type)
+        |> Enum.map(fn {path, kind} -> %{path: path, type: kind} end)
+    })
+  end
+
+  def event_samples(conn, _),
+    do: Errors.send_error(conn, 400, "invalid", "source and type are required")
+
+  defp int(nil), do: nil
+  defp int(s) when is_binary(s), do: String.to_integer(s)
+  defp int(n), do: n
+
+  defp summary(e, v) do
+    %{
+      name: e.name,
+      status: e.status,
+      paused_reason: e.paused_reason,
+      version: v && v.digest,
+      sdk: v && v.manifest["sdk"],
+      permissions: v && lines(Manifest.describe(v.permissions)),
+      subscriptions:
+        v &&
+          for(
+            a <- v.manifest["actors"],
+            s <- a["subscriptions"],
+            do: %{
+              actor: a["type"],
+              id: s["id"],
+              source: s["source"],
+              type: s["type"],
+              actions: s["actions"],
+              start: s["start"]
+            }
+          ),
+      tools: v && Enum.map(v.manifest["tools"], & &1["name"]),
+      schedules: v && Enum.map(v.manifest["schedules"], &%{id: &1["id"], cron: &1["cron"]}),
+      connectors: v && Enum.map(v.manifest["connectors"], & &1["name"])
+    }
+  end
+
+  defp version(%Version{} = v),
+    do: %{
+      id: v.id,
+      digest: v.digest,
+      status: v.status,
+      origin: v.origin,
+      permissions: lines(Manifest.describe(v.permissions)),
+      approved_at: v.approved_at,
+      inserted_at: v.inserted_at
+    }
+
+  defp lines(pairs), do: Enum.map(pairs, fn {area, detail} -> %{area: area, detail: detail} end)
+
+  defp actor(a),
+    do: %{
+      id: a.id,
+      type: a.type,
+      key: a.key,
+      status: a.status,
+      parked_reason: a.parked_reason,
+      updated_at: a.updated_at
+    }
+
+  defp delivery(%Delivery{} = d),
+    do: %{
+      id: d.id,
+      kind: d.kind,
+      subscription: d.subscription,
+      wait: d.wait,
+      timer: d.timer,
+      status: d.status,
+      attempts: d.attempts,
+      last_error: d.last_error,
+      event_id: d.event_id,
+      summary: d.summary,
+      calls: Journal.calls(d.id),
+      inserted_at: d.inserted_at,
+      finished_at: d.finished_at
+    }
+end

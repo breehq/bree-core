@@ -24,7 +24,9 @@ defmodule Bree.Extensions.Interactions do
       ) do
     Repo.with_org(connection.org_id, fn ->
       with {:ok, id} <- Ecto.UUID.cast(intent_id),
-           %Intent{} = intent <- Repo.get(Intent, id) do
+           %Intent{} = intent <- Repo.get(Intent, id),
+           %Bree.Extensions.Actor{status: status} when status != "done" <-
+             Repo.get(Bree.Extensions.Actor, intent.actor_id) do
         slack_user = get_in(payload, ["user", "id"])
 
         person =
@@ -82,7 +84,7 @@ defmodule Bree.Extensions.Interactions do
 
         :ok
       else
-        _ -> Logger.info("a click on an extension button that's gone; ignored")
+        _ -> Logger.info("a click on an extension button whose actor is gone; ignored")
       end
     end)
   end
