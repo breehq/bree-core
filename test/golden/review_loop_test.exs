@@ -136,7 +136,9 @@ defmodule Bree.Golden.ReviewLoopTest do
 
     # The reviewer finished without answering: the actor is told, and asks a person.
     {text, [{"Take a look", action_id, "take-a-look"}]} =
-      eventually(fn -> Enum.find(slack_buttons(), fn {_t, buttons} -> buttons != [] end) end)
+      eventually(fn ->
+        Enum.find(slack_buttons("C0123456789"), fn {_t, buttons} -> buttons != [] end)
+      end)
 
     assert text =~ "acme/api#7"
     assert text =~ "the review agent failed"

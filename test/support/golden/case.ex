@@ -77,7 +77,8 @@ defmodule Bree.GoldenCase do
       {Bree.Extensions.Worker, [req_options: []]},
       {Bree.Extensions.Actions.HTTP,
        [upstreams: %{"api.linear.app" => linear, "deploy.acme.test" => deploy}]},
-      {Bree.Extensions.Deliveries, [backoff_ms: fn _ -> 200 end]}
+      {Bree.Extensions.Deliveries, [backoff_ms: fn _ -> 200 end]},
+      {Bree.Tools, Config.Reader.read!("config/config.exs", env: :prod)[:bree][Bree.Tools]}
     ]
 
     for {k, v} <- shared, do: Application.put_env(:bree, k, v)
@@ -169,7 +170,8 @@ defmodule Bree.GoldenCase do
       Bree.Extensions,
       Bree.Extensions.Worker,
       Bree.Extensions.Actions.HTTP,
-      Bree.Extensions.Deliveries
+      Bree.Extensions.Deliveries,
+      Bree.Tools
     ]
 
   defp add_repository(org, api, path, external_id) do
@@ -393,9 +395,12 @@ defmodule Bree.GoldenCase do
   @doc "Slack posts (`chat.postMessage`) so far, with their text."
   def slack_posts, do: Bree.TestSlack.calls("chat.postMessage")
 
-  @doc "Slack posts whose blocks carry buttons, as `{text, [{label, action_id}]}`."
-  def slack_buttons do
-    for post <- slack_posts(), blocks = post["blocks"], blocks != nil do
+  @doc "Slack posts in `channel` whose blocks carry buttons, as `{text, [{label, action_id, value}]}`."
+  def slack_buttons(channel) do
+    for post <- slack_posts(),
+        post["channel"] == channel,
+        blocks = post["blocks"],
+        blocks != nil do
       blocks = Jason.decode!(blocks)
 
       buttons =

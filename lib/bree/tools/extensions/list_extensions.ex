@@ -1,0 +1,54 @@
+defmodule Bree.Tools.Extensions.ListExtensions do
+  @moduledoc "The organization's installed extensions and what each does (ADR 0030)."
+  @behaviour Bree.Tools.Tool
+
+  alias Bree.Extensions
+  alias Bree.Extensions.Manifest
+
+  @impl true
+  def name, do: "list_extensions"
+
+  @impl true
+  def description,
+    do:
+      "Lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, and how many of its actors are parked."
+
+  @impl true
+  def input_schema, do: %{"type" => "object", "properties" => %{}}
+
+  @impl true
+  def agents, do: [:front, :task]
+
+  @impl true
+  def call(ctx, _args) do
+    scope = %Bree.Scope{org: ctx.org, principal: ctx.principal}
+
+    {:ok,
+     %{
+       "extensions" =>
+         for %{extension: e, version: v} <- Extensions.list(scope) do
+           %{
+             "name" => e.name,
+             "status" => e.status,
+             "paused_reason" => e.paused_reason,
+             "subscriptions" =>
+               v &&
+                 for(
+                   a <- v.manifest["actors"],
+                   s <- a["subscriptions"],
+                   do:
+                     "#{a["type"]}: #{s["source"]}/#{s["type"]}#{actions(s["actions"])}#{if s["start"], do: " (starts)", else: ""}"
+                 ),
+             "tools" => v && Enum.map(v.manifest["tools"], & &1["name"]),
+             "schedules" => v && Enum.map(v.manifest["schedules"], &"#{&1["id"]}: #{&1["cron"]}"),
+             "permissions" =>
+               v && Enum.map(Manifest.describe(v.permissions), fn {a, d} -> "#{a}: #{d}" end),
+             "parked_actors" => length(Extensions.actors(e, %{status: "parked"}))
+           }
+         end
+     }}
+  end
+
+  defp actions(nil), do: ""
+  defp actions(list), do: "." <> Enum.join(list, "|")
+end
