@@ -29,16 +29,24 @@ defmodule Bree.Extensions do
 
   @doc """
   Registers the worker at `url` as a new version of the extension it says it
-  is, for an owner. It's described, its manifest validated, and the version
+  is, for an owner. `secret` is what the worker was started with to verify
+  the core's signatures. It's described, its manifest validated, and the version
   left pending approval. Returns `{:ok, version, new_permissions}`, where
   `new_permissions` is what an owner must approve beyond the active version.
   Registering the same worker with the same manifest again returns the same
   version.
   """
-  def register_url(%Scope{principal: %{role: "owner"}} = scope, url) when is_binary(url) do
+  def register_url(scope, url, secret)
+
+  def register_url(%Scope{principal: %{role: "owner"}} = scope, url, secret)
+      when is_binary(url) and is_binary(secret) do
     with :ok <- if(url_workers?(), do: :ok, else: {:error, :url_workers_disabled}),
          :ok <- valid_url(url),
-         secret = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false),
+         :ok <-
+           if(byte_size(secret) >= 32,
+             do: :ok,
+             else: {:error, "the worker's secret must be at least 32 bytes"}
+           ),
          {:ok, raw} <- Worker.describe(url, secret),
          {:ok, manifest} <- Manifest.parse(raw) do
       digest = "url:" <> sha256(url <> "\n" <> canonical(manifest))
@@ -46,7 +54,10 @@ defmodule Bree.Extensions do
     end
   end
 
-  def register_url(_scope, _url), do: {:error, :not_an_owner}
+  def register_url(_scope, _url, _secret), do: {:error, :not_an_owner}
+
+  @doc "A new secret for a worker to verify the core's signatures with."
+  def new_worker_secret, do: :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
 
   defp valid_url(url) do
     case URI.parse(url) do
