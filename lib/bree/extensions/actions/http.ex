@@ -18,9 +18,22 @@ defmodule Bree.Extensions.Actions.HTTP do
            check(method in @methods, "invalid", "method is one of #{Enum.join(@methods, ", ")}"),
          {:ok, uri} <- url(args["url"]),
          {:ok, injected, secret_value} <- secret(ctx, args["secret"], uri),
-         :ok <- public_address(uri),
+         {:ok, target} <- target(uri),
          {:ok, headers} <- headers(args["headers"]) do
-      send_request(ctx, method, uri, headers ++ injected, args, secret_value)
+      send_request(ctx, method, target, headers ++ injected, args, secret_value)
+    end
+  end
+
+  # Where the request goes: the URL's host, which must be public, unless the
+  # operator maps the host to another address (tests reach their fakes so).
+  defp target(%URI{host: host} = uri) do
+    case (Application.get_env(:bree, __MODULE__, [])[:upstreams] || %{})[host] do
+      nil ->
+        with :ok <- public_address(uri), do: {:ok, uri}
+
+      base ->
+        upstream = URI.parse(base)
+        {:ok, %{uri | scheme: upstream.scheme, host: upstream.host, port: upstream.port}}
     end
   end
 
