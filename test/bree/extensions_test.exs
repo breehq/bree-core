@@ -1,0 +1,508 @@
+defmodule Bree.ExtensionsTest do
+  use Bree.DataCase, async: false
+
+  import Bree.TestExtensions
+  alias Bree.{Events, Extensions, Repo, Scope}
+
+  alias Bree.Extensions.{
+    Actor,
+    Conditions,
+    Deliveries,
+    Delivery,
+    Journal,
+    Manifest,
+    Router,
+    Timers,
+    Wait
+  }
+
+  setup do
+    {:ok, org} =
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+
+    {ada_user, ada} = Bree.Fixtures.member!(org, "ada", "owner")
+    {_, _bob} = Bree.Fixtures.member!(org, "bob")
+    Repo.put_org(org.id)
+    repo = Bree.Fixtures.github!(org, ada)
+    Bree.Fixtures.link_github!(ada_user, "ada")
+    on_exit(fn -> Bree.Clock.reset() end)
+    %{org: org, ada: ada, repo: repo, scope: Scope.new(org, ada)}
+  end
+
+  defp install(ctx, manifest \\ manifest(), handler \\ fn _ -> %{} end) do
+    worker(manifest, handler)
+
+    {:ok, version, _new} =
+      Extensions.register_url(ctx.scope, "http://worker.test", Extensions.new_worker_secret())
+
+    {:ok, version} = Extensions.approve(ctx.scope, version.id)
+    version
+  end
+
+  defp github(ctx, event, payload, delivery \\ nil) do
+    connection = Repo.get!(Bree.Git.Repository, ctx.repo.id).connection_id
+    {:ok, e} = Events.GitHub.record(connection, delivery || UUIDv7.generate(), event, payload)
+    e
+  end
+
+  defp route_and_run(ctx) do
+    Router.route(ctx.org.id)
+
+    for a <- Repo.all(Actor), a.status == "active", do: Deliveries.run(ctx.org.id, a.id)
+
+    :ok
+  end
+
+  defp actor(key), do: Repo.one(from a in Actor, where: a.key == ^key)
+
+  describe "conditions and keys" do
+    test "match payload and envelope paths, arrays and every operator" do
+      event = %{
+        "source" => "github",
+        "causation" => %{"extension" => "other", "principal" => %{"member" => true}},
+        "payload" => %{
+          "action" => "opened",
+          "pull_request" => %{"draft" => false, "labels" => [%{"name" => "bree"}], "number" => 4},
+          "ref" => "refs/heads/main",
+          "check_suite" => %{"pull_requests" => [%{"number" => 1}, %{"number" => 2}]}
+        }
+      }
+
+      assert Conditions.met?(%{"pull_request.draft" => false}, event)
+      assert Conditions.met?(%{"pull_request.labels[].name" => %{"contains" => "bree"}}, event)
+      assert Conditions.met?(%{"pull_request.labels[].name" => "bree"}, event)
+      refute Conditions.met?(%{"pull_request.labels[].name" => "nope"}, event)
+      assert Conditions.met?(%{"action" => %{"in" => ["opened", "reopened"]}}, event)
+      assert Conditions.met?(%{"ref" => %{"prefix" => "refs/heads/"}}, event)
+      assert Conditions.met?(%{"missing" => %{"exists" => false}}, event)
+      assert Conditions.met?(%{"$causation.extension" => %{"not" => "$self"}}, event, "mine")
+      refute Conditions.met?(%{"$causation.extension" => %{"not" => "$self"}}, event, "other")
+      assert Conditions.met?(%{"$causation.principal.member" => true}, event)
+
+      assert Conditions.keys("pr:{check_suite.pull_requests[].number}", event) == ["pr:1", "pr:2"]
+      assert Conditions.keys("pr:{pull_request.number}", event) == ["pr:4"]
+      assert Conditions.keys("pr:{nothing.here}", event) == []
+    end
+
+    test "refuse anything but the documented operators" do
+      assert {:error, _} = Conditions.validate(%{"a" => %{"regex" => "x"}})
+      assert {:error, _} = Conditions.validate(%{"a" => %{"in" => [], "not" => 1}})
+      assert :ok = Conditions.validate(%{"a.b[].c" => %{"not" => %{"in" => [1, 2]}}})
+      assert {:error, _} = Conditions.validate_key("no-path")
+    end
+  end
+
+  describe "manifests" do
+    test "are validated, and permissions described in the core's own words" do
+      assert {:ok, m} = Manifest.parse(manifest())
+      assert {"github", "write pull_requests"} in Manifest.describe(m["permissions"])
+      assert {"repositories", "acme/api"} in Manifest.describe(m["permissions"])
+
+      assert {:error, msg} = Manifest.parse(manifest(%{"name" => "Bad Name"}))
+      assert msg =~ "name"
+
+      assert {:error, msg} =
+               Manifest.parse(
+                 manifest(%{"permissions" => %{"github" => %{"contents" => "write"}}})
+               )
+
+      assert msg =~ "contents"
+    end
+
+    test "say what a version needs beyond what was approved" do
+      {:ok, a} = Manifest.permissions(%{"repositories" => ["acme/api"]})
+
+      {:ok, b} =
+        Manifest.permissions(%{
+          "repositories" => ["acme/api"],
+          "slack" => %{"post" => ["C0123456"]}
+        })
+
+      assert Manifest.new_permissions(b, a) == [{"slack", "post in C0123456"}]
+      assert Manifest.new_permissions(a, b) == []
+    end
+  end
+
+  describe "registration" do
+    test "is for owners, and a version goes live only once approved", ctx do
+      worker(manifest(), fn _ -> %{} end)
+      {_, bob} = {nil, Repo.get_by!(Bree.Accounts.Principal, handle: "bob")}
+
+      assert {:error, :not_an_owner} =
+               Extensions.register_url(
+                 Scope.new(ctx.org, bob),
+                 "http://w.test",
+                 Extensions.new_worker_secret()
+               )
+
+      {:ok, version, new} =
+        Extensions.register_url(ctx.scope, "http://worker.test", Extensions.new_worker_secret())
+
+      assert version.status == "pending"
+      assert {"github", "write pull_requests"} in new
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      assert Repo.all(Delivery) == []
+
+      {:ok, _} = Extensions.approve(ctx.scope, version.id)
+      github(ctx, "pull_request", pull_request("opened", 2))
+      Router.route(ctx.org.id)
+      assert [%Delivery{subscription: "opened"}] = Repo.all(Delivery)
+    end
+  end
+
+  describe "delivery" do
+    test "a starter creates an actor, which keeps its state and gets continuations in order",
+         ctx do
+      install(ctx, manifest(), fn body ->
+        state = body["actor"]["state"] || %{"seen" => []}
+        %{"state" => %{"seen" => state["seen"] ++ [body["delivery"]["subscription"]]}}
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 7))
+      github(ctx, "pull_request_review", pull_request("submitted", 7))
+      github(ctx, "pull_request_review", pull_request("submitted", 8))
+      route_and_run(ctx)
+
+      a = actor("pr:555#7")
+      assert a.created
+      assert a.state == %{"seen" => ["opened", "review"]}
+      assert actor("pr:555#8") == nil
+
+      assert_received {:handled,
+                       %{"actor" => %{"new" => true}, "event" => %{"seq" => _, "payload" => _}}}
+    end
+
+    test "events from non-members don't start actors; members' and Bree's do", ctx do
+      install(ctx)
+      github(ctx, "pull_request", pull_request("opened", 1, sender: "stranger"))
+      github(ctx, "pull_request", pull_request("opened", 2, sender: "ada"))
+      route_and_run(ctx)
+      assert actor("pr:555#1") == nil
+      assert actor("pr:555#2")
+    end
+
+    test "events about repositories an extension wasn't granted don't reach it", ctx do
+      install(ctx, manifest(%{"permissions" => %{"repositories" => ["acme/other"]}}))
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      assert Repo.all(Delivery) == []
+    end
+
+    test "a declined new actor isn't created", ctx do
+      install(ctx, manifest(), fn _ -> %{"decline" => true} end)
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      assert Repo.all(Actor) == []
+    end
+
+    test "done frees the actor's keys: a later starter makes a new actor", ctx do
+      install(ctx, manifest(), fn _ -> %{"done" => true} end)
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      first = Repo.one!(Actor)
+      assert first.status == "done"
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      assert [_, _] = Repo.all(Actor)
+    end
+
+    test "a result arriving after the lease moved on is discarded", ctx do
+      install(ctx, manifest(), fn body ->
+        Repo.update_all(from(a in Actor, where: a.id == ^body["actor"]["id"]),
+          inc: [lease_attempt: 1]
+        )
+
+        %{"state" => %{"late" => true}}
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      a = actor("pr:555#1")
+      refute a.state
+      assert Repo.one!(Delivery).status == "pending"
+    end
+
+    test "failing deliveries are retried, then park the actor until an owner acts", ctx do
+      Application.put_env(
+        :bree,
+        Bree.Extensions.Deliveries,
+        Keyword.put(Application.get_env(:bree, Bree.Extensions.Deliveries), :max_attempts, 3)
+      )
+
+      on_exit(fn ->
+        Application.put_env(
+          :bree,
+          Bree.Extensions.Deliveries,
+          Keyword.delete(Application.get_env(:bree, Bree.Extensions.Deliveries), :max_attempts)
+        )
+      end)
+
+      install(ctx, manifest(), fn body ->
+        if body["delivery"]["subscription"] == "opened",
+          do: {:status, 500, "boom"},
+          else: %{"state" => %{"reviewed" => true}}
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      a = Repo.one!(Actor)
+      for _ <- 1..3, do: Deliveries.run(ctx.org.id, a.id)
+      a = Repo.get!(Actor, a.id)
+      assert a.status == "parked"
+      assert a.parked_reason =~ "boom"
+
+      github(ctx, "pull_request_review", pull_request("submitted", 1))
+      Router.route(ctx.org.id)
+      Deliveries.run(ctx.org.id, a.id)
+      assert Repo.aggregate(from(d in Delivery, where: d.status == "pending"), :count) == 2
+
+      {:ok, _} = Extensions.unpark(ctx.scope, a.id, skip: true)
+      Deliveries.run(ctx.org.id, a.id)
+      a = Repo.get!(Actor, a.id)
+      assert a.status == "active"
+      assert a.state == %{"reviewed" => true}
+    end
+  end
+
+  describe "waits and timers" do
+    test "a wait is met by a later event, including one that arrived while its handler ran",
+         ctx do
+      install(ctx, manifest(), fn body ->
+        case body["delivery"] do
+          %{"kind" => "event", "subscription" => "opened"} ->
+            # An event the wait is for arrives before the handler answers.
+            github(ctx, "check_suite", %{
+              "action" => "completed",
+              "check_suite" => %{"head_sha" => "abc", "conclusion" => "success"},
+              "repository" => %{"id" => 555},
+              "sender" => %{"login" => "ada", "type" => "User"}
+            })
+
+            Router.route(ctx.org.id)
+
+            %{
+              "state" => %{"step" => "waiting"},
+              "waits" => [
+                %{
+                  "name" => "ci",
+                  "source" => "github",
+                  "type" => "check_suite",
+                  "actions" => ["completed"],
+                  "match" => %{"check_suite.head_sha" => "abc"},
+                  "deadline" => "2099-01-01T00:00:00Z"
+                }
+              ]
+            }
+
+          %{"kind" => "wait", "wait" => "ci"} ->
+            %{
+              "state" => %{
+                "step" => "ci passed: " <> body["event"]["payload"]["check_suite"]["conclusion"]
+              }
+            }
+        end
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+
+      assert actor("pr:555#1").state == %{"step" => "ci passed: success"}
+      assert Repo.all(Wait) == []
+      assert Repo.all(Bree.Extensions.Timer) == []
+    end
+
+    test "a wait whose deadline passes first expires, exactly once", ctx do
+      install(ctx, manifest(), fn body ->
+        case body["delivery"]["kind"] do
+          "event" ->
+            at = DateTime.add(Bree.Clock.now(), 3600) |> DateTime.to_iso8601()
+
+            %{
+              "waits" => [
+                %{
+                  "name" => "ci",
+                  "source" => "github",
+                  "type" => "check_suite",
+                  "match" => %{"check_suite.head_sha" => "zzz"},
+                  "deadline" => at
+                }
+              ]
+            }
+
+          "wait_expired" ->
+            %{"state" => %{"expired" => body["event"]["payload"]["wait"]}}
+        end
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      assert [%Wait{}] = Repo.all(Wait)
+
+      assert Timers.fire_due(ctx.org.id) == 0
+      Bree.Clock.advance(3_601_000)
+      assert Timers.fire_due(ctx.org.id) == 1
+      route_and_run(ctx)
+      assert actor("pr:555#1").state == %{"expired" => "ci"}
+
+      github(ctx, "check_suite", %{
+        "action" => "completed",
+        "check_suite" => %{"head_sha" => "zzz"},
+        "repository" => %{"id" => 555}
+      })
+
+      route_and_run(ctx)
+      assert Repo.aggregate(Delivery, :count) == 2
+    end
+
+    test "timers fire when their time comes, and can be replaced", ctx do
+      install(ctx, manifest(), fn body ->
+        case body["delivery"]["kind"] do
+          "event" ->
+            at = DateTime.add(Bree.Clock.now(), 60) |> DateTime.to_iso8601()
+            %{"timers" => [%{"name" => "nudge", "at" => at}]}
+
+          "timer" ->
+            %{"state" => %{"nudged" => body["delivery"]["timer"]}}
+        end
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      Bree.Clock.advance(61_000)
+      assert Timers.fire_due(ctx.org.id) == 1
+      route_and_run(ctx)
+      assert actor("pr:555#1").state == %{"nudged" => "nudge"}
+    end
+  end
+
+  describe "actions" do
+    test "an effect is journaled: a retried handler gets the recorded answer and doesn't act twice",
+         ctx do
+      manifest =
+        manifest(%{
+          "actors" => [
+            hd(manifest()["actors"]),
+            %{"type" => "audit", "subscriptions" => []}
+          ]
+        })
+
+      attempts = :counters.new(1, [])
+
+      install(ctx, manifest, fn body ->
+        case body["actor"]["type"] do
+          "pull_request" ->
+            :counters.add(attempts, 1, 1)
+
+            {:ok, _} =
+              act(
+                body,
+                "actors.emit",
+                %{"type" => "audit", "key" => "log", "create" => true, "payload" => %{"pr" => 1}},
+                1
+              )
+
+            if :counters.get(attempts, 1) == 1,
+              do: {:status, 500, "crash after the effect"},
+              else: %{}
+
+          "audit" ->
+            %{"state" => %{"got" => body["event"]["payload"]["payload"]}}
+        end
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      pr = actor("pr:555#1")
+      Deliveries.run(ctx.org.id, pr.id)
+      Deliveries.run(ctx.org.id, pr.id)
+      audit = actor("log")
+      Deliveries.run(ctx.org.id, audit.id)
+
+      assert :counters.get(attempts, 1) == 2
+      assert Repo.aggregate(from(d in Delivery, where: d.kind == "emitted"), :count) == 1
+      assert actor("log").state == %{"got" => %{"pr" => 1}}
+      [call] = Journal.calls(Repo.one!(from d in Delivery, where: d.actor_id == ^pr.id).id)
+      assert call.action == "actors.emit" and call.status == "done"
+    end
+
+    test "a different call at a journaled position is refused as nondeterministic", ctx do
+      attempts = :counters.new(1, [])
+
+      install(
+        ctx,
+        manifest(%{
+          "actors" => [hd(manifest()["actors"]), %{"type" => "audit", "subscriptions" => []}]
+        }),
+        fn body ->
+          if body["actor"]["type"] == "pull_request" do
+            :counters.add(attempts, 1, 1)
+            n = :counters.get(attempts, 1)
+
+            result =
+              act(
+                body,
+                "actors.emit",
+                %{"type" => "audit", "key" => "k#{n}", "create" => true},
+                1
+              )
+
+            send(self(), {:result, n, result})
+            if n == 1, do: {:status, 500, "crash"}, else: %{}
+          else
+            %{}
+          end
+        end
+      )
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      pr = actor("pr:555#1")
+      Deliveries.run(ctx.org.id, pr.id)
+      Deliveries.run(ctx.org.id, pr.id)
+      assert_received {:result, 2, {:error, "nondeterministic", _}}
+    end
+
+    test "a stale token is refused", ctx do
+      install(ctx, manifest(), fn body ->
+        send(self(), {:token, body["delivery"]["token"]})
+        %{}
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      assert_received {:token, token}
+      assert {:error, :stale} = Bree.Extensions.Actions.authenticate(token)
+    end
+
+    test "keys.claim adds a key, catches up on routed events, and refuses another actor's key",
+         ctx do
+      install(ctx, manifest(), fn body ->
+        case {body["actor"]["key"], body["delivery"]["subscription"]} do
+          {"pr:555#1", "opened"} ->
+            # PR 2's review was routed before this claim: it's still delivered.
+            github(ctx, "pull_request_review", pull_request("submitted", 2))
+            Router.route(ctx.org.id)
+            {:ok, _} = act(body, "keys.claim", %{"key" => "pr:555#2"}, 1)
+            assert {:error, "conflict", _} = act(body, "keys.claim", %{"key" => "pr:555#3"}, 2)
+            %{"state" => %{"keys" => 2}}
+
+          {"pr:555#1", "review"} ->
+            %{"state" => %{"reviewed_via_claim" => body["event"]["payload"]["number"]}}
+
+          {"pr:555#3", _} ->
+            %{}
+        end
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 3))
+      route_and_run(ctx)
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      route_and_run(ctx)
+      assert actor("pr:555#1").state == %{"reviewed_via_claim" => 2}
+    end
+  end
+end

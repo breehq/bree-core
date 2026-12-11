@@ -90,3 +90,7 @@ config :bree, Bree.Slack.API, req_options: [plug: {Req.Test, Bree.Slack.API}]
 config :bree, retry_builds_on_secrets: false
 
 config :bree, Bree.Extensions, url_workers: true, api_url: "http://127.0.0.1:4002/ext/v1"
+
+config :bree, Bree.Extensions.Worker, req_options: [plug: {Req.Test, Bree.Extensions.Worker}]
+
+config :bree, Bree.Extensions.Deliveries, backoff_ms: &Bree.TestExtensions.backoff/1
