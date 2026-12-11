@@ -85,6 +85,8 @@ defmodule Bree.Extensions.Actions.Slack do
     end
   end
 
+  def call(ctx, "slack.handoff", args, _seq), do: Bree.Extensions.SlackRouting.handoff(ctx, args)
+
   def call(_ctx, action, _args, _seq), do: {:error, "invalid", "#{action} isn't an action"}
 
   defp owned?(nil, _ctx), do: false

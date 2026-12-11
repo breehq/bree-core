@@ -13,7 +13,7 @@ defmodule Bree.Extensions.Actions do
   alias Bree.Accounts.Principal
   alias Bree.Extensions.{Actor, Deliveries, Extension, Journal, Router, Version}
 
-  @effects ~w(tasks.start tasks.message tasks.stop tasks.cancel agents.run slack.post slack.update slack.dm
+  @effects ~w(tasks.start tasks.message tasks.stop tasks.cancel agents.run slack.post slack.update slack.dm slack.handoff
     actors.emit keys.claim keys.release activity.publish)
   @reads ~w(tasks.get people.lookup log)
   @http ~w(github.request http.request)
