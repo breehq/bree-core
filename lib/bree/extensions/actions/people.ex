@@ -13,7 +13,7 @@ defmodule Bree.Extensions.Actions.People do
     if ctx.version.permissions["people"]["lookup"] do
       case find(ctx.org_id, args) do
         %Principal{} = p -> {:ok, %{"person" => view(ctx.org_id, p)}}
-        nil -> {:ok, %{"person" => nil}}
+        nil -> {:error, "not_found", "no member matches"}
         {:error, m} -> {:error, "invalid", m}
       end
     else

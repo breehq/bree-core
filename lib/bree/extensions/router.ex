@@ -154,8 +154,10 @@ defmodule Bree.Extensions.Router do
         is_binary(event.connector) and String.starts_with?(event.connector, ext.name <> "/")
 
       event.source == "slack" ->
-        event.channel != nil and
-          (event.channel in perms["slack"]["listen"] or event.channel in perms["slack"]["route"])
+        get_in(event.resources, ["thread", "extension"]) == ext.name or
+          (event.channel != nil and
+             (event.channel in perms["slack"]["listen"] or
+                event.channel in perms["slack"]["route"]))
 
       repo = get_in(event.resources, ["repository", "path"]) ->
         perms["repositories"] == "all" or repo in perms["repositories"]

@@ -54,15 +54,21 @@ defmodule Bree.Slack.Threads do
         :ok
 
       true ->
-        record(connection, event)
+        case Bree.Extensions.SlackRouting.route(connection, event) do
+          :routed -> :ok
+          :default -> record(connection, event)
+        end
     end
   end
 
-  defp record(connection, event) do
+  @doc "Takes a message in as if it mentioned Bree: an extension handed its thread to Bree."
+  def take(%Connection{} = connection, event), do: record(connection, event, true)
+
+  defp record(connection, event, taken \\ false) do
     key = event["thread_ts"] || event["ts"]
     channel = event["channel"]
 
-    if mentions?(event["text"], connection) or direct?(event) do
+    if taken or mentions?(event["text"], connection) or direct?(event) do
       now = DateTime.utc_now()
 
       {count, rows} =
@@ -108,6 +114,8 @@ defmodule Bree.Slack.Threads do
   end
 
   defp deleted(connection, channel, ts) do
+    Bree.Extensions.SlackRouting.deleted(connection, channel, ts)
+
     case Repo.get_by(Message, connection_id: connection.id, channel: channel, ts: ts) do
       %Message{message_id: id} = row when is_binary(id) ->
         Repo.update_all(from(m in ConversationMessage, where: m.id == ^id),
