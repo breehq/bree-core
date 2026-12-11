@@ -603,7 +603,15 @@ defmodule Bree.ExtensionsTest do
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)
       actor = Repo.one!(Actor)
-      act_ctx = %Bree.Extensions.Actions.Context{org_id: ctx.org.id, extension: ext, actor: actor, hops: 0, event_id: nil}
+
+      act_ctx = %Bree.Extensions.Actions.Context{
+        org_id: ctx.org.id,
+        extension: ext,
+        actor: actor,
+        hops: 0,
+        event_id: nil
+      }
+
       parent = self()
 
       results =
