@@ -32,7 +32,9 @@ defmodule Bree.Extensions.Actions do
       :attempt,
       :basis_seq,
       :hops,
-      :event_id
+      :event_id,
+      :delivery,
+      :on_behalf_of
     ]
   end
 
@@ -68,7 +70,8 @@ defmodule Bree.Extensions.Actions do
          attempt: actor.lease_attempt,
          basis_seq: (delivery && delivery.event_seq) || Bree.Events.last_seq(actor.org_id),
          event_id: delivery && delivery.event_id,
-         hops: hops(delivery)
+         hops: hops(delivery),
+         delivery: delivery
        }}
     else
       _ -> {:error, :stale}
@@ -157,6 +160,20 @@ defmodule Bree.Extensions.Actions do
         {:error, "nondeterministic",
          "call #{seq} of this delivery was a different #{action} call in an earlier attempt; handlers must make the same calls in the same order"}
 
+      :none when is_map_key(args, "as") ->
+        case Bree.Extensions.Actions.AsPerson.authorize(ctx, action, args) do
+          {:ok, person} ->
+            args = Map.drop(args, ["as", "intent"])
+            ctx = %{ctx | on_behalf_of: person}
+
+            if action in @internal,
+              do: internal(ctx, action, args, seq),
+              else: external(ctx, action, args, seq)
+
+          error ->
+            error
+        end
+
       :none when action in @internal ->
         internal(ctx, action, args, seq)
 
@@ -164,6 +181,10 @@ defmodule Bree.Extensions.Actions do
         external(ctx, action, args, seq)
     end
   end
+
+  @doc "Who an effect is attributed to: the person a click authorized it for, else the extension."
+  def attributed(%Context{on_behalf_of: %{id: id}}), do: id
+  def attributed(%Context{principal: p}), do: p.id
 
   defp internal(ctx, action, args, seq) do
     Repo.transact(fn ->

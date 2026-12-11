@@ -14,27 +14,43 @@ defmodule Bree.Events.Tasks do
 
   def emit(%Task{} = task, type, extra \\ %{}) do
     repo = task.repository_id && Repo.get(Repository, task.repository_id)
+    origin = Origins.find(task.org_id, "task", task.id)
 
-    Events.record(task.org_id, %{
-      source: "bree",
-      type: type,
-      action: nil,
-      resources:
-        if(repo,
-          do: %{
-            "repository" => %{"id" => repo.external_id, "path" => repo.path, "bree_id" => repo.id}
-          },
-          else: %{}
-        ),
-      causation: causation(task),
-      payload: Map.merge(%{"task" => Bree.Extensions.Actions.Tasks.view(task)}, extra)
-    })
+    {:ok, event} =
+      Events.record(task.org_id, %{
+        source: "bree",
+        type: type,
+        action: nil,
+        resources:
+          if(repo,
+            do: %{
+              "repository" => %{
+                "id" => repo.external_id,
+                "path" => repo.path,
+                "bree_id" => repo.id
+              }
+            },
+            else: %{}
+          ),
+        causation: causation(task, origin),
+        payload: Map.merge(Bree.Extensions.Actions.Tasks.view(task), extra)
+      })
+
+    # The actor that started the task hears how it goes directly.
+    if origin do
+      Bree.Extensions.Router.insert_delivery(
+        %{id: origin.actor_id, org_id: task.org_id, extension_id: origin.extension_id},
+        %{kind: "task", dedupe: "task:#{event.id}", event_id: event.id, event_seq: event.seq}
+      )
+
+      Bree.Extensions.Deliveries.wake_id(task.org_id, origin.actor_id)
+    end
 
     :ok
   end
 
-  defp causation(%Task{} = task) do
-    case Origins.find(task.org_id, "task", task.id) do
+  defp causation(%Task{} = task, origin) do
+    case origin do
       %{} = origin ->
         %{
           "principal" => %{

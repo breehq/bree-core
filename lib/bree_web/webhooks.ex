@@ -46,6 +46,28 @@ defmodule BreeWeb.Webhooks do
     end)
   end
 
+  # Extensions' inbound connectors (ADR 0030).
+  post "/hooks/:org/:extension/:name" do
+    case read(conn, 5_000_000) do
+      {:ok, body, conn} ->
+        case Bree.Extensions.Connectors.receive(org, extension, name, conn.req_headers, body) do
+          :ok -> send_resp(conn, 202, "")
+          :duplicate -> send_resp(conn, 200, "")
+          {:error, :not_found} -> conn |> closing() |> send_resp(404, "")
+          {:error, :too_large} -> refuse(conn, 413, :too_large)
+          {:error, :rate_limited} -> refuse(conn, 429, :rate_limited)
+          {:error, :malformed} -> send_resp(conn, 400, "")
+          {:error, reason} -> refuse(conn, 401, reason)
+        end
+
+      {:error, :too_large, conn} ->
+        refuse(conn, 413, :too_large)
+
+      {:error, :malformed} ->
+        conn |> closing() |> send_resp(400, "")
+    end
+  end
+
   post "/webhooks/:provider" do
     with {:ok, provider} <- known(provider),
          {:ok, body, conn} <- read(conn, @max_body) do

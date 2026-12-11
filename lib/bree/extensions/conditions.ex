@@ -59,6 +59,8 @@ defmodule Bree.Extensions.Conditions do
   defp scalar?(v), do: is_binary(v) or is_number(v) or is_boolean(v) or is_nil(v)
 
   @doc "Validates a path."
+  def validate_path("$" <> path) when byte_size(path) in 1..299, do: validate_path(path)
+
   def validate_path(path) when is_binary(path) and byte_size(path) in 1..300 do
     segments = segments(path)
 

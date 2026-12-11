@@ -161,7 +161,7 @@ defmodule Bree.Extensions.Actions.HTTP do
           true ->
             if method != "GET" do
               Bree.Audit.record!(ctx.org_id, "extension.http",
-                principal_id: ctx.principal.id,
+                principal_id: Bree.Extensions.Actions.attributed(ctx),
                 subject: ctx.actor,
                 outcome: if(status in 200..299, do: "ok", else: "error"),
                 data: %{

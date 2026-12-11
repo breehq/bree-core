@@ -280,7 +280,8 @@ defmodule Bree.Extensions.Deliveries do
     )
   end
 
-  defp event_for(%Delivery{kind: kind, event_id: id}, _actor) when kind in ["event", "wait"] do
+  defp event_for(%Delivery{kind: kind, event_id: id}, _actor)
+       when kind in ["event", "wait", "task"] do
     case Repo.get(Event, id) do
       %Event{} = e -> {:ok, Events.to_protocol(e)}
       nil -> {:error, "the event #{id} is no longer kept"}
@@ -294,7 +295,7 @@ defmodule Bree.Extensions.Deliveries do
     do: {:ok, Events.synthetic("bree", "wait.expired", %{"wait" => name}, at: at)}
 
   defp event_for(%Delivery{kind: kind, payload: %{"event" => event}}, _)
-       when kind in ["emitted", "schedule", "installed", "agent_run"],
+       when kind in ["emitted", "schedule", "installed", "agent_run", "interaction"],
        do: {:ok, event}
 
   defp event_for(%Delivery{kind: kind}, _), do: {:error, "a #{kind} delivery has no event"}

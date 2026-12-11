@@ -112,7 +112,7 @@ defmodule Bree.Events do
       "source" => e.source,
       "type" => e.type,
       "action" => e.action,
-      "connector" => e.connector,
+      "connector" => e.connector && e.connector |> String.split("/", parts: 2) |> List.last(),
       "received_at" => DateTime.to_iso8601(e.received_at),
       "source_delivery_id" => e.source_delivery_id,
       "resources" => public_resources(e.resources),
