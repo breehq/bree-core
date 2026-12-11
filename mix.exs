@@ -55,6 +55,7 @@ defmodule Bree.MixProject do
       {:protobuf, "~> 0.17.1"},
       {:oban, "~> 2.24"},
       {:dns_cluster, "~> 0.2"},
+      {:tzdata, "~> 1.2"},
       {:mox, "~> 1.2", only: :test}
     ]
   end

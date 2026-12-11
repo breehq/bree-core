@@ -36,6 +36,11 @@ config :bree, Oban,
 
 config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC
 
+# Extensions' schedules run in named time zones (ADR 0030). The database ships
+# with each release; the core never fetches it.
+config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
+config :tzdata, :autoupdate, :disabled
+
 config :bree, Bree.ActorAuth,
   issuer: "https://idp.ate-system.svc",
   audience: "bree-core"

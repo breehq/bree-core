@@ -502,6 +502,8 @@ defmodule Bree.Extensions.Deliveries do
 
   @doc "Sets an actor's timer (or a wait's deadline), replacing one of the same kind and name."
   def put_timer(actor, kind, name, %DateTime{} = at, now) do
+    at = usec(at)
+
     Repo.insert_all(
       Timer,
       [
@@ -637,7 +639,8 @@ defmodule Bree.Extensions.Deliveries do
 
   defp optional_time(_, what), do: {:error, "#{what} isn't an RFC 3339 time"}
 
-  defp usec(%DateTime{microsecond: {us, _}} = dt), do: %{dt | microsecond: {us, 6}}
+  @doc "A time with the microsecond precision the timers' columns take."
+  def usec(%DateTime{microsecond: {us, _}} = dt), do: %{dt | microsecond: {us, 6}}
 
   defp prefix(:ok, _), do: :ok
   defp prefix({:error, m}, what), do: {:error, "#{what}: #{m}"}
