@@ -110,4 +110,6 @@ config :bree, Bree.ActorAuth,
   server_name: "idp.ate-system.svc"
 
 # Workers registered by URL (ADR 0030): development only.
-config :bree, Bree.Extensions, url_workers: true
+config :bree, Bree.Extensions,
+  url_workers: true,
+  api_url: System.get_env("BREE_EXTENSIONS_API_URL", "http://127.0.0.1:4100/ext/v1")
