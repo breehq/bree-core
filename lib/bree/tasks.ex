@@ -104,12 +104,18 @@ defmodule Bree.Tasks do
       front_agent_id: front && front.id
     })
 
-    source = if front, do: "front_agent", else: "human"
+    source =
+      cond do
+        front -> "front_agent"
+        principal.kind == "extension" -> "extension"
+        true -> "human"
+      end
 
     {:ok, _} =
       Agents.send_message(agent!(task), principal, task.intent, source, conversation: origin)
 
     Bree.Slack.Threads.task_changed(task)
+    Bree.Events.Tasks.emit(task, "task.started")
     {:ok, task}
   end
 
@@ -296,6 +302,7 @@ defmodule Bree.Tasks do
       |> Repo.update!()
 
     Bree.Slack.Threads.task_changed(task)
+    Bree.Events.Tasks.emit(task, "task.pull_request_opened", %{"number" => number, "url" => url})
     task
   end
 
@@ -329,16 +336,17 @@ defmodule Bree.Tasks do
   there is any; a suspended agent resumes with its session. The run's outcome
   goes to `conversation_id`, the conversation it was said in, if any.
   """
-  def message(task, principal, body, source, conversation_id \\ nil)
+  def message(task, principal, body, source, conversation_id \\ nil, key \\ nil)
 
-  def message(%Task{status: "cancelled"}, _principal, _body, _source, _conversation_id),
+  def message(%Task{status: "cancelled"}, _principal, _body, _source, _conversation_id, _key),
     do: {:error, :cancelled}
 
-  def message(%Task{} = task, %Principal{} = principal, body, source, conversation_id)
-      when source in ["human", "front_agent"] do
+  def message(%Task{} = task, %Principal{} = principal, body, source, conversation_id, key)
+      when source in ["human", "front_agent", "extension"] do
     with {:ok, message} <-
            Agents.send_message(agent!(task), principal, body, source,
-             conversation: conversation_id
+             conversation: conversation_id,
+             key: key
            ) do
       set_status(task, "working")
       {:ok, message}
@@ -665,7 +673,13 @@ defmodule Bree.Tasks do
 
   defp set_status(task, status, result \\ nil) do
     changes = if result, do: [status: status, result: result], else: [status: status]
+    previous = task.status
     task = task |> Ecto.Changeset.change(changes) |> Repo.update!()
+
+    if (status in ["idle", "failed"] and previous == "working") or
+         (status == "cancelled" and previous != "cancelled"),
+       do: Bree.Events.Tasks.emit(task, "task.ended", %{"status" => status})
+
     Bree.Slack.Threads.task_changed(task)
 
     Bree.Activity.publish(task.org_id, "task.status", %{

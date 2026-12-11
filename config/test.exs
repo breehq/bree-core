@@ -88,3 +88,5 @@ config :bree, Bree.GitProviders.GitHub,
 config :bree, Bree.Slack.API, req_options: [plug: {Req.Test, Bree.Slack.API}]
 
 config :bree, retry_builds_on_secrets: false
+
+config :bree, Bree.Extensions, url_workers: true, api_url: "http://127.0.0.1:4002/ext/v1"

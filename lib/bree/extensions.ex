@@ -1,0 +1,365 @@
+defmodule Bree.Extensions do
+  @moduledoc """
+  Organizations' extensions (ADR 0030): registering a version, approving what
+  it needs, activating it, pausing, and what owners inspect: actors,
+  deliveries and parked actors.
+
+  Approval is by an owner, of an exact version. Nothing here is reachable by
+  an agent's identity: the API routes that call these require a person's
+  token, and no MCP tool calls them.
+  """
+
+  require Logger
+  import Ecto.Query
+  alias Bree.{Audit, Repo, Scope}
+  alias Bree.Accounts.Principal
+
+  alias Bree.Extensions.{
+    Actor,
+    Delivery,
+    Extension,
+    Manifest,
+    Subscription,
+    Version,
+    Worker
+  }
+
+  @doc "Whether workers registered by URL are enabled on this install (development and tests)."
+  def url_workers?, do: Application.get_env(:bree, __MODULE__, [])[:url_workers] == true
+
+  @doc """
+  Registers the worker at `url` as a new version of the extension it says it
+  is, for an owner. It's described, its manifest validated, and the version
+  left pending approval. Returns `{:ok, version, new_permissions}`, where
+  `new_permissions` is what an owner must approve beyond the active version.
+  Registering the same worker with the same manifest again returns the same
+  version.
+  """
+  def register_url(%Scope{principal: %{role: "owner"}} = scope, url) when is_binary(url) do
+    with :ok <- if(url_workers?(), do: :ok, else: {:error, :url_workers_disabled}),
+         :ok <- valid_url(url),
+         secret = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false),
+         {:ok, raw} <- Worker.describe(url, secret),
+         {:ok, manifest} <- Manifest.parse(raw) do
+      digest = "url:" <> sha256(url <> "\n" <> canonical(manifest))
+      store_version(scope, manifest, digest, "url", url, secret)
+    end
+  end
+
+  def register_url(_scope, _url), do: {:error, :not_an_owner}
+
+  defp valid_url(url) do
+    case URI.parse(url) do
+      %URI{scheme: s, host: h} when s in ["http", "https"] and is_binary(h) and h != "" -> :ok
+      _ -> {:error, "#{url} isn't an http(s) URL"}
+    end
+  end
+
+  defp store_version(%Scope{org: org, principal: owner}, manifest, digest, origin, url, secret) do
+    Repo.transact(fn ->
+      extension = ensure_extension(org.id, manifest["name"])
+      active = active_version(extension)
+
+      version =
+        case Repo.get_by(Version, extension_id: extension.id, digest: digest) do
+          nil ->
+            id = UUIDv7.generate()
+
+            Repo.insert!(%Version{
+              id: id,
+              org_id: org.id,
+              extension_id: extension.id,
+              digest: digest,
+              origin: origin,
+              worker_url: url,
+              worker_secret:
+                secret && Bree.Secrets.seal(org.id, "extension_worker:" <> id, secret),
+              manifest: manifest,
+              permissions: manifest["permissions"],
+              status: "pending",
+              registered_by_id: owner.id
+            })
+
+          %Version{status: "declined"} = v ->
+            Repo.update!(Ecto.Changeset.change(v, status: "pending"))
+
+          v ->
+            v
+        end
+
+      Audit.record!(org.id, "extension.registered",
+        principal_id: owner.id,
+        subject: version,
+        data: %{extension: extension.name, digest: digest, origin: origin}
+      )
+
+      new = Manifest.new_permissions(version.permissions, active && active.permissions)
+      {:ok, {version, new}}
+    end)
+    |> case do
+      {:ok, {version, new}} -> {:ok, version, new}
+      error -> error
+    end
+  end
+
+  defp ensure_extension(org_id, name) do
+    case Repo.get_by(Extension, org_id: org_id, name: name) do
+      %Extension{} = e ->
+        e
+
+      nil ->
+        principal =
+          Repo.insert!(%Principal{
+            org_id: org_id,
+            kind: "extension",
+            handle: "ext-" <> name,
+            name: name
+          })
+
+        Repo.insert!(%Extension{org_id: org_id, name: name, principal_id: principal.id})
+    end
+  end
+
+  @doc """
+  Approves a pending version and makes it the extension's active one, for an
+  owner. The approval covers exactly this version's permissions.
+  """
+  def approve(%Scope{principal: %{role: "owner", kind: "human"} = owner, org: org}, version_id) do
+    Repo.transact(fn ->
+      case Repo.get(Version, version_id) do
+        %Version{status: "pending"} = v ->
+          v = Repo.update!(Ecto.Changeset.change(v, approved_by_id: owner.id, approved_at: now()))
+
+          Audit.record!(org.id, "extension.approved",
+            principal_id: owner.id,
+            subject: v,
+            data: %{
+              digest: v.digest,
+              permissions: Enum.map(Manifest.describe(v.permissions), &Tuple.to_list/1)
+            }
+          )
+
+          activate(v)
+
+        %Version{status: status} ->
+          {:error, {:not_pending, status}}
+
+        nil ->
+          {:error, :not_found}
+      end
+    end)
+  end
+
+  def approve(_scope, _version_id), do: {:error, :not_an_owner}
+
+  @doc "Declines a pending version, for an owner."
+  def decline(%Scope{principal: %{role: "owner", kind: "human"} = owner, org: org}, version_id) do
+    case Repo.get(Version, version_id) do
+      %Version{status: "pending"} = v ->
+        v = Repo.update!(Ecto.Changeset.change(v, status: "declined"))
+        Audit.record!(org.id, "extension.declined", principal_id: owner.id, subject: v)
+        {:ok, v}
+
+      %Version{status: status} ->
+        {:error, {:not_pending, status}}
+
+      nil ->
+        {:error, :not_found}
+    end
+  end
+
+  def decline(_scope, _version_id), do: {:error, :not_an_owner}
+
+  # Within the caller's transaction: the version becomes active, its
+  # subscriptions replace the previous version's, and the router sees them
+  # for events it hasn't routed yet.
+  defp activate(%Version{} = v) do
+    extension = Repo.get!(Extension, v.extension_id)
+
+    Repo.update_all(
+      from(o in Version,
+        where: o.extension_id == ^v.extension_id and o.status == "active" and o.id != ^v.id
+      ),
+      set: [status: "superseded", updated_at: now()]
+    )
+
+    Repo.delete_all(from s in Subscription, where: s.extension_id == ^v.extension_id)
+
+    rows =
+      for actor <- v.manifest["actors"], s <- actor["subscriptions"] do
+        %{
+          id: UUIDv7.generate(),
+          org_id: v.org_id,
+          extension_id: v.extension_id,
+          version_id: v.id,
+          subscription: s["id"],
+          actor_type: actor["type"],
+          source: s["source"],
+          type: s["type"],
+          actions: s["actions"],
+          connector: s["connector"],
+          where: s["where"],
+          key: s["key"],
+          start: s["start"],
+          non_members: s["non_members"]
+        }
+      end
+
+    Repo.insert_all(Subscription, rows)
+    v = Repo.update!(Ecto.Changeset.change(v, status: "active"))
+
+    extension =
+      Repo.update!(
+        Ecto.Changeset.change(extension,
+          active_version_id: v.id,
+          status: "active",
+          paused_reason: nil
+        )
+      )
+
+    Bree.Extensions.Schedules.sync(extension, v)
+
+    Logger.info("extension #{extension.name} is live",
+      org_id: v.org_id,
+      extension: extension.name,
+      version: v.digest
+    )
+
+    {:ok, v}
+  end
+
+  @doc "Pauses an extension: nothing is delivered to it until it's resumed."
+  def pause(
+        %Scope{principal: %{role: "owner"} = owner, org: org},
+        name,
+        reason \\ "paused by an owner"
+      ) do
+    with %Extension{} = e <- Repo.get_by(Extension, org_id: org.id, name: name) do
+      e = Repo.update!(Ecto.Changeset.change(e, status: "paused", paused_reason: reason))
+
+      Audit.record!(org.id, "extension.paused",
+        principal_id: owner.id,
+        subject: e,
+        data: %{reason: reason}
+      )
+
+      {:ok, e}
+    else
+      nil -> {:error, :not_found}
+    end
+  end
+
+  @doc "Resumes a paused extension, and its actors' queued deliveries."
+  def resume(%Scope{principal: %{role: "owner"} = owner, org: org}, name) do
+    with %Extension{} = e <- Repo.get_by(Extension, org_id: org.id, name: name) do
+      e = Repo.update!(Ecto.Changeset.change(e, status: "active", paused_reason: nil))
+      Audit.record!(org.id, "extension.resumed", principal_id: owner.id, subject: e)
+      Bree.Extensions.Deliveries.wake_extension(e)
+      {:ok, e}
+    else
+      nil -> {:error, :not_found}
+    end
+  end
+
+  @doc "The organization's extensions, with their active versions."
+  def list(%Scope{org: org}) do
+    Repo.all(from e in Extension, where: e.org_id == ^org.id, order_by: e.name)
+    |> Enum.map(fn e -> %{extension: e, version: active_version(e)} end)
+  end
+
+  @doc "One extension by name."
+  def get(%Scope{org: org}, name), do: Repo.get_by(Extension, org_id: org.id, name: name)
+
+  @doc "An extension's versions, newest first."
+  def versions(%Extension{id: id}),
+    do: Repo.all(from v in Version, where: v.extension_id == ^id, order_by: [desc: v.inserted_at])
+
+  @doc "The extension's active version, or nil."
+  def active_version(%Extension{active_version_id: nil}), do: nil
+  def active_version(%Extension{active_version_id: id}), do: Repo.get(Version, id)
+
+  @doc "The extension's actors, filtered by `status` and `type`."
+  def actors(%Extension{id: id}, filters \\ %{}) do
+    from(a in Actor,
+      where: a.extension_id == ^id and a.created == true,
+      order_by: [desc: a.updated_at],
+      limit: 200
+    )
+    |> filter(:status, filters[:status])
+    |> filter(:type, filters[:type])
+    |> Repo.all()
+  end
+
+  @doc "An actor's recent deliveries, newest first."
+  def deliveries(%Actor{id: id}, limit \\ 50),
+    do:
+      Repo.all(
+        from d in Delivery, where: d.actor_id == ^id, order_by: [desc: d.position], limit: ^limit
+      )
+
+  @doc """
+  For an owner: a parked actor goes on. With `skip: true`, the delivery it
+  stopped at is skipped; otherwise it's tried again.
+  """
+  def unpark(scope, actor_id, opts \\ [])
+
+  def unpark(%Scope{principal: %{role: "owner"} = owner, org: org}, actor_id, opts) do
+    Repo.transact(fn ->
+      case Repo.get(Actor, actor_id) do
+        %Actor{status: "parked"} = actor ->
+          head =
+            Repo.one(
+              from d in Delivery,
+                where: d.actor_id == ^actor.id and d.status == "pending",
+                order_by: d.position,
+                limit: 1
+            )
+
+          if head && opts[:skip] do
+            Repo.update!(Ecto.Changeset.change(head, status: "skipped", finished_at: now()))
+          end
+
+          if head && !opts[:skip] do
+            Repo.update!(Ecto.Changeset.change(head, attempts: 0, available_at: Bree.Clock.now()))
+          end
+
+          actor =
+            Repo.update!(
+              Ecto.Changeset.change(actor, status: "active", parked_reason: nil, parked_at: nil)
+            )
+
+          Audit.record!(org.id, "extension.actor_unparked",
+            principal_id: owner.id,
+            subject: actor,
+            data: %{skipped: opts[:skip] == true, delivery: head && head.id}
+          )
+
+          Bree.Extensions.Deliveries.wake(actor)
+          {:ok, actor}
+
+        %Actor{} ->
+          {:error, :not_parked}
+
+        nil ->
+          {:error, :not_found}
+      end
+    end)
+  end
+
+  def unpark(_scope, _actor_id, _opts), do: {:error, :not_an_owner}
+
+  defp filter(q, _field, nil), do: q
+  defp filter(q, field, value), do: where(q, [a], field(a, ^field) == ^value)
+
+  @doc "A stable JSON encoding of a term, for digests."
+  def canonical(term), do: term |> sort_keys() |> Jason.encode!()
+
+  defp sort_keys(%{} = m),
+    do: m |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(fn {k, v} -> [k, sort_keys(v)] end)
+
+  defp sort_keys(l) when is_list(l), do: Enum.map(l, &sort_keys/1)
+  defp sort_keys(v), do: v
+
+  defp sha256(s), do: :crypto.hash(:sha256, s) |> Base.encode16(case: :lower)
+  defp now, do: DateTime.utc_now()
+end

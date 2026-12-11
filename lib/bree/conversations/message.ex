@@ -14,7 +14,7 @@ defmodule Bree.Conversations.Message do
   """
   use Bree.Schema
 
-  @sources ~w(human front_agent core)
+  @sources ~w(human front_agent core extension)
 
   schema "messages" do
     field :org_id, :binary_id

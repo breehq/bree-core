@@ -20,7 +20,7 @@ config :bree, BreeWeb.Endpoint,
 config :bree, Oban,
   repo: Bree.Repo.Postgres,
   engine: Oban.Engines.Basic,
-  queues: [events: 10, provisioning: 5, sweeps: 1],
+  queues: [events: 10, provisioning: 5, sweeps: 1, extensions: 20],
   # How long a stopping node lets its running jobs finish.
   shutdown_grace_period: 60_000,
   plugins: [
@@ -31,7 +31,7 @@ config :bree, Oban,
        for(
          what <- ~w(builds runtimes slack),
          do: {"* * * * *", Bree.Jobs.Sweep, args: %{what: what}}
-       )}
+       ) ++ [{"* * * * *", Bree.Jobs.ExtensionTimers, args: %{sweep: true}}]}
   ]
 
 config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC

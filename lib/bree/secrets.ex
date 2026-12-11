@@ -298,6 +298,21 @@ defmodule Bree.Secrets do
     end
   end
 
+  @doc "Seals `plaintext` with the organization's data key, bound to `purpose`. For the core's own use only."
+  def seal(org_id, purpose, plaintext) when is_binary(plaintext),
+    do: Cipher.seal(data_key!(org_id), plaintext, "bree.sealed:" <> org_id <> ":" <> purpose)
+
+  @doc "Opens what `seal/3` sealed for the same organization and purpose."
+  def unseal(org_id, purpose, sealed) do
+    with %OrgKey{} = org_key <- Repo.get(OrgKey, org_id),
+         {:ok, key} <- unwrap(org_key, org_id),
+         {:ok, value} <- Cipher.open(key, sealed, "bree.sealed:" <> org_id <> ":" <> purpose) do
+      {:ok, value}
+    else
+      _ -> {:error, :undecryptable}
+    end
+  end
+
   defp data_key!(org_id) do
     case Repo.get(OrgKey, org_id) do
       nil ->

@@ -1,0 +1,582 @@
+defmodule Bree.Extensions.Manifest do
+  @moduledoc """
+  What an extension says about itself when asked to `describe` (protocol,
+  *Manifest*): validated and normalized here, and the permissions it needs,
+  in a fixed vocabulary the core renders for owners. An extension never
+  supplies the words an owner approves.
+  """
+
+  alias Bree.Extensions.Conditions
+
+  @protocol 1
+  @name ~r/^[a-z][a-z0-9-]{1,39}$/
+  @ident ~r/^[a-z][a-z0-9_]{0,39}$/
+  @tool_name ~r/^[a-z][a-z0-9_]{0,47}$/
+  @sources ~w(github slack bree schedule connector)
+  @github_permissions %{
+    "pull_requests" => ~w(read write),
+    "issues" => ~w(read write),
+    "contents" => ~w(read),
+    "checks" => ~w(read write),
+    "statuses" => ~w(read write),
+    "actions" => ~w(read),
+    "metadata" => ~w(read),
+    "merge" => ~w(write)
+  }
+  @max_subscriptions 200
+  @max_tools 50
+
+  @type t :: map
+
+  @doc "Validates a `describe` answer. Returns `{:ok, manifest}` normalized, or `{:error, message}`."
+  @spec parse(term) :: {:ok, t} | {:error, String.t()}
+  def parse(%{"protocol" => @protocol, "name" => name} = m) when is_binary(name) do
+    with :ok <-
+           check(
+             Regex.match?(@name, name),
+             "name #{inspect(name)} must be lowercase letters, digits and dashes"
+           ),
+         {:ok, state_version} <- positive(m["state_version"] || 1, "state_version"),
+         {:ok, actors} <- actors(m["actors"] || []),
+         {:ok, schedules} <- schedules(m["schedules"] || [], actors),
+         {:ok, tools} <- tools(m["tools"] || [], actors),
+         {:ok, connectors} <- connectors(m["connectors"] || []),
+         :ok <- connector_subscriptions(actors, connectors),
+         {:ok, permissions} <- permissions(m["permissions"] || %{}),
+         :ok <- secrets_declared(connectors, permissions) do
+      {:ok,
+       %{
+         "protocol" => @protocol,
+         "name" => name,
+         "sdk" => sdk(m["sdk"]),
+         "state_version" => state_version,
+         "actors" => actors,
+         "schedules" => schedules,
+         "tools" => tools,
+         "connectors" => connectors,
+         "hooks" => [],
+         "permissions" => permissions
+       }}
+    end
+  end
+
+  def parse(%{"protocol" => p}) when p != @protocol,
+    do: {:error, "protocol #{inspect(p)} isn't supported; this core speaks #{@protocol}"}
+
+  def parse(_), do: {:error, "a manifest needs protocol and name"}
+
+  defp sdk(%{"name" => n, "version" => v}) when is_binary(n) and is_binary(v),
+    do: %{"name" => n, "version" => v}
+
+  defp sdk(_), do: nil
+
+  defp actors(list) when is_list(list) do
+    with {:ok, actors} <- each(list, &actor/1),
+         :ok <- unique(Enum.map(actors, & &1["type"]), "actor type"),
+         :ok <-
+           check(
+             Enum.sum(Enum.map(actors, &length(&1["subscriptions"]))) <= @max_subscriptions,
+             "at most #{@max_subscriptions} subscriptions"
+           ),
+         do: {:ok, actors}
+  end
+
+  defp actors(_), do: {:error, "actors is a list"}
+
+  defp actor(%{"type" => type} = a) when is_binary(type) do
+    with :ok <-
+           check(
+             Regex.match?(@ident, type),
+             "actor type #{inspect(type)} must be lowercase letters, digits and underscores"
+           ),
+         {:ok, subs} <- each(a["subscriptions"] || [], &subscription(type, &1)),
+         :ok <- unique(Enum.map(subs, & &1["id"]), "subscription id in #{type}") do
+      {:ok, %{"type" => type, "subscriptions" => subs}}
+    end
+  end
+
+  defp actor(_), do: {:error, "an actor needs a type"}
+
+  defp subscription(actor, %{"id" => id, "source" => source, "type" => type, "key" => key} = s)
+       when is_binary(id) and is_binary(type) do
+    where = s["where"] || %{}
+    actions = s["actions"]
+
+    with :ok <-
+           check(
+             Regex.match?(@ident, id),
+             "subscription id #{inspect(id)} in #{actor} must be lowercase letters, digits and underscores"
+           ),
+         :ok <-
+           check(
+             source in @sources,
+             "subscription #{id}: source must be one of #{Enum.join(@sources, ", ")}"
+           ),
+         :ok <-
+           check(
+             source != "schedule",
+             "subscription #{id}: schedules are declared under schedules"
+           ),
+         :ok <-
+           check(type != "" and byte_size(type) <= 100, "subscription #{id}: type is required"),
+         :ok <-
+           check(
+             actions == nil or
+               (is_list(actions) and actions != [] and Enum.all?(actions, &is_binary/1)),
+             "subscription #{id}: actions is a list of strings"
+           ),
+         :ok <- prefixed(Conditions.validate(where), "subscription #{id}"),
+         :ok <- prefixed(Conditions.validate_key(key), "subscription #{id}"),
+         :ok <-
+           check(
+             source != "connector" or is_binary(s["connector"]),
+             "subscription #{id}: a connector subscription names its connector"
+           ) do
+      {:ok,
+       %{
+         "id" => id,
+         "source" => source,
+         "type" => type,
+         "actions" => actions,
+         "connector" => if(source == "connector", do: s["connector"]),
+         "where" => where,
+         "key" => key,
+         "start" => s["start"] == true,
+         "non_members" => s["non_members"] == true
+       }}
+    end
+  end
+
+  defp subscription(actor, _),
+    do: {:error, "a subscription in #{actor} needs id, source, type and key"}
+
+  defp schedules(list, actors) when is_list(list) do
+    types = Enum.map(actors, & &1["type"])
+
+    with {:ok, schedules} <- each(list, &schedule(&1, types)),
+         :ok <- unique(Enum.map(schedules, & &1["id"]), "schedule id"),
+         do: {:ok, schedules}
+  end
+
+  defp schedules(_, _), do: {:error, "schedules is a list"}
+
+  defp schedule(%{"id" => id, "cron" => cron, "actor_type" => type, "key" => key} = s, types)
+       when is_binary(id) and is_binary(cron) and is_binary(key) do
+    timezone = s["timezone"] || "Etc/UTC"
+
+    with :ok <-
+           check(
+             Regex.match?(@ident, id),
+             "schedule id #{inspect(id)} must be lowercase letters, digits and underscores"
+           ),
+         {:ok, _} <- cron(cron, id),
+         :ok <-
+           check(
+             timezone_known?(timezone),
+             "schedule #{id}: time zone #{inspect(timezone)} isn't known to this core"
+           ),
+         :ok <- check(type in types, "schedule #{id}: no actor type #{inspect(type)}"),
+         :ok <-
+           check(
+             key != "" and byte_size(key) <= 500 and not String.contains?(key, "{"),
+             "schedule #{id}: key is fixed text"
+           ) do
+      {:ok,
+       %{"id" => id, "cron" => cron, "timezone" => timezone, "actor_type" => type, "key" => key}}
+    end
+  end
+
+  defp schedule(_, _), do: {:error, "a schedule needs id, cron, actor_type and key"}
+
+  defp cron(expr, id) do
+    case Oban.Cron.Expression.parse(expr) do
+      {:ok, %{reboot?: true}} -> {:error, "schedule #{id}: @reboot isn't a schedule"}
+      {:ok, parsed} -> {:ok, parsed}
+      {:error, _} -> {:error, "schedule #{id}: #{inspect(expr)} isn't a cron expression"}
+    end
+  end
+
+  defp timezone_known?(tz), do: match?({:ok, _}, DateTime.now(tz))
+
+  defp tools(list, actors) when is_list(list) and length(list) <= @max_tools do
+    types = Enum.map(actors, & &1["type"])
+
+    with {:ok, tools} <- each(list, &tool(&1, types)),
+         :ok <- unique(Enum.map(tools, & &1["name"]), "tool name"),
+         do: {:ok, tools}
+  end
+
+  defp tools(_, _), do: {:error, "tools is a list of at most #{@max_tools}"}
+
+  defp tool(%{"name" => name, "description" => desc, "input_schema" => schema} = t, types)
+       when is_binary(name) and is_binary(desc) and is_map(schema) do
+    scope = t["scope"] || "provenance"
+
+    with :ok <-
+           check(
+             Regex.match?(@tool_name, name),
+             "tool name #{inspect(name)} must be lowercase letters, digits and underscores"
+           ),
+         :ok <- check(byte_size(desc) in 1..2000, "tool #{name}: description is 1 to 2000 bytes"),
+         :ok <-
+           check(schema["type"] == "object", "tool #{name}: input_schema is a JSON Schema object"),
+         :ok <-
+           check(
+             scope == "provenance",
+             "tool #{name}: only provenance-scoped tools are supported"
+           ),
+         :ok <-
+           check(
+             t["actor_type"] in types,
+             "tool #{name}: no actor type #{inspect(t["actor_type"])}"
+           ) do
+      {:ok,
+       %{
+         "name" => name,
+         "description" => desc,
+         "input_schema" => schema,
+         "scope" => scope,
+         "actor_type" => t["actor_type"]
+       }}
+    end
+  end
+
+  defp tool(_, _), do: {:error, "a tool needs name, description, input_schema and actor_type"}
+
+  defp connectors(list) when is_list(list) do
+    with {:ok, connectors} <- each(list, &connector/1),
+         :ok <- unique(Enum.map(connectors, & &1["name"]), "connector name"),
+         do: {:ok, connectors}
+  end
+
+  defp connectors(_), do: {:error, "connectors is a list"}
+
+  defp connector(%{"name" => name, "secret" => secret, "verify" => %{} = v} = c)
+       when is_binary(name) and is_binary(secret) do
+    signed = v["signed"] || "{body}"
+
+    with :ok <-
+           check(
+             Regex.match?(@ident, name),
+             "connector name #{inspect(name)} must be lowercase letters, digits and underscores"
+           ),
+         :ok <-
+           check(
+             v["algorithm"] in ["sha256", "sha1", "sha512"],
+             "connector #{name}: algorithm is sha256, sha1 or sha512"
+           ),
+         :ok <-
+           check(
+             v["encoding"] in ["hex", "base64"],
+             "connector #{name}: encoding is hex or base64"
+           ),
+         :ok <-
+           check(
+             is_binary(v["header"]) and v["header"] != "",
+             "connector #{name}: verify needs the signature header"
+           ),
+         :ok <-
+           check(
+             signed in [
+               "{body}",
+               "{timestamp}.{body}",
+               "{timestamp}:{body}",
+               "v0:{timestamp}:{body}"
+             ],
+             "connector #{name}: signed is {body} or a timestamp with the body"
+           ),
+         :ok <-
+           check(
+             not String.contains?(signed, "{timestamp}") or is_binary(v["timestamp_header"]),
+             "connector #{name}: a signed timestamp needs timestamp_header"
+           ),
+         {:ok, delivery_id} <- locator(c["delivery_id"], "delivery_id", name),
+         {:ok, type} <- locator(c["type"], "type", name),
+         {:ok, action} <- locator(c["action"], "action", name) do
+      {:ok,
+       %{
+         "name" => name,
+         "secret" => secret,
+         "verify" => %{
+           "algorithm" => v["algorithm"],
+           "encoding" => v["encoding"],
+           "header" => String.downcase(v["header"]),
+           "prefix" => v["prefix"] || "",
+           "signed" => signed,
+           "timestamp_header" => v["timestamp_header"] && String.downcase(v["timestamp_header"]),
+           "tolerance_s" => v["tolerance_s"] || 300
+         },
+         "delivery_id" => delivery_id,
+         "type" => type,
+         "action" => action,
+         "max_bytes" => min(c["max_bytes"] || 1_048_576, 5_000_000)
+       }}
+    end
+  end
+
+  defp connector(_), do: {:error, "a connector needs name, secret and verify"}
+
+  defp locator(nil, _, _), do: {:ok, nil}
+
+  defp locator(%{"header" => h}, _, _) when is_binary(h),
+    do: {:ok, %{"header" => String.downcase(h)}}
+
+  defp locator(%{"path" => p}, what, name) when is_binary(p) do
+    case Conditions.validate_path(p) do
+      :ok -> {:ok, %{"path" => p}}
+      {:error, m} -> {:error, "connector #{name}: #{what}: #{m}"}
+    end
+  end
+
+  defp locator(_, what, name), do: {:error, "connector #{name}: #{what} is {header} or {path}"}
+
+  defp connector_subscriptions(actors, connectors) do
+    names = Enum.map(connectors, & &1["name"])
+
+    actors
+    |> Enum.flat_map(& &1["subscriptions"])
+    |> Enum.find_value(:ok, fn
+      %{"source" => "connector", "connector" => c, "id" => id} ->
+        if c in names, do: false, else: {:error, "subscription #{id}: no connector #{inspect(c)}"}
+
+      _ ->
+        false
+    end)
+  end
+
+  defp secrets_declared(connectors, permissions) do
+    declared = Enum.map(permissions["secrets"], & &1["name"])
+
+    Enum.find_value(connectors, :ok, fn c ->
+      if c["secret"] in declared,
+        do: false,
+        else:
+          {:error, "connector #{c["name"]}: secret #{c["secret"]} isn't in permissions.secrets"}
+    end)
+  end
+
+  @doc """
+  Validates the permissions vocabulary. Everything absent is denied: the
+  result has every key, at its most restrictive.
+  """
+  @spec permissions(term) :: {:ok, map} | {:error, String.t()}
+  def permissions(%{} = p) do
+    known = ~w(repositories github tasks agents slack people secrets)
+
+    with :ok <-
+           check(
+             Enum.all?(Map.keys(p), &(&1 in known)),
+             "permissions: unknown key; known: #{Enum.join(known, ", ")}"
+           ),
+         {:ok, repos} <- repositories(p["repositories"]),
+         {:ok, github} <- github(p["github"] || %{}),
+         {:ok, tasks} <- tasks(p["tasks"] || %{}),
+         {:ok, agents} <- agents(p["agents"] || %{}),
+         {:ok, slack} <- slack(p["slack"] || %{}),
+         {:ok, people} <- people(p["people"] || %{}),
+         {:ok, secrets} <- secrets(p["secrets"] || []) do
+      {:ok,
+       %{
+         "repositories" => repos,
+         "github" => github,
+         "tasks" => tasks,
+         "agents" => agents,
+         "slack" => slack,
+         "people" => people,
+         "secrets" => secrets
+       }}
+    end
+  end
+
+  def permissions(_), do: {:error, "permissions is an object"}
+
+  defp repositories(nil), do: {:ok, []}
+  defp repositories("all"), do: {:ok, "all"}
+
+  defp repositories(list) when is_list(list) do
+    if Enum.all?(list, &(is_binary(&1) and Regex.match?(~r/^[\w.-]+\/[\w.-]+$/, &1))),
+      do: {:ok, list |> Enum.uniq() |> Enum.sort()},
+      else: {:error, "permissions.repositories is \"all\" or a list of owner/name"}
+  end
+
+  defp repositories(_),
+    do: {:error, "permissions.repositories is \"all\" or a list of owner/name"}
+
+  defp github(%{} = g) do
+    Enum.reduce_while(g, {:ok, %{}}, fn {perm, level}, {:ok, acc} ->
+      case @github_permissions[perm] do
+        nil ->
+          {:halt, {:error, "permissions.github: #{inspect(perm)} isn't available to extensions"}}
+
+        levels ->
+          if level in levels,
+            do: {:cont, {:ok, Map.put(acc, perm, level)}},
+            else:
+              {:halt, {:error, "permissions.github.#{perm}: one of #{Enum.join(levels, ", ")}"}}
+      end
+    end)
+  end
+
+  defp github(_), do: {:error, "permissions.github is an object"}
+
+  defp tasks(%{} = t) do
+    with {:ok, max} <-
+           bounded(t["max_concurrent"] || 1, 1, 50, "permissions.tasks.max_concurrent") do
+      {:ok, %{"start" => t["start"] == true, "max_concurrent" => max}}
+    end
+  end
+
+  defp tasks(_), do: {:error, "permissions.tasks is an object"}
+
+  defp agents(%{} = a) do
+    with {:ok, max} <-
+           bounded(a["max_concurrent"] || 1, 1, 50, "permissions.agents.max_concurrent"),
+         {:ok, per_day} <- bounded(a["per_day"] || 100, 1, 10_000, "permissions.agents.per_day") do
+      {:ok, %{"run" => a["run"] == true, "max_concurrent" => max, "per_day" => per_day}}
+    end
+  end
+
+  defp agents(_), do: {:error, "permissions.agents is an object"}
+
+  defp slack(%{} = s) do
+    with {:ok, post} <- channels(s["post"], "post"),
+         {:ok, listen} <- channels(s["listen"], "listen"),
+         {:ok, route} <- channels(s["route"], "route") do
+      {:ok, %{"post" => post, "dm" => s["dm"] == true, "listen" => listen, "route" => route}}
+    end
+  end
+
+  defp slack(_), do: {:error, "permissions.slack is an object"}
+
+  defp channels(nil, _), do: {:ok, []}
+
+  defp channels(list, what) when is_list(list) do
+    if Enum.all?(list, &(is_binary(&1) and Regex.match?(~r/^[A-Z0-9]{6,20}$/, &1))),
+      do: {:ok, list |> Enum.uniq() |> Enum.sort()},
+      else: {:error, "permissions.slack.#{what} is a list of Slack channel ids"}
+  end
+
+  defp channels(_, what), do: {:error, "permissions.slack.#{what} is a list of Slack channel ids"}
+
+  defp people(%{} = p), do: {:ok, %{"lookup" => p["lookup"] == true}}
+  defp people(_), do: {:error, "permissions.people is an object"}
+
+  defp secrets(list) when is_list(list) do
+    each(list, fn
+      %{"name" => name} = s when is_binary(name) ->
+        hosts = s["hosts"] || []
+
+        if Enum.all?(
+             hosts,
+             &(is_binary(&1) and Regex.match?(~r/^([a-z0-9-]+\.)+[a-z]{2,63}(:[0-9]{1,5})?$/, &1))
+           ),
+           do: {:ok, %{"name" => name, "hosts" => Enum.sort(Enum.uniq(hosts))}},
+           else: {:error, "permissions.secrets: #{name}: hosts are host names"}
+
+      _ ->
+        {:error, "permissions.secrets: each has a name"}
+    end)
+  end
+
+  defp secrets(_), do: {:error, "permissions.secrets is a list"}
+
+  @doc """
+  What `wanted` asks for beyond `granted`, as a list of `{area, detail}` in
+  the vocabulary. Empty when it needs nothing new.
+  """
+  @spec new_permissions(map, map | nil) :: [{String.t(), String.t()}]
+  def new_permissions(wanted, nil), do: describe(wanted)
+
+  def new_permissions(wanted, granted), do: describe(wanted) -- describe(granted)
+
+  @doc "Every permission as `{area, detail}` lines, in the order owners read them."
+  @spec describe(map) :: [{String.t(), String.t()}]
+  def describe(p) do
+    repos =
+      case p["repositories"] do
+        "all" -> [{"repositories", "every connected repository"}]
+        list -> Enum.map(list, &{"repositories", &1})
+      end
+
+    github =
+      for {perm, level} <- Enum.sort(p["github"]) do
+        if perm == "merge",
+          do: {"github", "merge pull requests"},
+          else: {"github", "#{level} #{perm}"}
+      end
+
+    tasks =
+      if p["tasks"]["start"],
+        do: [{"tasks", "start tasks, #{p["tasks"]["max_concurrent"]} at a time"}],
+        else: []
+
+    agents =
+      if p["agents"]["run"],
+        do: [
+          {"agents",
+           "run short-lived agents, #{p["agents"]["max_concurrent"]} at a time, #{p["agents"]["per_day"]} a day"}
+        ],
+        else: []
+
+    slack =
+      Enum.map(p["slack"]["post"], &{"slack", "post in #{&1}"}) ++
+        if(p["slack"]["dm"], do: [{"slack", "message people directly"}], else: []) ++
+        Enum.map(p["slack"]["listen"], &{"slack", "read every message in #{&1}"}) ++
+        Enum.map(p["slack"]["route"], &{"slack", "decide who answers messages in #{&1}"})
+
+    people =
+      if p["people"]["lookup"],
+        do: [{"people", "look up members across Slack and GitHub"}],
+        else: []
+
+    secrets =
+      for s <- p["secrets"] do
+        hosts =
+          if s["hosts"] == [],
+            do: "connector verification only",
+            else: "sent to #{Enum.join(s["hosts"], ", ")}"
+
+        {"secrets", "use #{s["name"]} (#{hosts})"}
+      end
+
+    repos ++ github ++ tasks ++ agents ++ slack ++ people ++ secrets
+  end
+
+  @doc """
+  Whether a version's needs are covered by an approved version's, so it may
+  go live without a new approval (given a human merged it).
+  """
+  def covered?(wanted, granted), do: new_permissions(wanted, granted) == []
+
+  defp each(list, fun) do
+    Enum.reduce_while(list, {:ok, []}, fn item, {:ok, acc} ->
+      case fun.(item) do
+        {:ok, v} -> {:cont, {:ok, [v | acc]}}
+        {:error, _} = e -> {:halt, e}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      e -> e
+    end
+  end
+
+  defp unique(list, what) do
+    case list -- Enum.uniq(list) do
+      [] -> :ok
+      [dup | _] -> {:error, "#{what} #{inspect(dup)} is declared twice"}
+    end
+  end
+
+  defp positive(n, _what) when is_integer(n) and n > 0, do: {:ok, n}
+  defp positive(_, what), do: {:error, "#{what} is a positive integer"}
+
+  defp bounded(n, lo, hi, _) when is_integer(n) and n >= lo and n <= hi, do: {:ok, n}
+  defp bounded(_, lo, hi, what), do: {:error, "#{what} is an integer from #{lo} to #{hi}"}
+
+  defp check(true, _), do: :ok
+  defp check(_, message), do: {:error, message}
+
+  defp prefixed(:ok, _), do: :ok
+  defp prefixed({:error, m}, what), do: {:error, "#{what}: #{m}"}
+end

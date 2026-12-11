@@ -6,7 +6,7 @@ defmodule Bree.Accounts.Principal do
   use Bree.Schema
 
   @type t :: %__MODULE__{}
-  @kinds ~w(human bree)
+  @kinds ~w(human bree extension)
   @roles ~w(owner member)
 
   schema "principals" do

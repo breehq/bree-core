@@ -99,6 +99,12 @@ defmodule BreeWeb.Router do
     get "/tasks/:id/environment", TaskController, :environment
   end
 
+  # Extension workers' actions (ADR 0030), authenticated by a delivery's lease token.
+  scope "/ext/v1", BreeWeb.Ext do
+    pipe_through :api
+    post "/*action", ActionController, :call_action
+  end
+
   scope "/internal/v0", BreeWeb.Internal do
     pipe_through :api
     post "/credentials", CredentialController, :fetch

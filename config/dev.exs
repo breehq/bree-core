@@ -108,3 +108,6 @@ config :bree, Bree.ActorAuth,
   jwks_connect_url: "https://localhost:18445",
   ca_file: Path.join(dev_state, "core-identity/ca.pem"),
   server_name: "idp.ate-system.svc"
+
+# Workers registered by URL (ADR 0030): development only.
+config :bree, Bree.Extensions, url_workers: true

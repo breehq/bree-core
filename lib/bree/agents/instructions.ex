@@ -118,9 +118,17 @@ defmodule Bree.Agents.Instructions do
   def frame(body, sender_name, source) do
     header =
       case source do
-        "human" -> "From #{sender_name}:"
-        "front_agent" -> "From the front agent, on behalf of #{sender_name}:"
-        "core" -> "From Bree's core, for #{sender_name}:"
+        "human" ->
+          "From #{sender_name}:"
+
+        "front_agent" ->
+          "From the front agent, on behalf of #{sender_name}:"
+
+        "core" ->
+          "From Bree's core, for #{sender_name}:"
+
+        "extension" ->
+          "From the #{sender_name} extension, a workflow your organization installed:"
       end
 
     [%{type: "text", text: header <> "\n\n" <> body}]
