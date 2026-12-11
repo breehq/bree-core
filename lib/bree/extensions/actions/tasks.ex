@@ -75,11 +75,6 @@ defmodule Bree.Extensions.Actions.Tasks do
         {:error, "limited",
          "this event is #{ctx.hops} steps from anything a person did; no more tasks start from it"}
 
-      running(ctx) >= perms["tasks"]["max_concurrent"] ->
-        {:error, "limited",
-         "the extension already has #{perms["tasks"]["max_concurrent"]} tasks running",
-         %{"retry_after" => 60}}
-
       true ->
         attrs = %{
           repository: repo_path,
@@ -91,25 +86,43 @@ defmodule Bree.Extensions.Actions.Tasks do
           new: args["new"] != false
         }
 
-        case Tasks.start(ctx.on_behalf_of || ctx.principal, attrs) do
-          {:ok, task} ->
-            Origins.record(ctx, "task", task.id, tools)
-            Origins.record(ctx, "task_call", "#{ctx.delivery_id}:#{seq}=#{task.id}")
-            {:ok, %{"task" => view(task)}}
+        case Bree.Extensions.Budget.take(ctx, "tasks", perms["tasks"]["max_concurrent"], fn ->
+               running(ctx)
+             end) do
+          :limited ->
+            {:error, "limited",
+             "the extension already has #{perms["tasks"]["max_concurrent"]} tasks running",
+             %{"retry_after" => 60}}
 
-          {:error, {:existing, tasks}} ->
-            {:error, "conflict", "open tasks could continue this work",
-             %{"tasks" => Enum.map(tasks, &view/1)}}
-
-          {:error, %Ecto.Changeset{} = cs} ->
-            {:error, "invalid", inspect(cs.errors)}
-
-          {:error, message} when is_binary(message) ->
-            {:error, "failed", message}
-
-          {:error, other} ->
-            {:error, "failed", inspect(other)}
+          {:ok, slot} ->
+            try do
+              started(ctx, attrs, tools, seq)
+            after
+              Bree.Extensions.Budget.free(ctx, "tasks", slot)
+            end
         end
+    end
+  end
+
+  defp started(ctx, attrs, tools, seq) do
+    case Tasks.start(ctx.on_behalf_of || ctx.principal, attrs) do
+      {:ok, task} ->
+        Origins.record(ctx, "task", task.id, tools)
+        Origins.record(ctx, "task_call", "#{ctx.delivery_id}:#{seq}=#{task.id}")
+        {:ok, %{"task" => view(task)}}
+
+      {:error, {:existing, tasks}} ->
+        {:error, "conflict", "open tasks could continue this work",
+         %{"tasks" => Enum.map(tasks, &view/1)}}
+
+      {:error, %Ecto.Changeset{} = cs} ->
+        {:error, "invalid", inspect(cs.errors)}
+
+      {:error, message} when is_binary(message) ->
+        {:error, "failed", message}
+
+      {:error, other} ->
+        {:error, "failed", inspect(other)}
     end
   end
 

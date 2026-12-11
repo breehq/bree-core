@@ -107,7 +107,12 @@ defmodule Bree.Golden.ReviewLoopTest do
 
     # Two quiet days later, the author hears in Slack that it's ready to merge.
     advance(ctx, 2 * 86_400_000 + 60_000)
-    dm = eventually(fn -> Enum.find(slack_posts(), &(&1["channel"] == "UADA")) end)
+
+    dm =
+      eventually(fn ->
+        Enum.find(slack_posts(), &(&1["channel"] == "UADA" and &1["text"] =~ "quiet"))
+      end)
+
     assert dm["text"] =~ "approved and green"
 
     # Merged: the actor is done.

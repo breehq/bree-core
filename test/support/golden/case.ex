@@ -522,6 +522,7 @@ defmodule Bree.GoldenCase do
 
     Postgrex.query!(conn, "DELETE FROM core_instances WHERE node LIKE 'bree-peer-%'", [])
     Postgrex.query!(conn, "DELETE FROM oban_jobs", [])
+    Postgrex.query!(conn, "DELETE FROM git_webhook_deliveries", [])
     GenServer.stop(conn)
   end
 end
