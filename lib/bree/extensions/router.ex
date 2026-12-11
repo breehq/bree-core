@@ -34,8 +34,13 @@ defmodule Bree.Extensions.Router do
   end
 
   defp loop(org_id) do
-    {:ok, {more?, woken}} = Repo.transact(fn -> {:ok, batch(org_id)} end)
-    Enum.each(woken, &Deliveries.wake_id(org_id, &1))
+    {:ok, more?} =
+      Repo.transact(fn ->
+        {more?, woken} = batch(org_id)
+        Enum.each(woken, &Deliveries.wake_id(org_id, &1))
+        {:ok, more?}
+      end)
+
     if more?, do: loop(org_id), else: :ok
   end
 
@@ -95,9 +100,11 @@ defmodule Bree.Extensions.Router do
       )
       |> Map.new(fn {e, v} -> {e.id, %{extension: e, permissions: v.permissions}} end)
 
+    active = Map.new(extensions, fn {id, %{extension: e}} -> {id, e.active_version_id} end)
+
     subscriptions =
       Repo.all(from s in Subscription, where: s.org_id == ^org_id)
-      |> Enum.filter(&Map.has_key?(extensions, &1.extension_id))
+      |> Enum.filter(&(active[&1.extension_id] == &1.version_id))
       |> Enum.group_by(&{&1.source, &1.type})
 
     %{org_id: org_id, extensions: extensions, subscriptions: subscriptions, wait_paths: %{}}
@@ -322,8 +329,32 @@ defmodule Bree.Extensions.Router do
   def correlation(v) when is_binary(v), do: v
   def correlation(v), do: Jason.encode!(v)
 
-  @doc "Inserts a pending delivery for an actor, once per `dedupe`."
-  def insert_delivery(actor, attrs) do
+  @parked_queue 1000
+
+  @doc "Inserts a pending delivery for an actor, once per `dedupe`. A parked actor's queue is bounded."
+  def insert_delivery(%Actor{status: "parked"} = actor, attrs) do
+    queued =
+      Repo.aggregate(
+        from(d in Delivery, where: d.actor_id == ^actor.id and d.status == "pending"),
+        :count
+      )
+
+    if queued >= @parked_queue do
+      Logger.error(
+        "extension actor is parked with #{queued} deliveries waiting; this one is dropped",
+        org_id: actor.org_id,
+        actor: actor.id
+      )
+
+      :ok
+    else
+      insert(actor, attrs)
+    end
+  end
+
+  def insert_delivery(actor, attrs), do: insert(actor, attrs)
+
+  defp insert(actor, attrs) do
     now = Bree.Clock.now()
 
     Repo.insert_all(
@@ -359,24 +390,58 @@ defmodule Bree.Extensions.Router do
   def catch_up_wait(%Wait{} = wait, %Extension{} = ext, perms) do
     routed = routed_seq(wait.org_id)
 
-    if routed <= wait.from_seq do
+    find_routed(wait.org_id, wait.from_seq, routed, [wait.source], [wait.type], fn event ->
+      map = Events.to_protocol(event)
+
+      correlation_present?(wait, map) and wait_met?(wait, event, map, ext) and
+        visible?(perms, event, ext)
+    end)
+  end
+
+  @page 500
+
+  # The first routed event after `after_seq` of the sources and types that `fun` accepts, a page at a time.
+  defp find_routed(org_id, after_seq, routed, sources, types, fun) do
+    if after_seq >= routed do
       nil
     else
-      from(e in Event,
-        where:
-          e.org_id == ^wait.org_id and e.source == ^wait.source and e.type == ^wait.type and
-            e.seq > ^wait.from_seq and e.seq <= ^routed,
-        order_by: e.seq,
-        limit: 1000
-      )
-      |> Repo.all()
-      |> Enum.find(fn event ->
-        map = Events.to_protocol(event)
+      page =
+        Repo.all(
+          from e in Event,
+            where:
+              e.org_id == ^org_id and e.source in ^sources and e.type in ^types and
+                e.seq > ^after_seq and e.seq <= ^routed,
+            order_by: e.seq,
+            limit: @page
+        )
 
-        correlation_present?(wait, map) and wait_met?(wait, event, map, ext) and
-          visible?(perms, event, ext)
-      end)
+      case {Enum.find(page, fun), page} do
+        {nil, []} -> nil
+        {nil, _} -> find_routed(org_id, List.last(page).seq, routed, sources, types, fun)
+        {event, _} -> event
+      end
     end
+  end
+
+  defp each_routed(org_id, after_seq, routed, sources, types, fun) do
+    if after_seq < routed do
+      page =
+        Repo.all(
+          from e in Event,
+            where:
+              e.org_id == ^org_id and e.source in ^sources and e.type in ^types and
+                e.seq > ^after_seq and e.seq <= ^routed,
+            order_by: e.seq,
+            limit: @page
+        )
+
+      Enum.each(page, fun)
+
+      if length(page) == @page,
+        do: each_routed(org_id, List.last(page).seq, routed, sources, types, fun)
+    end
+
+    :ok
   end
 
   defp correlation_present?(wait, map) do
@@ -394,22 +459,16 @@ defmodule Bree.Extensions.Router do
     subs =
       Repo.all(
         from s in Subscription,
-          where: s.extension_id == ^ext.id and s.actor_type == ^actor.type
+          where:
+            s.extension_id == ^ext.id and s.actor_type == ^actor.type and
+              s.version_id == ^ext.active_version_id
       )
 
-    if routed <= from_seq or subs == [] do
-      []
-    else
-      types = subs |> Enum.map(&{&1.source, &1.type}) |> Enum.uniq()
+    if subs != [] do
+      sources = subs |> Enum.map(& &1.source) |> Enum.uniq()
+      types = subs |> Enum.map(& &1.type) |> Enum.uniq()
 
-      from(e in Event,
-        where: e.org_id == ^actor.org_id and e.seq > ^from_seq and e.seq <= ^routed,
-        order_by: e.seq,
-        limit: 1000
-      )
-      |> Repo.all()
-      |> Enum.filter(&({&1.source, &1.type} in types))
-      |> Enum.flat_map(fn event ->
+      each_routed(actor.org_id, from_seq, routed, sources, types, fn event ->
         map = Events.to_protocol(event)
 
         for sub <- subs,
@@ -429,5 +488,7 @@ defmodule Bree.Extensions.Router do
         end
       end)
     end
+
+    :ok
   end
 end

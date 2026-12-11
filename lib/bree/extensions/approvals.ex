@@ -59,7 +59,7 @@ defmodule Bree.Extensions.Approvals do
   def request(_version, _new), do: :ok
 
   defp text(ext, v, new) do
-    lines = if new == [], do: Manifest.describe(v.permissions), else: new
+    lines = if new == [], do: Manifest.approval(v.manifest), else: new
 
     "*#{ext.name}* (an extension) wants to #{if new == [], do: "run with", else: "add"}:\n" <>
       Enum.map_join(lines, "\n", fn {area, detail} -> "• #{area}: #{detail}" end) <>

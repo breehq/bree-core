@@ -62,30 +62,44 @@ defmodule Bree.Extensions.Journal do
     end
   end
 
-  @doc "Records a call at a position, `pending` or `done` with its response."
-  def record(ctx, seq, action, request, status, response \\ nil) do
+  @doc """
+  Claims a position for a call, as pending. Returns false when another
+  request claimed it first: only one may act.
+  """
+  def claim(ctx, seq, action, request) do
     now = DateTime.utc_now()
 
-    Repo.insert_all(
-      "extension_journal",
-      [
-        %{
-          org_id: Ecto.UUID.dump!(ctx.org_id),
-          delivery_id: Ecto.UUID.dump!(ctx.delivery_id),
-          seq: seq,
-          extension_id: Ecto.UUID.dump!(ctx.extension.id),
-          action: action,
-          request_hash: request_hash(action, request),
-          request: redact(request),
-          status: status,
-          response: response,
-          attempt: ctx.attempt,
-          inserted_at: now,
-          updated_at: now
-        }
-      ],
-      on_conflict: [set: [status: status, response: response, updated_at: now]],
-      conflict_target: [:delivery_id, :seq]
+    {n, _} =
+      Repo.insert_all(
+        "extension_journal",
+        [
+          %{
+            org_id: Ecto.UUID.dump!(ctx.org_id),
+            delivery_id: Ecto.UUID.dump!(ctx.delivery_id),
+            seq: seq,
+            extension_id: Ecto.UUID.dump!(ctx.extension.id),
+            action: action,
+            request_hash: request_hash(action, request),
+            request: redact(request),
+            status: "pending",
+            response: nil,
+            attempt: ctx.attempt,
+            inserted_at: now,
+            updated_at: now
+          }
+        ],
+        on_conflict: :nothing,
+        conflict_target: [:delivery_id, :seq]
+      )
+
+    n == 1
+  end
+
+  @doc "Forgets a call that didn't take effect, so a retry sends it again."
+  def forget(ctx, seq) do
+    Repo.delete_all(
+      from j in "extension_journal",
+        where: j.delivery_id == type(^ctx.delivery_id, :binary_id) and j.seq == ^seq
     )
 
     :ok
@@ -115,19 +129,5 @@ defmodule Bree.Extensions.Journal do
     if byte_size(json) > 20_000,
       do: %{"truncated" => true, "bytes" => byte_size(json)},
       else: request
-  end
-
-  @doc "Deletes journal entries older than `before`, in batches. Returns how many."
-  def prune(before) do
-    Repo.system(fn ->
-      {n, _} =
-        Repo.query!(
-          "DELETE FROM extension_journal WHERE ctid IN (SELECT ctid FROM extension_journal WHERE inserted_at < $1 LIMIT 5000)",
-          [before]
-        )
-        |> then(&{&1.num_rows, nil})
-
-      n
-    end)
   end
 end

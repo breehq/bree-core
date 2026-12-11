@@ -32,7 +32,11 @@ defmodule Bree.Extensions.Schedules do
     :ok
   end
 
-  @doc "Delivers a tick and sets the next one. Called with the timer already deleted."
+  @doc """
+  Delivers a tick to the schedule's live actor, starting one when the last
+  is done, and sets the next tick on it. Called with the timer already
+  deleted, in its transaction.
+  """
   def fire(%Timer{} = timer) do
     with %Extension{active_version_id: vid} = ext when vid != nil <-
            Repo.get(Extension, timer.extension_id),
@@ -40,22 +44,23 @@ defmodule Bree.Extensions.Schedules do
          %{} = s <- Enum.find(manifest["schedules"] || [], &(&1["id"] == timer.name)) do
       at = DateTime.to_iso8601(timer.fire_at)
 
-      Router.insert_delivery(
-        %{id: timer.actor_id, org_id: timer.org_id, extension_id: timer.extension_id},
-        %{
-          kind: "schedule",
-          dedupe: "schedule:#{timer.name}:#{at}",
-          subscription: "schedule:" <> timer.name,
-          payload: %{
-            "event" =>
-              Events.synthetic("schedule", timer.name, %{"schedule" => timer.name, "at" => at},
-                at: timer.fire_at
-              )
-          }
-        }
-      )
+      actor =
+        Router.actor_for(ext.id, s["actor_type"], s["key"]) ||
+          Router.create_actor(ext, s["actor_type"], s["key"])
 
-      actor = %{id: timer.actor_id, org_id: timer.org_id, extension_id: ext.id}
+      Router.insert_delivery(actor, %{
+        kind: "schedule",
+        dedupe: "schedule:#{timer.name}:#{at}",
+        subscription: "schedule:" <> timer.name,
+        payload: %{
+          "event" =>
+            Events.synthetic("schedule", timer.name, %{"schedule" => timer.name, "at" => at},
+              at: timer.fire_at
+            )
+        }
+      })
+
+      Deliveries.wake(actor)
       now = Bree.Clock.now()
       Deliveries.put_timer(actor, "schedule", s["id"], next_at(s, now), now)
     end

@@ -48,11 +48,13 @@ defmodule Bree.Tasks do
          {:ok, fetched} <- fetch(repo, base.branch),
          {:ok, env} <- Builds.pick_environment(fetched.environments, blank(attrs[:environment])) do
       build = env && Builds.for_task(org, principal, repo, env, fetched)
-      create(org, principal, origin, opts[:agent], changeset, repo, base, env, build, fetched)
+      create(org, principal, origin, opts, changeset, repo, base, env, build, fetched)
     end
   end
 
-  defp create(org, principal, origin, front, changeset, repo, base, env, build, fetched) do
+  defp create(org, principal, origin, opts, changeset, repo, base, env, build, fetched) do
+    front = opts[:agent]
+
     {:ok, task} =
       Repo.transact(fn ->
         agent = Agents.create_agent!(org, nil, "task")
@@ -75,6 +77,24 @@ defmodule Bree.Tasks do
             status: "working"
           )
           |> Repo.insert!()
+
+        # An extension's task is its own from the start (ADR 0030).
+        if o = opts[:extension_origin] do
+          Bree.Extensions.Actions.Origins.insert(
+            Map.merge(o, %{org_id: org.id, kind: "task", ref: task.id})
+          )
+
+          if o[:call],
+            do:
+              Bree.Extensions.Actions.Origins.insert(
+                Map.merge(o, %{
+                  org_id: org.id,
+                  kind: "task_call",
+                  ref: o.call <> "=" <> task.id,
+                  tools: []
+                })
+              )
+        end
 
         {:ok, task}
       end)

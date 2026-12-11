@@ -38,12 +38,15 @@ defmodule Bree.Events.Tasks do
 
     # The actor that started the task hears how it goes directly.
     if origin do
-      Bree.Extensions.Router.insert_delivery(
-        %{id: origin.actor_id, org_id: task.org_id, extension_id: origin.extension_id},
-        %{kind: "task", dedupe: "task:#{event.id}", event_id: event.id, event_seq: event.seq}
-      )
+      Repo.transact(fn ->
+        Bree.Extensions.Router.insert_delivery(
+          %{id: origin.actor_id, org_id: task.org_id, extension_id: origin.extension_id},
+          %{kind: "task", dedupe: "task:#{event.id}", event_id: event.id, event_seq: event.seq}
+        )
 
-      Bree.Extensions.Deliveries.wake_id(task.org_id, origin.actor_id)
+        Bree.Extensions.Deliveries.wake_id(task.org_id, origin.actor_id)
+        {:ok, :ok}
+      end)
     end
 
     :ok

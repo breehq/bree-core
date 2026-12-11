@@ -21,6 +21,7 @@ defmodule Bree.Extensions.Actor do
     field :lease_attempt, :integer, default: 0
     field :lease_token_hash, :binary, redact: true
     field :lease_delivery_id, :binary_id
+    field :lease_hops, :integer, default: 0
     field :lease_expires_at, :utc_datetime_usec
     field :parked_reason, :string
     field :parked_at, :utc_datetime_usec

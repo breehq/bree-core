@@ -9,6 +9,7 @@ defmodule Bree.Extensions.Conditions do
   """
 
   @operators ~w(in prefix exists contains not)
+  @max_keys 100
 
   @doc "Validates conditions from a manifest. Returns `:ok` or `{:error, message}`."
   @spec validate(term) :: :ok | {:error, String.t()}
@@ -180,8 +181,14 @@ defmodule Bree.Extensions.Conditions do
     |> Enum.reduce([""], fn part, acc ->
       case Regex.run(~r/^\{([^{}]+)\}$/, part) do
         [_, path] ->
-          values = event |> values(path) |> Enum.filter(&keyable?/1) |> Enum.uniq()
-          for prefix <- acc, v <- values, do: prefix <> to_string(v)
+          values =
+            event
+            |> values(path)
+            |> Enum.filter(&keyable?/1)
+            |> Enum.uniq()
+            |> Enum.take(@max_keys)
+
+          for(prefix <- acc, v <- values, do: prefix <> to_string(v)) |> Enum.take(@max_keys)
 
         nil ->
           Enum.map(acc, &(&1 <> part))
@@ -189,7 +196,11 @@ defmodule Bree.Extensions.Conditions do
     end)
     |> Enum.uniq()
     |> Enum.filter(&(byte_size(&1) <= 1000))
+    |> Enum.take(@max_keys)
   end
+
+  @doc "At most this many keys come from one template and one event."
+  def max_keys, do: @max_keys
 
   defp keyable?(v), do: (is_binary(v) and v != "") or is_integer(v)
 end

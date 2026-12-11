@@ -105,10 +105,17 @@ defmodule Bree.Extensions.Actions.Tasks do
   end
 
   defp started(ctx, attrs, tools, seq) do
-    case Tasks.start(ctx.on_behalf_of || ctx.principal, attrs) do
+    origin = %{
+      extension_id: ctx.extension.id,
+      actor_id: ctx.actor.id,
+      tools: tools,
+      event_id: ctx.event_id,
+      hops: ctx.hops + 1,
+      call: "#{ctx.delivery_id}:#{seq}"
+    }
+
+    case Tasks.start(ctx.on_behalf_of || ctx.principal, attrs, extension_origin: origin) do
       {:ok, task} ->
-        Origins.record(ctx, "task", task.id, tools)
-        Origins.record(ctx, "task_call", "#{ctx.delivery_id}:#{seq}=#{task.id}")
         {:ok, %{"task" => view(task)}}
 
       {:error, {:existing, tasks}} ->

@@ -135,7 +135,8 @@ defmodule Bree.GoldenCase do
                server: true
              )},
             {BreeWeb.Webhooks, [server: true, ip: {127, 0, 0, 1}, port: hooks2]},
-            {:peer_oban_queues, [events: 5, extensions: 10, provisioning: 5]}
+            {:peer_oban_queues,
+             [events: 5, extensions: 10, extension_routing: 3, provisioning: 5]}
           ],
         app: true
       )

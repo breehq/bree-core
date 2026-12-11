@@ -156,7 +156,8 @@ defmodule Bree.Extensions.SlackRouting do
         from o in "extension_origins",
           where:
             o.org_id == type(^ctx.org_id, :binary_id) and o.kind == "slack_thread" and
-              o.ref == ^"#{connection.team_id}:#{channel}:#{thread}"
+              o.ref == ^"#{connection.team_id}:#{channel}:#{thread}" and
+              o.extension_id == type(^ctx.extension.id, :binary_id)
       )
 
       Bree.Slack.Threads.take(connection, event)

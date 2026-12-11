@@ -104,7 +104,7 @@ defmodule Bree.Extensions do
         data: %{extension: extension.name, digest: digest, origin: origin}
       )
 
-      new = Manifest.new_permissions(version.permissions, active && active.permissions)
+      new = Manifest.new_approval(version.manifest, active && active.manifest)
       {:ok, {version, new}}
     end)
     |> case do
@@ -141,35 +141,44 @@ defmodule Bree.Extensions do
   """
   def approve(%Scope{principal: %{role: "owner", kind: "human"} = owner, org: org}, version_id) do
     Repo.transact(fn ->
-      case Repo.get(Version, version_id) do
-        %Version{status: "pending"} = v ->
-          v = Repo.update!(Ecto.Changeset.change(v, approved_by_id: owner.id, approved_at: now()))
-
-          Audit.record!(org.id, "extension.approved",
-            principal_id: owner.id,
-            subject: v,
-            data: %{
-              digest: v.digest,
-              permissions: Enum.map(Manifest.describe(v.permissions), &Tuple.to_list/1)
-            }
-          )
-
-          activate(v)
-
-        %Version{status: status} ->
-          {:error, {:not_pending, status}}
-
-        nil ->
-          {:error, :not_found}
+      with {:ok, id} <- Ecto.UUID.cast(version_id),
+           %Version{} = found <- Repo.get(Version, id) do
+        # One decision at a time per extension: the row lock orders them.
+        Repo.one!(from e in Extension, where: e.id == ^found.extension_id, lock: "FOR UPDATE")
+        approve_locked(Repo.get!(Version, id), owner, org)
+      else
+        _ -> {:error, :not_found}
       end
     end)
   end
 
   def approve(_scope, _version_id), do: {:error, :not_an_owner}
 
+  # Pending versions, and superseded ones (to roll back), can be approved.
+  defp approve_locked(v, owner, org) do
+    case v do
+      %Version{status: status} = v when status in ["pending", "superseded"] ->
+        v = Repo.update!(Ecto.Changeset.change(v, approved_by_id: owner.id, approved_at: now()))
+
+        Audit.record!(org.id, "extension.approved",
+          principal_id: owner.id,
+          subject: v,
+          data: %{
+            digest: v.digest,
+            approved: Enum.map(Manifest.approval(v.manifest), &Tuple.to_list/1)
+          }
+        )
+
+        activate(v)
+
+      %Version{status: status} ->
+        {:error, {:not_pending, status}}
+    end
+  end
+
   @doc "Declines a pending version, for an owner."
   def decline(%Scope{principal: %{role: "owner", kind: "human"} = owner, org: org}, version_id) do
-    case Repo.get(Version, version_id) do
+    case uuid(version_id) && Repo.get(Version, version_id) do
       %Version{status: "pending"} = v ->
         v = Repo.update!(Ecto.Changeset.change(v, status: "declined"))
         Audit.record!(org.id, "extension.declined", principal_id: owner.id, subject: v)
@@ -178,7 +187,7 @@ defmodule Bree.Extensions do
       %Version{status: status} ->
         {:error, {:not_pending, status}}
 
-      nil ->
+      _ ->
         {:error, :not_found}
     end
   end
@@ -191,9 +200,13 @@ defmodule Bree.Extensions do
   defp activate(%Version{} = v) do
     extension = Repo.get!(Extension, v.extension_id)
 
+    # The approved version replaces the active one, and older pending
+    # versions (and their buttons) can't be approved any more.
     Repo.update_all(
       from(o in Version,
-        where: o.extension_id == ^v.extension_id and o.status == "active" and o.id != ^v.id
+        where:
+          o.extension_id == ^v.extension_id and o.status in ["active", "pending"] and
+            o.id != ^v.id
       ),
       set: [status: "superseded", updated_at: now()]
     )
@@ -320,7 +333,7 @@ defmodule Bree.Extensions do
 
   def unpark(%Scope{principal: %{role: "owner"} = owner, org: org}, actor_id, opts) do
     Repo.transact(fn ->
-      case Repo.get(Actor, actor_id) do
+      case uuid(actor_id) && Repo.get(Actor, actor_id) do
         %Actor{status: "parked"} = actor ->
           head =
             Repo.one(
@@ -355,7 +368,7 @@ defmodule Bree.Extensions do
         %Actor{} ->
           {:error, :not_parked}
 
-        nil ->
+        _ ->
           {:error, :not_found}
       end
     end)
@@ -374,6 +387,13 @@ defmodule Bree.Extensions do
 
   defp sort_keys(l) when is_list(l), do: Enum.map(l, &sort_keys/1)
   defp sort_keys(v), do: v
+
+  defp uuid(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, _} -> true
+      :error -> false
+    end
+  end
 
   defp sha256(s), do: :crypto.hash(:sha256, s) |> Base.encode16(case: :lower)
   defp now, do: DateTime.utc_now()

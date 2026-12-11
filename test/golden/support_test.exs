@@ -31,7 +31,19 @@ defmodule Bree.Golden.SupportTest do
 
   test "a customer's thread is answered by the extension's agent, which looks them up, reports a bug, and hands off on request",
        ctx do
-    {:ok, _} = Bree.Secrets.put(ctx.scope, "admin-api", "secret", "admin-token-golden")
+    {:ok, _} =
+      Bree.Secrets.set(
+        ctx.scope,
+        "admin-api",
+        "admin-token-golden",
+        %{
+          "egress" => %{
+            "hosts" => ["admin.acme.test"],
+            "header" => "Authorization",
+            "prefix" => "Bearer ",
+            "for" => ["extensions"]
+          }
+        }, grant: true)
 
     FakeAPI.answer(:golden_admin, fn
       %{path: "/customers"} = r ->
