@@ -187,12 +187,12 @@ defmodule Bree.Extensions.Actions.GitHub do
 
         if method != "GET", do: audit(ctx, repo, method, path, status)
 
-        {:ok,
-         %{
-           "status" => status,
-           "headers" => headers(resp),
-           "body" => body
-         }}
+        if status in 200..299 do
+          {:ok, %{"status" => status, "headers" => headers(resp), "body" => body}}
+        else
+          {:error, "failed", "GitHub answered #{method} #{path} with #{status}",
+           %{"status" => status, "body" => body}}
+        end
 
       {:error, e} ->
         {:error, "failed", "GitHub couldn't be reached: #{Exception.message(e)}"}

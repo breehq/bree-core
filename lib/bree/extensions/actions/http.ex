@@ -188,7 +188,11 @@ defmodule Bree.Extensions.Actions.HTTP do
               )
             end
 
-            {:ok, %{"status" => status, "body" => resp_body}}
+            if status in 200..299,
+              do: {:ok, %{"status" => status, "body" => resp_body}},
+              else:
+                {:error, "failed", "#{uri.host} answered #{method} with #{status}",
+                 %{"status" => status, "body" => resp_body}}
         end
 
       {:error, e} ->
