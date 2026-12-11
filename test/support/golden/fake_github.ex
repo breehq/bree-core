@@ -249,6 +249,13 @@ defmodule Bree.Golden.FakeGitHub do
       [_n, "comments"] ->
         {201, %{"id" => next_id(), "body" => body["body"]}}
 
+      [n, "requested_reviewers"] ->
+        {201,
+         %{
+           "number" => String.to_integer(n),
+           "requested_reviewers" => Enum.map(body["reviewers"] || [], &%{"login" => &1})
+         }}
+
       _ ->
         {404, %{message: "Not Found"}}
     end

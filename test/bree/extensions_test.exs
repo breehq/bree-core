@@ -595,4 +595,32 @@ defmodule Bree.ExtensionsTest do
                Repo.all(Bree.Events.Event)
     end
   end
+
+  describe "budgets" do
+    test "concurrent starts can't take more slots than the limit", ctx do
+      install(ctx)
+      ext = Repo.one!(Bree.Extensions.Extension)
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      actor = Repo.one!(Actor)
+      act_ctx = %Bree.Extensions.Actions.Context{org_id: ctx.org.id, extension: ext, actor: actor, hops: 0, event_id: nil}
+      parent = self()
+
+      results =
+        for _ <- 1..8 do
+          Task.async(fn ->
+            Ecto.Adapters.SQL.Sandbox.allow(Bree.Repo.Postgres, parent, self())
+            Repo.put_org(ctx.org.id)
+            Bree.Extensions.Budget.take(act_ctx, "tasks", 2, fn -> 0 end)
+          end)
+        end
+        |> Task.await_many()
+
+      assert Enum.count(results, &match?({:ok, _}, &1)) == 2
+      assert Enum.count(results, &(&1 == :limited)) == 6
+      {:ok, ref} = Enum.find(results, &match?({:ok, _}, &1))
+      Bree.Extensions.Budget.free(act_ctx, "tasks", ref)
+      assert {:ok, _} = Bree.Extensions.Budget.take(act_ctx, "tasks", 2, fn -> 0 end)
+    end
+  end
 end

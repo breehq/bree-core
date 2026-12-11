@@ -66,20 +66,27 @@ defmodule Bree.Extensions.AgentRuns do
          :ok <- budget(ctx, perms),
          {:ok, checkout} <- checkout(ctx, args) do
       if args["supersede"] == true, do: supersede(ctx, name)
-      launch(ctx, args, seq, name, tools, checkout)
+
+      case Bree.Extensions.Budget.take(ctx, "agents", perms["max_concurrent"], fn ->
+             running(ctx)
+           end) do
+        :limited ->
+          {:error, "limited",
+           "the extension already has #{perms["max_concurrent"]} agents running",
+           %{"retry_after" => 30}}
+
+        {:ok, slot} ->
+          try do
+            launch(ctx, args, seq, name, tools, checkout)
+          after
+            Bree.Extensions.Budget.free(ctx, "agents", slot)
+          end
+      end
     end
   end
 
   defp budget(ctx, perms) do
     since = DateTime.add(DateTime.utc_now(), -86_400, :second)
-
-    running =
-      Repo.aggregate(
-        from(r in "extension_agent_runs",
-          where: r.extension_id == type(^ctx.extension.id, :binary_id) and r.status == "running"
-        ),
-        :count
-      )
 
     today =
       Repo.aggregate(
@@ -90,10 +97,6 @@ defmodule Bree.Extensions.AgentRuns do
       )
 
     cond do
-      running >= perms["max_concurrent"] ->
-        {:error, "limited", "the extension already has #{running} agents running",
-         %{"retry_after" => 30}}
-
       today >= perms["per_day"] ->
         {:error, "limited", "the extension ran #{today} agents in the last day, its limit",
          %{"retry_after" => 3600}}
@@ -101,6 +104,15 @@ defmodule Bree.Extensions.AgentRuns do
       true ->
         :ok
     end
+  end
+
+  defp running(ctx) do
+    Repo.aggregate(
+      from(r in "extension_agent_runs",
+        where: r.extension_id == type(^ctx.extension.id, :binary_id) and r.status == "running"
+      ),
+      :count
+    )
   end
 
   defp checkout(_ctx, %{"repository" => nil}), do: {:ok, nil}
