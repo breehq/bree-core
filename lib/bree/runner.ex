@@ -27,6 +27,19 @@ defmodule Bree.Runner do
   @doc "Streams the harness's session files from one sandbox into another, before its session is configured."
   @callback copy_session(from :: target, to :: target, harness :: String.t(), cwd :: String.t()) ::
               {:ok, map()} | error
+  @doc """
+  One HTTP request to the service on `port` inside the sandbox. `{:ok, %{status, body}}`
+  is the service's own answer, whatever its status; an error is the runner's.
+  """
+  @callback proxy(
+              target,
+              method :: :get | :post,
+              port :: pos_integer(),
+              path :: String.t(),
+              body :: binary() | nil,
+              timeout_ms :: pos_integer()
+            ) ::
+              {:ok, %{status: integer(), body: binary()}} | error
   @doc "Streams the log after `after_seq` for up to `wait` seconds, calling `fun` for each entry."
   @callback stream_log(target, non_neg_integer(), non_neg_integer(), (map() -> any())) ::
               :ok | error
@@ -74,4 +87,7 @@ defmodule Bree.Runner do
     do: impl().copy_session(from, to, harness, cwd)
 
   def stream_log(t, after_seq, wait, fun), do: impl().stream_log(t, after_seq, wait, fun)
+
+  def proxy(t, method, port, path, body, timeout_ms),
+    do: impl().proxy(t, method, port, path, body, timeout_ms)
 end

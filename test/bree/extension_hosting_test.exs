@@ -1,0 +1,450 @@
+defmodule Bree.ExtensionHostingTest do
+  use BreeWeb.ConnCase, async: false
+  use Oban.Testing, repo: Bree.Repo.Postgres
+
+  import Mox
+  import Ecto.Query
+  import Bree.TestExtensions, only: [manifest: 0, manifest: 1, pull_request: 2]
+
+  alias Bree.{Events, Extensions, Repo, Scope}
+  alias Bree.Builds.Build
+  alias Bree.Extensions.{Actor, Deliveries, Host, Hosting, HostedWorker, Router, Version}
+
+  setup :set_mox_global
+  setup :verify_on_exit!
+
+  setup do
+    {:ok, org} =
+      Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
+
+    {ada_user, ada} = Bree.Fixtures.member!(org, "ada", "owner")
+    {bob_user, bob} = Bree.Fixtures.member!(org, "bob")
+    Repo.put_org(org.id)
+
+    Repo.get_by(Bree.Accounts.Principal, org_id: org.id, kind: "bree") ||
+      Repo.insert!(%Bree.Accounts.Principal{
+        org_id: org.id,
+        kind: "bree",
+        handle: "bree",
+        name: "Bree"
+      })
+
+    repo = Bree.Fixtures.github!(org, ada)
+    Bree.Fixtures.link_github!(ada_user, "ada")
+    Bree.Fixtures.link_github!(bob_user, "bob")
+    Bree.Fixtures.stub_github([])
+
+    start_supervised!(Bree.FakeRunner)
+    stub_with(Bree.RunnerMock, Bree.FakeRunner)
+    {:ok, sandboxes} = Agent.start_link(fn -> %{builds: %{}, forks: %{}, handler: nil} end)
+
+    test = self()
+
+    stub(Bree.SubstrateMock, :fork_actor, fn "acme", name, _template, tag ->
+      Agent.update(sandboxes, &put_in(&1, [:forks, name], tag))
+      send(test, {:forked, name, tag})
+      {:ok, %{name: name}}
+    end)
+
+    stub(Bree.SubstrateMock, :put_egress_policy, fn "acme", name, rules ->
+      send(test, {:egress, name, rules})
+      {:ok, %{}}
+    end)
+
+    stub(Bree.SubstrateMock, :delete_actor, fn "acme", name ->
+      send(test, {:deleted, name})
+      {:ok, %{}}
+    end)
+
+    stub(Bree.SubstrateMock, :suspend_actor, fn "acme", name, :async ->
+      send(test, {:suspended, name})
+      {:ok, %{}}
+    end)
+
+    # Each sandbox's extension-worker answers as `bree-extension host` would,
+    # with the extensions of the build it was forked from.
+    Bree.FakeRunner.serve_services(fn {_, actor}, "extension-worker", spec ->
+      only = get_in(spec, ["env", "BREE_EXTENSION"])
+
+      fn method, path, body ->
+        state = Agent.get(sandboxes, & &1)
+        built = state.builds[state.forks[actor]] || %{}
+        built = if only, do: Map.take(built, [only]), else: built
+
+        case {method, String.split(path, "/", trim: true)} do
+          {:get, []} ->
+            {200, %{"protocol" => 1, "extensions" => built |> Map.keys() |> Enum.sort()}}
+
+          {:post, [name, "describe"]} when is_map_key(built, name) ->
+            {200, built[name]}
+
+          {:post, [name, "handle"]} when is_map_key(built, name) ->
+            body = Jason.decode!(body)
+            send(test, {:handled, actor, body})
+            {200, (state.handler || fn _, _ -> %{} end).(actor, body)}
+
+          _ ->
+            {404, %{"error" => "no route #{path}"}}
+        end
+      end
+    end)
+
+    on_exit(fn -> Bree.Clock.reset() end)
+
+    %{
+      org: org,
+      ada: ada,
+      bob: bob,
+      repo: repo,
+      scope: Scope.new(org, ada),
+      member: Scope.new(org, bob),
+      sandboxes: sandboxes
+    }
+  end
+
+  @service %{"run" => "npx bree-extension host --root /opt/extensions", "port" => 8080}
+
+  # A ready build of the extensions environment at `contents`, holding `extensions` by name.
+  defp built(ctx, contents, extensions, opts \\ []) do
+    tag = "warm-" <> contents
+
+    Agent.update(ctx.sandboxes, &put_in(&1, [:builds, tag], extensions))
+
+    Repo.insert!(%Build{
+      org_id: ctx.org.id,
+      repository_id: ctx.repo.id,
+      environment: "extensions",
+      principal_id: Repo.get_by!(Bree.Accounts.Principal, org_id: ctx.org.id, kind: "bree").id,
+      tree: String.duplicate("a", 64),
+      ref: "refs/heads/main",
+      commit: commit(contents),
+      digest: "digest-" <> contents,
+      contents: contents,
+      status: "ready",
+      template: "template-" <> contents,
+      warm_tag: tag,
+      runtime: %{"services" => %{"extension-worker" => opts[:service] || @service}},
+      finished_at: DateTime.utc_now()
+    })
+  end
+
+  defp commit(contents), do: :crypto.hash(:sha, contents) |> Base.encode16(case: :lower)
+
+  # A push of `contents` to main by `sender`, as GitHub delivers it and the push job handles it.
+  defp pushed(ctx, contents, sender, type \\ "User") do
+    stub(Bree.BuilderMock, :fetch_git, fn _, _, "main", _ ->
+      {:ok,
+       %{
+         tree: String.duplicate("a", 64),
+         commit: commit(contents),
+         ref: "refs/heads/main",
+         environments: ["extensions"],
+         digests: %{"extensions" => "digest-" <> contents},
+         contents: %{"extensions" => contents}
+       }}
+    end)
+
+    delivery = UUIDv7.generate()
+    connection = Repo.get!(Bree.Git.Repository, ctx.repo.id).connection_id
+
+    {:ok, _} =
+      Events.GitHub.record(connection, delivery, "push", %{
+        "ref" => "refs/heads/main",
+        "after" => commit(contents),
+        "repository" => %{"id" => 555, "full_name" => "acme/api"},
+        "sender" => %{"login" => sender, "type" => type}
+      })
+
+    :ok = Hosting.pushed(Repo.get!(Bree.Git.Repository, ctx.repo.id), "main", delivery)
+    drain()
+  end
+
+  defp drain do
+    Oban.drain_queue(queue: :extension_routing, with_recursion: true)
+  end
+
+  defp configure(ctx) do
+    {:ok, _host} = Hosting.configure(ctx.scope, "acme/api")
+    # The sync job reads the head; the tests push it themselves.
+    Repo.delete_all(Oban.Job)
+  end
+
+  defp version(name, digest_prefix \\ "build:") do
+    Repo.one!(
+      from v in Version,
+        join: e in Bree.Extensions.Extension,
+        on: e.id == v.extension_id,
+        where: e.name == ^name and like(v.digest, ^(digest_prefix <> "%")),
+        order_by: [desc: v.inserted_at],
+        limit: 1
+    )
+  end
+
+  defp worker_of(%Version{id: id}), do: Repo.get_by!(HostedWorker, version_id: id)
+
+  defp route_and_run(ctx) do
+    Router.route(ctx.org.id)
+    for a <- Repo.all(Actor), a.status == "active", do: Deliveries.run(ctx.org.id, a.id)
+    :ok
+  end
+
+  defp github(ctx, event, payload) do
+    connection = Repo.get!(Bree.Git.Repository, ctx.repo.id).connection_id
+    {:ok, e} = Events.GitHub.record(connection, UUIDv7.generate(), event, payload)
+    e
+  end
+
+  defp call_action(token, headers) do
+    conn =
+      Enum.reduce(headers, build_conn(), fn {k, v}, c -> put_req_header(c, k, v) end)
+      |> put_req_header("bree-token", token)
+      |> put_req_header("content-type", "application/json")
+      |> post("/ext/v1/log", Jason.encode!(%{"level" => "info", "message" => "hello"}))
+
+    {conn.status, Jason.decode!(conn.resp_body)}
+  end
+
+  defp jwt(actor),
+    do: "Bearer " <> Bree.ActorJWT.sign(Bree.ActorJWT.claims("acme", actor))
+
+  describe "configuring" do
+    test "only an owner, in person, names the extensions repository", ctx do
+      assert {:error, :not_an_owner} = Hosting.configure(ctx.member, "acme/api")
+      assert {:error, :not_found} = Hosting.configure(ctx.scope, "acme/nope")
+      assert {:error, _} = Hosting.configure(ctx.scope, "acme/api", "Not An Env")
+
+      assert {:ok, %Host{status: "waiting", environment: "extensions"}} =
+               Hosting.configure(ctx.scope, "acme/api")
+
+      assert [%{args: %{"host_id" => _}}] = all_enqueued(worker: Bree.Jobs.ExtensionHostSync)
+      assert {:error, :not_an_owner} = Hosting.disable(ctx.member)
+      assert :ok = Hosting.disable(ctx.scope)
+      assert Hosting.show(ctx.scope) == nil
+    end
+  end
+
+  describe "deploying" do
+    test "an install waits for an owner; its worker alone serves it, and its calls must come from that worker",
+         ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest(), "other" => manifest(%{"name" => "other"})})
+      pushed(ctx, "v1", "ada")
+
+      host = Repo.one!(Host)
+      assert host.status == "deployed"
+      assert host.head_pushed_by_id == ctx.ada.id
+
+      # The extensions are listed and described in a throwaway sandbox with no egress.
+      assert_received {:forked, "xd-" <> _ = lister, "warm-v1"}
+      assert_received {:egress, ^lister, []}
+      assert_received {:deleted, ^lister}
+
+      v = version("review-loop")
+      assert v.status == "pending"
+      assert v.origin == "build"
+      assert v.merged_by_id == ctx.ada.id
+      assert v.worker_url == nil
+
+      worker = worker_of(v)
+      assert worker.status == "ready"
+      target = {"acme", worker.actor_name}
+
+      assert Bree.FakeRunner.services(target)["extension-worker"]["env"] == %{
+               "BREE_EXTENSION" => "review-loop"
+             }
+
+      assert_received {:egress, name, [rule]} when name == worker.actor_name
+      assert rule == Bree.Agents.Provisioner.core_rule()
+      refute version("other").id == v.id
+      refute worker_of(version("other")).actor_name == worker.actor_name
+
+      {:ok, v} = Extensions.approve(ctx.scope, v.id)
+      assert v.status == "active"
+
+      test = self()
+
+      Agent.update(ctx.sandboxes, fn s ->
+        %{
+          s
+          | handler: fn actor, body ->
+              token = body["delivery"]["token"]
+              assert body["api"] == "http://core.test.svc:80/ext/v1"
+
+              send(
+                test,
+                {:calls, actor,
+                 [
+                   call_action(token, []),
+                   call_action(token, [{"authorization", jwt("t-someone-else")}]),
+                   call_action(token, [{"authorization", jwt(actor)}])
+                 ]}
+              )
+
+              %{"state" => %{"seen" => true}}
+            end
+        }
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 7))
+      route_and_run(ctx)
+
+      actor = worker.actor_name
+      assert_received {:handled, ^actor, %{"delivery" => %{"kind" => "event"}}}
+      assert_received {:calls, ^actor, [no_identity, someone_else, own]}
+      assert {403, %{"error" => %{"code" => "denied"}}} = no_identity
+      assert {403, %{"error" => %{"code" => "denied"}}} = someone_else
+      assert {200, %{"ok" => true}} = own
+      assert Repo.one!(from a in Actor, where: a.key == "pr:555#7").state == %{"seen" => true}
+
+      assert {:handle, 8080, "/review-loop/handle"} in Enum.map(
+               Bree.FakeRunner.proxied(target),
+               fn {m, p, path} -> {if(m == :post, do: :handle, else: m), p, path} end
+             )
+    end
+
+    test "an upgrade a member merged that needs nothing new goes live once its worker is ready; anything more waits",
+         ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v1} = Extensions.approve(ctx.scope, version("review-loop").id)
+
+      built(ctx, "v2", %{
+        "review-loop" => manifest(%{"sdk" => %{"name" => "test", "version" => "2"}})
+      })
+
+      pushed(ctx, "v2", "bob")
+      v2 = version("review-loop")
+      assert v2.status == "active"
+      assert v2.merged_by_id == ctx.bob.id
+      assert Repo.reload!(v1).status == "superseded"
+
+      more =
+        manifest(%{
+          "permissions" => %{
+            "repositories" => ["acme/api"],
+            "github" => %{"pull_requests" => "write", "checks" => "read", "contents" => "read"}
+          }
+        })
+
+      built(ctx, "v3", %{"review-loop" => more})
+      pushed(ctx, "v3", "bob")
+      assert version("review-loop").status == "pending"
+
+      built(ctx, "v4", %{
+        "review-loop" => manifest(%{"sdk" => %{"name" => "test", "version" => "4"}})
+      })
+
+      pushed(ctx, "v4", "mallory")
+      v4 = version("review-loop")
+      assert v4.status == "pending"
+      assert v4.merged_by_id == nil
+
+      built(ctx, "v5", %{
+        "review-loop" => manifest(%{"sdk" => %{"name" => "test", "version" => "5"}})
+      })
+
+      pushed(ctx, "v5", "some-app[bot]", "Bot")
+      assert version("review-loop").status == "pending"
+      assert Repo.reload!(v2).status == "active"
+    end
+
+    test "the same extension again deploys nothing new; one the head no longer has is paused",
+         ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest(), "other" => manifest(%{"name" => "other"})})
+      pushed(ctx, "v1", "ada")
+      for name <- ["review-loop", "other"], do: Extensions.approve(ctx.scope, version(name).id)
+      before = Repo.aggregate(Version, :count)
+
+      pushed(ctx, "v1", "bob")
+      assert Repo.aggregate(Version, :count) == before
+
+      built(ctx, "v2", %{"review-loop" => manifest()})
+      pushed(ctx, "v2", "bob")
+
+      other = Extensions.get(ctx.scope, "other")
+      assert other.status == "paused"
+      assert other.paused_reason == "removed from acme/api"
+      assert version("review-loop").status == "active"
+    end
+
+    test "a build that is no longer the head's doesn't deploy, and the head's failed build is the host's error",
+         ctx do
+      configure(ctx)
+      pushed(ctx, "v1", "ada")
+      assert Repo.one!(Host).status == "waiting"
+
+      stale = built(ctx, "v0", %{"review-loop" => manifest()})
+      assert :ok = Hosting.deploy(ctx.org.id, stale.id)
+      assert Repo.all(Version) == []
+
+      failed =
+        built(ctx, "v1", %{})
+        |> Ecto.Changeset.change(status: "failed", error: "npm ci failed")
+        |> Repo.update!()
+
+      Hosting.build_finished(failed)
+      assert %Host{status: "failed", error: "the build of " <> rest} = Repo.one!(Host)
+      assert rest =~ "npm ci failed"
+    end
+
+    test "an environment without an extension-worker service, or a worker that describes itself differently, fails",
+         ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()}, service: %{"image" => "x", "port" => 1})
+      pushed(ctx, "v1", "ada")
+      assert %Host{status: "failed", error: error} = Repo.one!(Host)
+      assert error =~ "no extension-worker command service"
+
+      built(ctx, "v2", %{"review-loop" => manifest()})
+      pushed(ctx, "v2", "ada")
+      v = version("review-loop")
+
+      # The worker's build now answers with another manifest.
+      Agent.update(
+        ctx.sandboxes,
+        &put_in(&1, [:builds, "warm-v2", "review-loop", "state_version"], 9)
+      )
+
+      worker = worker_of(v) |> Ecto.Changeset.change(status: "starting") |> Repo.update!()
+      assert {:error, message} = Hosting.start_worker(ctx.org.id, worker.id)
+      assert message =~ "describes itself differently"
+      assert Repo.reload!(worker).status == "failed"
+      assert Repo.reload!(v).status == "pending"
+    end
+  end
+
+  describe "the sweep" do
+    test "suspends idle workers, retires those of versions no longer live and deletes their sandboxes",
+         ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v1} = Extensions.approve(ctx.scope, version("review-loop").id)
+      old = worker_of(v1)
+
+      Hosting.sweep(60_000, 60_000)
+      refute_received {:suspended, _}
+
+      Hosting.sweep(0, 60_000)
+      name = old.actor_name
+      assert_received {:suspended, ^name}
+      assert Repo.reload!(old).suspended_at
+
+      built(ctx, "v2", %{
+        "review-loop" => manifest(%{"sdk" => %{"name" => "test", "version" => "2"}})
+      })
+
+      pushed(ctx, "v2", "bob")
+      assert Repo.reload!(v1).status == "superseded"
+
+      Hosting.sweep(60_000, 0)
+      assert Repo.reload!(old).status == "retired"
+      Hosting.sweep(60_000, 0)
+      assert_received {:deleted, ^name}
+      assert Repo.reload!(old).status == "deleted"
+      assert worker_of(version("review-loop")).status == "ready"
+    end
+  end
+end

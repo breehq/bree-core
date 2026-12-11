@@ -117,7 +117,8 @@ defmodule Bree.Extensions do
     end
   end
 
-  defp ensure_extension(org_id, name) do
+  @doc false
+  def ensure_extension(org_id, name) do
     case Repo.get_by(Extension, org_id: org_id, name: name) do
       %Extension{} = e ->
         e
@@ -174,6 +175,41 @@ defmodule Bree.Extensions do
       %Version{status: status} ->
         {:error, {:not_pending, status}}
     end
+  end
+
+  @doc """
+  Makes a version Bree built live without an owner, as a merge by a member
+  allows when it upgrades a live version and needs nothing that version
+  wasn't approved for. An install, or anything else, stays pending for an
+  owner.
+  """
+  def deploy_merged(%Version{merged_by_id: merged_by} = version) when is_binary(merged_by) do
+    Repo.transact(fn ->
+      Repo.one!(from e in Extension, where: e.id == ^version.extension_id, lock: "FOR UPDATE")
+      v = Repo.get!(Version, version.id)
+      extension = Repo.get!(Extension, v.extension_id)
+      active = active_version(extension)
+
+      cond do
+        v.status != "pending" ->
+          {:error, {:not_pending, v.status}}
+
+        active == nil ->
+          {:error, :needs_approval}
+
+        Manifest.new_approval(v.manifest, active && active.manifest) != [] ->
+          {:error, :needs_approval}
+
+        true ->
+          Audit.record!(v.org_id, "extension.merged_live",
+            principal_id: merged_by,
+            subject: v,
+            data: %{digest: v.digest, previous: active && active.digest}
+          )
+
+          activate(v)
+      end
+    end)
   end
 
   @doc "Declines a pending version, for an owner."

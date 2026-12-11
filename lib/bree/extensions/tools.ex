@@ -67,7 +67,7 @@ defmodule Bree.Extensions.Tools do
 
         body = %{
           "protocol" => 1,
-          "api" => Deliveries.api_url(),
+          "api" => Deliveries.api_url(version),
           "call" => %{
             "id" => lease.call_id,
             "token" => Base.url_encode64(lease.token, padding: false),

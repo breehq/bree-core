@@ -33,17 +33,26 @@ defmodule Bree.Jobs.Push do
         repo ->
           meta = [org_id: repo.org_id, repository: repo.path, branch: branch]
 
-          case Builds.on_push(repo, branch) do
-            {:ok, []} ->
-              Logger.info("push: every environment is built already", meta)
-
-            {:ok, ids} ->
-              Logger.info("push: building #{length(ids)} environments", meta)
-
-            {:error, e} ->
-              {:error, "fetching #{branch} of #{repo.path} failed: #{inspect(e)}"}
+          with :ok <- build(repo, branch, meta) do
+            case Bree.Extensions.Hosting.pushed(repo, branch, job.args["delivery"]) do
+              :ok -> :ok
+              {:error, e} -> {:error, "recording #{repo.path}'s head failed: #{inspect(e)}"}
+            end
           end
       end
     end)
+  end
+
+  defp build(repo, branch, meta) do
+    case Builds.on_push(repo, branch) do
+      {:ok, []} ->
+        Logger.info("push: every environment is built already", meta)
+
+      {:ok, ids} ->
+        Logger.info("push: building #{length(ids)} environments", meta)
+
+      {:error, e} ->
+        {:error, "fetching #{branch} of #{repo.path} failed: #{inspect(e)}"}
+    end
   end
 end

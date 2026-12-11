@@ -96,6 +96,9 @@ defmodule BreeWeb.Router do
     post "/tasks/:id/cancel", TaskController, :cancel
     get "/tasks/:id/events", TaskController, :events
     get "/activity", ActivityController, :show
+    get "/extension-hosting", ExtensionController, :hosting
+    put "/extension-hosting", ExtensionController, :hosting_set
+    delete "/extension-hosting", ExtensionController, :hosting_off
     get "/extensions", ExtensionController, :index
     post "/extensions", ExtensionController, :create
     get "/extensions/:name", ExtensionController, :show

@@ -14,7 +14,17 @@ defmodule BreeWeb.Api.ExtensionController do
   alias BreeWeb.Api.Errors
 
   plug :require_scope,
-       "setup" when action in [:create, :approve, :decline, :pause, :resume, :unpark]
+       "setup"
+       when action in [
+              :create,
+              :approve,
+              :decline,
+              :pause,
+              :resume,
+              :unpark,
+              :hosting_set,
+              :hosting_off
+            ]
 
   def action(conn, opts),
     do: Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
@@ -71,6 +81,57 @@ defmodule BreeWeb.Api.ExtensionController do
 
   def create(conn, _params),
     do: Errors.send_error(conn, 400, "invalid", "url and secret are required")
+
+  def hosting(conn, _params) do
+    case Extensions.Hosting.show(conn.assigns.scope) do
+      nil -> json(conn, %{hosting: nil})
+      shown -> json(conn, %{hosting: shown})
+    end
+  end
+
+  def hosting_set(conn, %{"repository" => path} = params) when is_binary(path) do
+    case Extensions.Hosting.configure(
+           conn.assigns.scope,
+           path,
+           params["environment"] || "extensions"
+         ) do
+      {:ok, _host} ->
+        json(conn, %{hosting: Extensions.Hosting.show(conn.assigns.scope)})
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(conn, 403, "forbidden", "only an owner, in person, can set this")
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no connected repository #{path}")
+
+      {:error, :ambiguous} ->
+        Errors.send_error(
+          conn,
+          409,
+          "conflict",
+          "#{path} names more than one repository; add its host"
+        )
+
+      {:error, message} when is_binary(message) ->
+        Errors.send_error(conn, 422, "invalid", message)
+    end
+  end
+
+  def hosting_set(conn, _params),
+    do: Errors.send_error(conn, 400, "invalid", "repository is required")
+
+  def hosting_off(conn, _params) do
+    case Extensions.Hosting.disable(conn.assigns.scope) do
+      :ok ->
+        json(conn, %{hosting: nil})
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no extensions repository is set")
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(conn, 403, "forbidden", "only an owner, in person, can do this")
+    end
+  end
 
   def approve(conn, %{"id" => id}), do: decide(conn, id, &Extensions.approve/2)
   def decline(conn, %{"id" => id}), do: decide(conn, id, &Extensions.decline/2)
@@ -222,6 +283,8 @@ defmodule BreeWeb.Api.ExtensionController do
       digest: v.digest,
       status: v.status,
       origin: v.origin,
+      build_id: v.build_id,
+      merged_by_id: v.merged_by_id,
       permissions: lines(Manifest.describe(v.permissions)),
       approved_at: v.approved_at,
       inserted_at: v.inserted_at

@@ -50,7 +50,9 @@ defmodule Bree.Golden.IncidentTest do
             "prefix" => "Bearer ",
             "for" => ["extensions"]
           }
-        }, grant: true)
+        },
+        grant: true
+      )
 
     FakeAPI.answer(:golden_deploy, fn _ -> {202, %{"rolled_back" => true}} end)
     Bree.FakeRunner.hold_all()

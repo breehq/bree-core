@@ -137,6 +137,15 @@ defmodule Bree.Agents.Provisioner do
     }
   end
 
+  @doc "The egress rule that lets a sandbox reach the core, with its actor JWT as `Authorization`."
+  def core_rule, do: tool_gateway_rule()
+
+  @doc "The core's base URL as sandboxes reach it."
+  def core_url do
+    uri = URI.parse(config()[:tool_gateway_url])
+    "#{uri.scheme}://#{uri.host}:#{uri.port}"
+  end
+
   defp tool_gateway_rule do
     uri = URI.parse(config()[:tool_gateway_url])
 

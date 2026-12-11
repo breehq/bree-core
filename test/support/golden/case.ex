@@ -240,6 +240,85 @@ defmodule Bree.GoldenCase do
     Map.put(worker, :version, version)
   end
 
+  @doc """
+  Installs `entries` (directories of the extensions repository) the way an
+  organization does: as its extensions repository, built by Bree, each
+  extension in a sandbox of its own forked from the build, approved by the
+  owner. Returns the versions, in the order given.
+  """
+  def install_hosted(ctx, entries) do
+    alias Bree.Golden.{Builder, Sandbox}
+
+    Sandbox.start(root: Sandbox.repository(entries), proxy: ctx.proxy)
+    Bree.FakeRunner.serve_services(&Sandbox.serve/3)
+    Mox.stub(Bree.SubstrateMock, :fork_actor, fn _, name, _, _ -> {:ok, %{name: name}} end)
+
+    ExUnit.Callbacks.on_exit(fn ->
+      Sandbox.stop()
+      Builder.clear()
+    end)
+
+    Builder.define("extensions", "golden-extensions", "golden-contents")
+
+    bree =
+      Repo.get_by(Bree.Accounts.Principal, org_id: ctx.org.id, kind: "bree") ||
+        Repo.insert!(%Bree.Accounts.Principal{
+          org_id: ctx.org.id,
+          kind: "bree",
+          handle: "bree",
+          name: "Bree"
+        })
+
+    Repo.insert!(%Bree.Builds.Build{
+      org_id: ctx.org.id,
+      repository_id: ctx.repo.id,
+      environment: "extensions",
+      principal_id: bree.id,
+      tree: String.duplicate("a", 64),
+      ref: "refs/heads/main",
+      commit: Builder.commit(),
+      digest: "golden-extensions",
+      contents: "golden-contents",
+      status: "ready",
+      template: "golden-extensions-template",
+      warm_tag: "golden-extensions-warm",
+      runtime: %{
+        "services" => %{
+          "extension-worker" => %{"run" => "npx bree-extension host", "port" => 8080}
+        }
+      },
+      finished_at: DateTime.utc_now()
+    })
+
+    {:ok, _} = Bree.Extensions.Hosting.configure(ctx.scope, ctx.repo.path)
+    names = Enum.map(entries, &Path.basename/1)
+
+    versions =
+      eventually(
+        fn ->
+          found =
+            Repo.all(
+              from v in Bree.Extensions.Version,
+                join: e in Bree.Extensions.Extension,
+                on: e.id == v.extension_id,
+                join: w in Bree.Extensions.HostedWorker,
+                on: w.version_id == v.id,
+                where: v.origin == "build" and w.status == "ready",
+                select: {e.name, v}
+            )
+            |> Map.new()
+
+          Enum.all?(names, &Map.has_key?(found, &1)) && Enum.map(names, &found[&1])
+        end,
+        1_200
+      )
+
+    for v <- versions do
+      {:ok, v} = Bree.Extensions.approve(ctx.scope, v.id)
+      v
+    end
+  end
+
   @doc "Sends a GitHub webhook to one of the nodes, alternating. Asserts it was taken."
   def github(ctx, event, payload) do
     url = Enum.random(ctx.hooks)

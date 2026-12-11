@@ -240,6 +240,9 @@ defmodule Bree.TestCluster.Runner do
   def copy_files(from, to, body), do: call(:copy_files, [from, to, body])
   @impl true
   def copy_session(from, to, harness, cwd), do: call(:copy_session, [from, to, harness, cwd])
+  @impl true
+  def proxy(t, method, port, path, body, timeout_ms),
+    do: call(:proxy, [t, method, port, path, body, timeout_ms])
 
   @impl true
   def stream_log(t, after_seq, _wait, fun) do
@@ -254,6 +257,7 @@ end
 defmodule Bree.TestCluster.Substrate do
   @moduledoc "The peer's Substrate: every sandbox it's asked for exists."
   def create_actor(_atespace, name, _template), do: {:ok, %{name: name}}
+  def fork_actor(_atespace, name, _template, _tag), do: {:ok, %{name: name}}
   def put_egress_policy(_atespace, _name, _rules), do: {:ok, %{}}
   def suspend_actor(_atespace, _name, _mode), do: {:ok, %{}}
   def get_actor(_atespace, name), do: {:ok, %Bree.Substrate.Actor{name: name, state: :running}}

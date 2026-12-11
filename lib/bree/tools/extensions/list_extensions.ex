@@ -11,7 +11,7 @@ defmodule Bree.Tools.Extensions.ListExtensions do
   @impl true
   def description,
     do:
-      "Lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, and how many of its actors are parked."
+      "Lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, its recent versions with their workers, and how many of its actors are parked. Also the extensions repository Bree deploys from, and its last deploy."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
@@ -25,6 +25,7 @@ defmodule Bree.Tools.Extensions.ListExtensions do
 
     {:ok,
      %{
+       "hosting" => hosting(scope),
        "extensions" =>
          for %{extension: e, version: v} <- Extensions.list(scope) do
            %{
@@ -43,10 +44,31 @@ defmodule Bree.Tools.Extensions.ListExtensions do
              "schedules" => v && Enum.map(v.manifest["schedules"], &"#{&1["id"]}: #{&1["cron"]}"),
              "permissions" =>
                v && Enum.map(Manifest.describe(v.permissions), fn {a, d} -> "#{a}: #{d}" end),
+             "versions" => versions(e),
              "parked_actors" => length(Extensions.actors(e, %{status: "parked"}))
            }
          end
      }}
+  end
+
+  defp hosting(scope) do
+    with %{} = h <- Extensions.Hosting.show(scope) do
+      Map.take(h, [:repository, :environment, :status, :error, :head_commit])
+    end
+  end
+
+  defp versions(e) do
+    for v <- Enum.take(Extensions.versions(e), 5) do
+      worker = Bree.Repo.get_by(Bree.Extensions.HostedWorker, version_id: v.id)
+
+      %{
+        "digest" => v.digest,
+        "status" => v.status,
+        "origin" => v.origin,
+        "worker" => worker && %{"status" => worker.status, "error" => worker.error},
+        "at" => v.inserted_at
+      }
+    end
   end
 
   defp actions(nil), do: ""

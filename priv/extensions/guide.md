@@ -13,6 +13,6 @@ An extension is code your organization installs to program Bree: workflow on eve
 
 ## Developing one
 1. Look at what the organization receives: the `list_event_types` and `event_samples` tools show real event types, payload shapes and redacted samples.
-2. Write the extension in its own directory of the extensions repository, with tests: `@bree/extension/testing` runs handlers against recorded events with every call scripted, no network. `t.assertDeterministic` checks retries are safe.
-3. Run `npm test`, then open a pull request. A person merges it; an owner approves its permissions.
-4. Once it runs, `list_extensions` and `extension_deliveries` show what it did, and why anything failed. A delivery that fails repeatedly parks its actor until an owner retries or skips it.
+2. Write the extension in `extensions/<name>` of the extensions repository (the directory is named after the extension), with tests: `@bree/extension/testing` runs handlers against recorded events with every call scripted, no network. `t.assertDeterministic` checks retries are safe.
+3. Run `npm test`, then open a pull request. A person merges it, and Bree builds the repository and runs each extension in a sandbox of its own. A new extension, or one asking for more, waits for an owner's approval; an upgrade asking for nothing new goes live when a member merges it. A merge by you or another agent never puts a version live by itself.
+4. Once it runs, `list_extensions` shows each version, where it came from and whether its worker is up, and `extension_deliveries` shows what it did, and why anything failed. A delivery that fails repeatedly parks its actor until an owner retries or skips it.
