@@ -17,13 +17,18 @@ defmodule Bree.GitProviders.GitHub.App do
   @code ~r/^[A-Za-z0-9_-]{1,128}$/
   @name ~r/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,33}$/
 
+  # The superset extensions may be granted (ADR 0030): each extension's token is narrowed to its own.
   @permissions %{
     "contents" => "write",
     "pull_requests" => "write",
     "issues" => "write",
-    "metadata" => "read"
+    "metadata" => "read",
+    "checks" => "write",
+    "statuses" => "write",
+    "actions" => "read"
   }
-  @events ~w(issue_comment issues pull_request pull_request_review pull_request_review_comment push)
+  @events ~w(issue_comment issues pull_request pull_request_review pull_request_review_comment push
+             check_suite check_run status workflow_run)
 
   def get, do: Repo.system(fn -> Repo.get_by(GitApp, provider: "github", host: host()) end)
 
