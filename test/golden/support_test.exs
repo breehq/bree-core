@@ -43,7 +43,9 @@ defmodule Bree.Golden.SupportTest do
             "prefix" => "Bearer ",
             "for" => ["extensions"]
           }
-        }, grant: true)
+        },
+        grant: true
+      )
 
     FakeAPI.answer(:golden_admin, fn
       %{path: "/customers"} = r ->
