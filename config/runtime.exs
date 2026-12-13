@@ -109,10 +109,29 @@ if config_env() == :prod do
 
   maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
 
+  # A database outside the cluster is reached over TLS, its certificate checked
+  # against this CA and its host name.
+  database_ssl =
+    case System.get_env("DATABASE_CA_FILE") do
+      nil ->
+        false
+
+      ca_file ->
+        [
+          verify: :verify_peer,
+          cacertfile: ca_file,
+          server_name_indication: String.to_charlist(URI.parse(database_url).host),
+          customize_hostname_check: [
+            match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+          ]
+        ]
+    end
+
   config :bree, Bree.Repo.Postgres,
     url: database_url,
     pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
-    socket_options: maybe_ipv6
+    socket_options: maybe_ipv6,
+    ssl: database_ssl
 
   secret_key_base =
     System.get_env("SECRET_KEY_BASE") ||
