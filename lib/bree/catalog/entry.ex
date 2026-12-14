@@ -2,7 +2,7 @@ defmodule Bree.Catalog.Entry do
   @moduledoc """
   One capability in the catalog (ADR 0013). `type` is `:tool` (a platform
   tool, from its module), `:capability` (something people do through the CLI
-  and the API) or `:procedure` (multi-step know-how, also served as a skill).
+  and the API) or `:procedure` (multi-step know-how).
   `agents` are the kinds of agent that can do it themselves; `[]` means people do it.
   """
 
@@ -21,8 +21,7 @@ defmodule Bree.Catalog.Entry do
     always_load: false,
     keywords: [],
     cli: [],
-    api: [],
-    files: []
+    api: []
   ]
 
   @type t :: %__MODULE__{
@@ -39,7 +38,6 @@ defmodule Bree.Catalog.Entry do
           always_load: boolean,
           keywords: [String.t()],
           cli: [String.t()],
-          api: [String.t()],
-          files: [String.t()]
+          api: [String.t()]
         }
 end

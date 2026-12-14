@@ -2,9 +2,8 @@ defmodule Bree.Catalog.Procedures do
   @moduledoc """
   Bree's procedures: multi-step know-how, one directory each under
   `priv/skills/<name>/`, a `SKILL.md` with `name` and `description`
-  frontmatter, and any supporting files (ADR 0013). The core serves them as
-  skills over MCP to harnesses that load skills from a server, and as
-  `procedure` entries in the catalog, through `bree_help`, to every harness.
+  frontmatter, and any supporting files (ADR 0013). Agents get them as
+  `procedure` entries in the catalog, through `bree_help`.
   """
 
   alias Bree.Catalog.Entry
@@ -65,7 +64,6 @@ defmodule Bree.Catalog.Procedures do
         title: String.replace(name, "-", " "),
         what: meta["description"],
         steps: body,
-        files: files(name) |> Map.keys() |> Enum.reject(&(&1 == "SKILL.md")) |> Enum.sort(),
         agents: [:front, :task, :run],
         keywords: String.split(name, "-")
       }

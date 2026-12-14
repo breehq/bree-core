@@ -5,7 +5,7 @@ description: Write, test and ship a Bree extension, or change one. Use when aske
 
 # Write an extension
 
-1. Read `references/guide.md` (the `extension_guide` tool returns the same text). It covers the model: raw events, subscriptions as data, workflow instances, waits, journaled effects and permissions.
+1. Call the `extension_guide` tool and read the guide. It covers the model: raw events, subscriptions as data, workflow instances, waits, journaled effects and permissions.
 2. See what the organization receives: `list_event_types`, then `event_samples` for the types you'll subscribe to. Use the samples as test inputs. For Slack, `slack_channels` turns a channel name into its id.
 3. See what's installed: `list_extensions` shows each extension, its versions and the extensions repository Bree deploys from. With no extensions repository, an owner runs `bree extensions hosting set <repository>` first.
 4. Work in a task in the extensions repository, in `extensions/<name>`. The directory, the `package.json` name and `extension({ name })` match. Write tests with `@breehq/extension/testing` and check retries with `t.assertDeterministic`.
