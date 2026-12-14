@@ -4,6 +4,7 @@ defmodule Bree.Extensions.Version do
   described and the permissions it needs. `origin` is `url` for a worker
   registered by URL, or `build` for one Bree built from the organization's
   extensions repository (`build_id`), which runs in a worker of its own.
+  `approval_error` says why no owner could be asked to approve it.
   """
   use Bree.Schema
 
@@ -24,6 +25,7 @@ defmodule Bree.Extensions.Version do
     field :approved_by_id, :binary_id
     field :approved_at, :utc_datetime_usec
     field :merged_by_id, :binary_id
+    field :approval_error, :string
     timestamps()
   end
 

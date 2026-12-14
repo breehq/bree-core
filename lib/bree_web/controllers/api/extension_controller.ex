@@ -9,8 +9,9 @@ defmodule BreeWeb.Api.ExtensionController do
   use BreeWeb, :controller
 
   import BreeWeb.Api.Auth
+  import Ecto.Query
   alias Bree.{Extensions, Repo}
-  alias Bree.Extensions.{Actor, Catalog, Delivery, Journal, Manifest, Version}
+  alias Bree.Extensions.{Actor, Approvals, Catalog, Delivery, Journal, Manifest, Version}
   alias BreeWeb.Api.Errors
 
   plug :require_scope,
@@ -30,11 +31,11 @@ defmodule BreeWeb.Api.ExtensionController do
     do: Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
 
   def index(conn, _params) do
+    list = Extensions.list(conn.assigns.scope)
+    label = label(conn, Enum.map(list, & &1.version))
+
     json(conn, %{
-      extensions:
-        Enum.map(Extensions.list(conn.assigns.scope), fn %{extension: e, version: v} ->
-          summary(e, v)
-        end)
+      extensions: Enum.map(list, fn %{extension: e, version: v} -> summary(e, v, label) end)
     })
   end
 
@@ -45,11 +46,29 @@ defmodule BreeWeb.Api.ExtensionController do
 
       e ->
         v = Extensions.active_version(e)
+        versions = Extensions.versions(e)
+        label = label(conn, versions)
+        pending = Enum.filter(versions, &(&1.status == "pending"))
+        approvals = Approvals.status(pending)
 
         json(conn, %{
           extension:
-            Map.merge(summary(e, v), %{
-              versions: Enum.map(Extensions.versions(e), &version/1),
+            Map.merge(summary(e, v, label), %{
+              versions:
+                Enum.map(versions, fn x ->
+                  case Map.fetch(approvals, x.id) do
+                    {:ok, a} ->
+                      version(x, label)
+                      |> Map.put(:approval, %{
+                        asked: a.asked,
+                        error: a.error,
+                        new: lines(Manifest.new_approval(x.manifest, v && v.manifest, label))
+                      })
+
+                    _ ->
+                      version(x, label)
+                  end
+                end),
               manifest: v && v.manifest,
               parked: Enum.map(Extensions.actors(e, %{status: "parked"}), &actor/1)
             })
@@ -60,8 +79,11 @@ defmodule BreeWeb.Api.ExtensionController do
   def create(conn, %{"url" => url, "secret" => secret})
       when is_binary(url) and is_binary(secret) do
     case Extensions.register_url(conn.assigns.scope, url, secret) do
-      {:ok, v, new} ->
-        json(conn, %{version: version(v), new_permissions: lines(new)})
+      {:ok, v, _new} ->
+        active = Extensions.active_version(Repo.get!(Bree.Extensions.Extension, v.extension_id))
+        label = label(conn, [v, active])
+        new = Manifest.new_approval(v.manifest, active && active.manifest, label)
+        json(conn, %{version: version(v, label), new_permissions: lines(new)})
 
       {:error, :url_workers_disabled} ->
         Errors.send_error(
@@ -85,7 +107,32 @@ defmodule BreeWeb.Api.ExtensionController do
   def hosting(conn, _params) do
     case Extensions.Hosting.show(conn.assigns.scope) do
       nil -> json(conn, %{hosting: nil})
-      shown -> json(conn, %{hosting: shown})
+      shown -> json(conn, %{hosting: Map.put(shown, :waiting, waiting(conn.assigns.scope))})
+    end
+  end
+
+  # Versions waiting for an owner, with who was asked or why nobody was.
+  defp waiting(scope) do
+    pending =
+      Repo.all(
+        from v in Version,
+          join: e in Bree.Extensions.Extension,
+          on: e.id == v.extension_id,
+          where: v.org_id == ^scope.org.id and v.status == "pending",
+          order_by: [e.name, v.inserted_at],
+          select: {e.name, v}
+      )
+
+    approvals = Approvals.status(Enum.map(pending, &elem(&1, 1)))
+
+    for {name, v} <- pending do
+      %{
+        extension: name,
+        version_id: v.id,
+        version: v.digest,
+        asked: approvals[v.id].asked,
+        error: approvals[v.id].error
+      }
     end
   end
 
@@ -139,7 +186,7 @@ defmodule BreeWeb.Api.ExtensionController do
   defp decide(conn, id, fun) do
     case fun.(conn.assigns.scope, id) do
       {:ok, v} ->
-        json(conn, %{version: version(v)})
+        json(conn, %{version: version(v, label(conn, [v]))})
 
       {:error, :not_found} ->
         Errors.send_error(conn, 404, "not_found", "no version #{id}")
@@ -157,8 +204,10 @@ defmodule BreeWeb.Api.ExtensionController do
   def resume(conn, %{"name" => name}),
     do: toggle(conn, Extensions.resume(conn.assigns.scope, name))
 
-  defp toggle(conn, {:ok, e}),
-    do: json(conn, %{extension: summary(e, Extensions.active_version(e))})
+  defp toggle(conn, {:ok, e}) do
+    v = Extensions.active_version(e)
+    json(conn, %{extension: summary(e, v, label(conn, [v]))})
+  end
 
   defp toggle(conn, {:error, :not_found}),
     do: Errors.send_error(conn, 404, "not_found", "no such extension")
@@ -249,14 +298,19 @@ defmodule BreeWeb.Api.ExtensionController do
 
   defp int(n), do: n
 
-  defp summary(e, v) do
+  defp label(conn, versions) do
+    ids = for v <- versions, v != nil, id <- Manifest.channels(v.permissions), uniq: true, do: id
+    Bree.Slack.Channels.labeler(conn.assigns.scope.org.id, ids)
+  end
+
+  defp summary(e, v, label) do
     %{
       name: e.name,
       status: e.status,
       paused_reason: e.paused_reason,
       version: v && v.digest,
       sdk: v && v.manifest["sdk"],
-      permissions: v && lines(Manifest.describe(v.permissions)),
+      permissions: v && lines(Manifest.describe(v.permissions, label)),
       subscriptions:
         v &&
           for(
@@ -277,7 +331,7 @@ defmodule BreeWeb.Api.ExtensionController do
     }
   end
 
-  defp version(%Version{} = v),
+  defp version(%Version{} = v, label),
     do: %{
       id: v.id,
       digest: v.digest,
@@ -285,7 +339,7 @@ defmodule BreeWeb.Api.ExtensionController do
       origin: v.origin,
       build_id: v.build_id,
       merged_by_id: v.merged_by_id,
-      permissions: lines(Manifest.describe(v.permissions)),
+      permissions: lines(Manifest.describe(v.permissions, label)),
       approved_at: v.approved_at,
       inserted_at: v.inserted_at
     }

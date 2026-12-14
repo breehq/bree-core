@@ -730,6 +730,17 @@
           feed("📦", `New version of <b>${name}</b>: <code>${esc(e.digest)}</code>`, e.status === "pending" ? "waiting for an owner's approval" : "");
           if (e.status === "pending") caption("📦", `${e.extension} has a version waiting for approval`, "It's new or asks for more than the live version, so an owner approves exactly what's new before it runs.");
           break;
+        case "approval_requested":
+          feed("✉️", `Asked to approve <b>${name}</b> <code>${esc(e.digest)}</code>`, esc((e.asked || []).join(", ")));
+          break;
+        case "approval_undelivered": {
+          const p = x && x.pending.find((p) => p.id === e.version_id);
+          if (p) p.approval_error = e.reason;
+          feed("⚠️", `Nobody could be asked to approve <b>${name}</b> <code>${esc(e.digest)}</code>`,
+            `${esc(e.reason || "")} · an owner approves with: bree extensions approve ${esc(e.version_id)}`, "bad");
+          caption("⚠️", `${e.extension} is waiting for an approval nobody was asked for`, "Bree asks owners in Slack. With Slack disconnected, no owner linked, or every message failing, the version waits until an owner approves it from the CLI.");
+          break;
+        }
         case "approved":
           feed("👍", `<b>${name}</b> <code>${esc(e.digest)}</code> approved${by}`);
           break;
@@ -839,7 +850,7 @@
     $("xlist").innerHTML = exts.length
       ? exts.map((x) => {
           const st = x.status === "paused" ? `<span class="pill parked">paused</span>` : `<span class="pill running">live</span>`;
-          const pend = (x.pending || []).map((p) => `<div class="xpend">Waiting for approval: <code>${esc(p.digest)}</code></div>`).join("");
+          const pend = (x.pending || []).map((p) => `<div class="xpend">Waiting for approval: <code>${esc(p.digest)}</code>${p.approval_error ? `<small>Nobody was asked: ${esc(p.approval_error)}</small>` : ""}</div>`).join("");
           return `<div class="xcard"><div class="a-top"><span class="xname">${esc(x.name)}</span>${st}</div>
             <div class="a-meta"><span>live <code>${esc(x.digest || "none")}</code>${x.origin ? ` · ${esc(x.origin === "build" ? "hosted" : "by URL")}` : ""}</span></div>
             ${x.paused_reason ? `<div class="xerr">${esc(x.paused_reason)}</div>` : ""}${pend}</div>`;

@@ -170,6 +170,7 @@ defmodule Bree.Extensions do
           }
         )
 
+        Bree.Extensions.Approvals.closed(v, "approved", owner.id)
         activate(v)
 
       %Version{status: status} ->
@@ -207,6 +208,7 @@ defmodule Bree.Extensions do
             data: %{digest: v.digest, previous: active && active.digest}
           )
 
+          Bree.Extensions.Approvals.closed(v, "merged_live", merged_by)
           activate(v)
       end
     end)
@@ -218,6 +220,7 @@ defmodule Bree.Extensions do
       %Version{status: "pending"} = v ->
         v = Repo.update!(Ecto.Changeset.change(v, status: "declined"))
         Audit.record!(org.id, "extension.declined", principal_id: owner.id, subject: v)
+        Bree.Extensions.Approvals.closed(v, "declined", owner.id)
         {:ok, v}
 
       %Version{status: status} ->
@@ -238,6 +241,14 @@ defmodule Bree.Extensions do
 
     # The approved version replaces the active one, and older pending
     # versions (and their buttons) can't be approved any more.
+    replaced =
+      Repo.all(
+        from o in Version,
+          where: o.extension_id == ^v.extension_id and o.status == "pending" and o.id != ^v.id
+      )
+
+    for o <- replaced, do: Bree.Extensions.Approvals.closed(o, "superseded", nil)
+
     Repo.update_all(
       from(o in Version,
         where:

@@ -15,7 +15,7 @@ defmodule Bree.Slack do
   alias Bree.Slack.{API, App, Connection}
 
   @bot_scopes ~w(app_mentions:read channels:history groups:history im:history mpim:history
-                 chat:write reactions:write users:read)
+                 chat:write reactions:write users:read channels:read groups:read)
   @bot_events ~w(app_mention message.channels message.groups message.im message.mpim
                  app_uninstalled tokens_revoked user_change)
 
@@ -134,6 +134,45 @@ defmodule Bree.Slack do
         {:unverified, if(is_binary(e), do: e, else: inspect(e))}
     end
   end
+
+  @doc """
+  Brings the install's app at Slack up to date with Bree's manifest: its
+  scopes, events and URLs. With an app configuration token an instance admin
+  generated at Slack, used once and not kept. Workspaces approve new scopes
+  when an owner connects again.
+  """
+  def update_app(%User{} = user, config_token, base, webhooks) do
+    with true <- People.instance_admin?(user) || {:error, :not_an_admin},
+         %App{} = app <- app() || {:error, :no_app} do
+      manifest = manifest(app.name, base, webhooks)
+
+      case API.call(config_token, "apps.manifest.update", %{
+             app_id: app.app_id,
+             manifest: manifest
+           }) do
+        {:ok, _} ->
+          Repo.system(fn ->
+            Audit.record!(nil, "slack.app_updated",
+              user_id: user.id,
+              subject: app,
+              data: %{app_id: app.app_id, scopes: @bot_scopes}
+            )
+          end)
+
+          Logger.info("slack app #{app.app_id} updated", app_id: app.app_id)
+          {:ok, app}
+
+        {:error, {:rate_limited, _}} ->
+          {:error, "Slack is rate-limiting; try again in a minute"}
+
+        {:error, e} ->
+          {:error, "Slack refused: #{e}"}
+      end
+    end
+  end
+
+  @doc "The scopes Bree's bot asks a workspace for."
+  def bot_scopes, do: @bot_scopes
 
   ## Connecting a workspace
 
@@ -256,7 +295,8 @@ defmodule Bree.Slack do
     end
   end
 
-  defp only_connection(scope) do
+  @doc "The organization's one active workspace, or why there isn't one."
+  def only_connection(scope) do
     case Enum.filter(connections(scope), &(&1.status == "active")) do
       [connection] -> {:ok, connection}
       [] -> {:error, "the organization has no Slack workspace connected: bree slack connect"}
@@ -485,6 +525,23 @@ defmodule Bree.Slack do
   end
 
   def principal_for(_connection, _), do: :unlinked
+
+  @doc "The Slack user a principal linked in the connection's workspace, or nil."
+  def linked_user(%Connection{} = connection, %Principal{user_id: user_id})
+      when is_binary(user_id) do
+    provider = identity_provider(connection.team_id)
+
+    Repo.system(fn ->
+      Repo.one(
+        from i in Identity,
+          where: i.provider == ^provider and i.user_id == ^user_id,
+          select: i.subject,
+          limit: 1
+      )
+    end)
+  end
+
+  def linked_user(_connection, _principal), do: nil
 
   @doc "Where Sign in with Slack starts, to link a person's Slack account."
   def link_url(team_id, redirect_uri, state, nonce) do

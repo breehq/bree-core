@@ -45,6 +45,7 @@ defmodule BreeWeb.Router do
     get "/orgs", OrgController, :index
     post "/orgs", OrgController, :create
     post "/slack/app", SlackController, :create_app
+    patch "/slack/app", SlackController, :update_app
     post "/git/app/webhook", GitAppController, :webhook
   end
 
@@ -53,6 +54,7 @@ defmodule BreeWeb.Router do
 
     get "/org", CurrentOrgController, :show
     get "/slack", SlackController, :show
+    get "/slack/channels", SlackController, :channels
     delete "/slack/connections/:team_id", SlackController, :disconnect
     get "/git/connections", GitController, :connections
     post "/git/connections/:provider", GitController, :connect
