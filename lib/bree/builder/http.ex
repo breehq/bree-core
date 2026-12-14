@@ -188,6 +188,18 @@ defmodule Bree.Builder.HTTP do
   end
 
   @impl true
+  def source_entries(org_id, tree) do
+    with {:ok, %{"entries" => entries}} when is_list(entries) <-
+           retrying(fn ->
+             request(:get, "/v0/orgs/#{org_id}/sources/#{URI.encode(tree)}",
+               receive_timeout: :timer.minutes(2)
+             )
+           end) do
+      {:ok, entries}
+    end
+  end
+
+  @impl true
   def evict_tool_cache(org_id, name) do
     with {:ok, _} <-
            retrying(fn ->
