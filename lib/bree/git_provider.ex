@@ -91,6 +91,10 @@ defmodule Bree.GitProvider do
   @callback pull_request(Bree.Git.Connection.t(), Bree.Git.Repository.t(), acting, pos_integer) ::
               {:ok, pull_request} | {:error, :not_found | String.t()}
 
+  @doc "Refs whose tip is `commit`: the heads of pull requests (merge requests), then branches."
+  @callback refs_at(Bree.Git.Connection.t(), Bree.Git.Repository.t(), commit :: String.t()) ::
+              {:ok, [String.t()]} | {:error, String.t()}
+
   @doc "The repository's URL for git's smart HTTP protocol."
   @callback clone_url(Bree.Git.Repository.t()) :: String.t()
 

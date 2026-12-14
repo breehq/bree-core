@@ -11,6 +11,8 @@ defmodule Bree.Git do
 
   ## Linking a person's account
 
+  @commit ~r/^[0-9a-f]{40}$/
+
   @doc "Links the person's provider account to their user and keeps the tokens that act as them."
   @spec link(Ecto.UUID.t(), module, People.identity_info(), UserTokens.tokens()) ::
           {:ok, People.Identity.t()} | {:error, :linked_to_someone_else | :other_account_linked}
@@ -209,8 +211,32 @@ defmodule Bree.Git do
     end
   end
 
-  @doc "Fetches `ref` of the repository (its default branch when nil) into the organization's source store."
-  def fetch(%Repository{} = repo, ref) do
+  @doc "Fetches `ref` of the repository (a branch, tag or commit; its default branch when nil) into the organization's source store."
+  def fetch(%Repository{} = repo, ref) when is_binary(ref) do
+    if ref =~ @commit, do: fetch_commit(repo, ref), else: fetch_ref(repo, ref)
+  end
+
+  def fetch(%Repository{} = repo, nil), do: fetch_ref(repo, nil)
+
+  # Fetches go by ref, so a commit is fetched through a ref whose tip it is,
+  # and the fetched commit is checked: the ref may have moved since.
+  defp fetch_commit(repo, commit) do
+    with {:ok, connection, provider} <- connection_of(repo),
+         {:ok, refs} <- provider.refs_at(connection, repo, commit) do
+      none =
+        {:error,
+         "no branch or pull request of #{repo.path} points at #{String.slice(commit, 0, 12)} any more"}
+
+      Enum.reduce_while(refs, none, fn ref, none ->
+        case fetch_ref(repo, ref) do
+          {:ok, %{commit: ^commit} = fetched} -> {:halt, {:ok, fetched}}
+          _ -> {:cont, none}
+        end
+      end)
+    end
+  end
+
+  defp fetch_ref(%Repository{} = repo, ref) do
     with {:ok, provider} <- provider(repo.provider),
          %Connection{} = connection <-
            Repo.with_org(repo.org_id, fn -> Repo.get(Connection, repo.connection_id) end) ||

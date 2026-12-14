@@ -158,6 +158,29 @@ defmodule Bree.GitProviders.GitHub do
     end
   end
 
+  @impl true
+  def refs_at(connection, repo, commit) do
+    base = "/repositories/#{repo.external_id}/commits/#{commit}"
+
+    with {:ok, token} <-
+           api_token(connection, repo, :app, %{"contents" => "read", "pull_requests" => "read"}),
+         {:ok, pulls} <- list(token, base <> "/pulls"),
+         {:ok, branches} <- list(token, base <> "/branches-where-head") do
+      {:ok,
+       for(p <- pulls, get_in(p, ["head", "sha"]) == commit, do: "refs/pull/#{p["number"]}/head") ++
+         for(%{"name" => name} <- branches, do: "refs/heads/" <> name)}
+    end
+  end
+
+  defp list(token, path) do
+    case App.user_get(token, path) do
+      {:ok, items} when is_list(items) -> {:ok, items}
+      {:ok, _} -> {:ok, []}
+      {:error, :not_found} -> {:ok, []}
+      {:error, message} -> {:error, message}
+    end
+  end
+
   defp api_token(_connection, _repo, {:user, token}, _permissions), do: {:ok, token}
 
   defp api_token(%{external_id: installation}, %{external_id: repo_id}, :app, permissions) do
