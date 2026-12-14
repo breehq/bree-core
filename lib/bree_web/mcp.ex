@@ -7,7 +7,6 @@ defmodule BreeWeb.MCP do
 
   alias Bree.Tools
   alias Bree.Tools.Context
-  alias BreeWeb.MCP.Skills
 
   @versions ["2025-06-18", "2025-03-26"]
   @latest hd(@versions)
@@ -54,20 +53,6 @@ defmodule BreeWeb.MCP do
 
   defp request("ping", _params, _ctx), do: {:ok, %{}}
 
-  defp request("skills/list", _params, _ctx), do: {:ok, Skills.list()}
-
-  defp request("skills/get", %{"uri" => uri}, _ctx) when is_binary(uri),
-    do: invalid(Skills.get(uri))
-
-  defp request("resources/read", %{"uri" => uri}, _ctx) when is_binary(uri),
-    do: invalid(Skills.read(uri))
-
-  defp request("resources/list", _params, _ctx), do: {:ok, %{resources: Skills.resources()}}
-  defp request("resources/templates/list", _params, _ctx), do: {:ok, %{resourceTemplates: []}}
-
-  defp request(method, _params, _ctx) when method in ["skills/get", "resources/read"],
-    do: {:error, -32602, "Invalid params: uri is required"}
-
   defp request("tools/list", _params, ctx) do
     tools =
       for tool <- Tools.list(ctx) do
@@ -97,13 +82,8 @@ defmodule BreeWeb.MCP do
 
   defp capabilities,
     do: %{
-      tools: %{listChanged: false},
-      resources: %{listChanged: false},
-      extensions: Skills.capability()
+      tools: %{listChanged: false}
     }
-
-  defp invalid({:ok, result}), do: {:ok, result}
-  defp invalid({:error, message}), do: {:error, -32602, message}
 
   defp always_load?(tool) when is_atom(tool), do: Map.get(tool.catalog(), :always_load, false)
   defp always_load?(_tool), do: false

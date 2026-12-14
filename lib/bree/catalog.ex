@@ -250,9 +250,8 @@ defmodule Bree.Catalog do
 
   defp how_to_use(%Entry{type: :procedure} = e),
     do: %{
-      "use" => "follow the steps (also the skill bree:#{e.id} where skills load from Bree)",
-      "steps" => e.steps,
-      "files" => e.files
+      "use" => "follow the steps",
+      "steps" => e.steps
     }
 
   defp other_agent("front", kinds) do

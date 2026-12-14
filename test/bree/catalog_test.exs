@@ -79,7 +79,7 @@ defmodule Bree.CatalogTest do
       assert named -- routes == [], "catalog entries naming routes that don't exist"
     end
 
-    test "procedures are skills with a name matching their directory and a description" do
+    test "procedures have a name matching their directory and a description" do
       assert ["change-environment", "request-network-access", "write-an-extension"] --
                Procedures.names() == []
 
@@ -212,13 +212,13 @@ defmodule Bree.CatalogTest do
     end
 
     test "a procedure comes with its steps", c do
-      assert [%{"status" => "available", "steps" => steps, "files" => files} | _] =
+      assert [%{"status" => "available", "steps" => steps} | _] =
                ask(c, "task", "request-network-access")
 
       assert steps =~ "network_policy"
-      assert files == []
 
-      assert [%{"files" => ["references/guide.md"]} | _] = ask(c, "front", "write-an-extension")
+      assert [%{"steps" => guide_steps} | _] = ask(c, "front", "write-an-extension")
+      assert guide_steps =~ "extension_guide"
     end
 
     test "a tool's status agrees with whether it's offered, for every kind", c do
