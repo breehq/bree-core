@@ -634,6 +634,170 @@ defmodule Bree.ExtensionsTest do
     end
   end
 
+  describe "slack" do
+    setup ctx do
+      test = self()
+
+      Req.Test.stub(Bree.Slack.API, fn conn ->
+        method = conn.request_path |> String.split("/") |> List.last()
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+        params =
+          if String.starts_with?(body, "{"), do: Jason.decode!(body), else: URI.decode_query(body)
+
+        send(test, {:slack, method, params})
+
+        Req.Test.json(
+          conn,
+          case method do
+            "oauth.v2.access" ->
+              %{
+                ok: true,
+                access_token: "xoxb-1",
+                refresh_token: "xoxe-1",
+                expires_in: 43_200,
+                bot_user_id: "UBREE",
+                app_id: "A1",
+                team: %{id: "T0TEAM", name: "Acme Slack"},
+                is_enterprise_install: false
+              }
+
+            "chat.postMessage" ->
+              channel = if params["channel"] =~ ~r/^U/, do: "D0DIRECT", else: params["channel"]
+              %{ok: true, channel: channel, ts: "999.#{System.unique_integer([:positive])}"}
+
+            _ ->
+              %{ok: true}
+          end
+        )
+      end)
+
+      Repo.system(fn ->
+        Repo.insert!(%Bree.Slack.App{
+          app_id: "A1",
+          client_id: "1.2",
+          name: "Bree",
+          created_by_id: ctx.ada.user_id
+        })
+      end)
+
+      Bree.InstanceSecrets.put("slack.client_secret", "client-secret", nil)
+
+      {:ok, connection} =
+        Bree.Slack.install(ctx.scope, "code", "https://bree.test/slack/installed")
+
+      %{connection: connection}
+    end
+
+    test "an extension posts in granted channels, and replies in threads it owns or started anywhere",
+         ctx do
+      install(
+        ctx,
+        manifest(%{
+          "permissions" => %{
+            "repositories" => ["acme/api"],
+            "slack" => %{"post" => ["C0POST"], "dm" => true}
+          }
+        }),
+        fn body ->
+          {:ok, dm} = act(body, "slack.dm", %{"slack_user" => "UADA", "text" => "hi"}, 1)
+
+          started =
+            act(body, "slack.post", %{"thread" => dm, "text" => "in my own thread"}, 2)
+
+          owned =
+            act(
+              body,
+              "slack.post",
+              %{"thread" => %{"channel" => "C0OWNED", "ts" => "1.1"}, "text" => "owned"},
+              3
+            )
+
+          foreign =
+            act(
+              body,
+              "slack.post",
+              %{"thread" => %{"channel" => "C0OTHER", "ts" => "2.2"}, "text" => "no"},
+              4
+            )
+
+          channel = act(body, "slack.post", %{"channel" => "C0OTHER", "text" => "no"}, 5)
+          granted = act(body, "slack.post", %{"channel" => "C0POST", "text" => "yes"}, 6)
+          send(test_pid(), {:results, started, owned, foreign, channel, granted})
+          %{}
+        end
+      )
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      pr = instance("pr:555#1")
+      extension = Repo.one!(Bree.Extensions.Extension)
+
+      Bree.Extensions.Actions.Origins.insert(%{
+        org_id: ctx.org.id,
+        extension_id: extension.id,
+        workflow_instance_id: pr.id,
+        kind: "slack_thread",
+        ref: "T0TEAM:C0OWNED:1.1"
+      })
+
+      Deliveries.run(ctx.org.id, pr.id)
+
+      assert_received {:results, started, owned, foreign, channel, granted}
+      assert {:ok, %{"channel" => "D0DIRECT"}} = started
+      assert {:ok, %{"channel" => "C0OWNED"}} = owned
+      assert {:error, "denied", msg} = foreign
+      assert msg =~ "doesn't own that thread"
+      assert {:error, "denied", _} = channel
+      assert {:ok, %{"channel" => "C0POST"}} = granted
+    end
+
+    test "another extension's thread still needs the channel granted", ctx do
+      install(
+        ctx,
+        manifest(%{
+          "permissions" => %{"repositories" => ["acme/api"], "slack" => %{"post" => []}}
+        }),
+        fn body ->
+          send(
+            test_pid(),
+            {:result,
+             act(
+               body,
+               "slack.post",
+               %{"thread" => %{"channel" => "C0OWNED", "ts" => "1.1"}, "text" => "x"},
+               1
+             )}
+          )
+
+          %{}
+        end
+      )
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      pr = instance("pr:555#1")
+
+      other =
+        Repo.insert!(%Bree.Extensions.Extension{
+          org_id: ctx.org.id,
+          name: "someone-else",
+          principal_id: ctx.ada.id
+        })
+
+      Bree.Extensions.Actions.Origins.insert(%{
+        org_id: ctx.org.id,
+        extension_id: other.id,
+        workflow_instance_id: pr.id,
+        kind: "slack_thread",
+        ref: "T0TEAM:C0OWNED:1.1"
+      })
+
+      Deliveries.run(ctx.org.id, pr.id)
+      assert_received {:result, {:error, "denied", _}}
+    end
+  end
+
   describe "connectors" do
     defp linear_manifest do
       manifest(%{

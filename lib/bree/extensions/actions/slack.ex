@@ -1,7 +1,7 @@
 defmodule Bree.Extensions.Actions.Slack do
   @moduledoc """
-  Slack for extensions: posting and updating in channels it was granted, and
-  direct messages when granted. A button may carry an **intent**: the exact
+  Slack for extensions: posting and updating in channels it was granted, in
+  threads it owns or started, and direct messages when granted. A button may carry an **intent**: the exact
   action a click by a member authorizes, stored by the core when it's posted
   (ADR 0030). A click on any of an extension's buttons is an event for the
   workflow instance that posted it.
@@ -15,8 +15,8 @@ defmodule Bree.Extensions.Actions.Slack do
   @max_buttons 5
 
   def call(ctx, "slack.post", args, _seq) do
-    with {:ok, channel, thread_ts} <- where_to(ctx, args),
-         {:ok, connection, token} <- connection(ctx),
+    with {:ok, connection, token} <- connection(ctx),
+         {:ok, channel, thread_ts} <- where_to(ctx, connection, args),
          :ok <- may_own(ctx, connection, channel, thread_ts, args["own_thread"] == true),
          {:ok, blocks} <- blocks(ctx, args) do
       params = %{
@@ -115,21 +115,29 @@ defmodule Bree.Extensions.Actions.Slack do
   defp owned?(nil, _ctx), do: false
   defp owned?(origin, ctx), do: origin.extension_id == ctx.extension.id
 
-  defp where_to(ctx, %{"thread" => %{"channel" => ch, "ts" => ts}})
+  # A thread the extension owns, or started with its own post, needs no `post` grant.
+  defp where_to(ctx, connection, %{"thread" => %{"channel" => ch, "ts" => ts}})
        when is_binary(ch) and is_binary(ts) do
-    if ch in ctx.version.permissions["slack"]["post"],
+    if ch in ctx.version.permissions["slack"]["post"] or thread_owned?(ctx, connection, ch, ts),
       do: {:ok, ch, ts},
-      else: {:error, "denied", "the extension may not post in #{ch}"}
+      else: {:error, "denied", "the extension may not post in #{ch}, and doesn't own that thread"}
   end
 
-  defp where_to(ctx, %{"channel" => ch}) when is_binary(ch) do
+  defp where_to(ctx, _connection, %{"channel" => ch}) when is_binary(ch) do
     if ch in ctx.version.permissions["slack"]["post"],
       do: {:ok, ch, nil},
       else: {:error, "denied", "the extension may not post in #{ch}"}
   end
 
-  defp where_to(_ctx, _),
+  defp where_to(_ctx, _connection, _),
     do: {:error, "invalid", "post needs channel, or thread with channel and ts"}
+
+  defp thread_owned?(ctx, connection, channel, ts) do
+    ref = "#{connection.team_id}:#{channel}:#{ts}"
+
+    owned?(Origins.find(ctx.org_id, "slack_thread", ref), ctx) or
+      owned?(Origins.find(ctx.org_id, "slack_message", ref), ctx)
+  end
 
   defp recipient(ctx, %{"person" => handle}) when is_binary(handle) do
     case People.find(ctx.org_id, %{"handle" => handle}) do
