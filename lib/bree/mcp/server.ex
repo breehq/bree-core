@@ -12,6 +12,9 @@ defmodule Bree.MCP.Server do
       endpoints, resource, the redirect URI registered) and `client_id` and
       `client_secret` (sealed) Bree's client there.
 
+  `description` is the owner's one line on what the server is for, which
+  agents read in the tool gateway's instructions and the catalog.
+
   `kinds` are the kinds of agent offered its tools; `tools_mode` and
   `tools_allowed` are its switch in the tool policy. `tools` is its last
   shared tool list as the server described it, fresh until
@@ -24,6 +27,7 @@ defmodule Bree.MCP.Server do
   schema "mcp_servers" do
     field :org_id, :binary_id
     field :name, :string
+    field :description, :string
     field :url, :string
     field :auth, :string
     field :secret_name, :string

@@ -63,6 +63,7 @@ defmodule Bree.Tools.ToolPolicy do
          for s <- Servers.list(ctx.org.id) do
            %{
              name: s.name,
+             description: s.description,
              auth: s.auth,
              kinds: s.kinds,
              switch: %{mode: s.tools_mode, allowed: s.tools_allowed},

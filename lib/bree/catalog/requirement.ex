@@ -9,7 +9,7 @@ defmodule Bree.Catalog.Requirement do
   import Ecto.Query
   alias Bree.Repo
 
-  @type t :: :slack | :git | :repository | :network_requests
+  @type t :: :slack | :git | :repository | :network_requests | {:mcp_link, String.t()}
 
   @typedoc "Where a requirement is checked: an organization, the agent's kind and its repository."
   @type where :: %{org_id: Ecto.UUID.t(), kind: String.t(), repository: map | nil}
@@ -37,8 +37,17 @@ defmodule Bree.Catalog.Requirement do
   def describe(:network_requests),
     do: "an owner letting this kind of agent ask for network access"
 
-  @doc "The command an owner runs to meet it."
+  def describe({:mcp_link, server}),
+    do: "the person the agent acts for linking their account at the #{server} MCP server"
+
+  @doc "Who meets it: an owner, or the person the agent acts for."
+  @spec by(t) :: :owner | :person
+  def by({:mcp_link, _}), do: :person
+  def by(_), do: :owner
+
+  @doc "The command that meets it."
   @spec setup(t, where | nil) :: String.t()
+  def setup({:mcp_link, server}, _), do: "bree mcp link #{server}"
   def setup(:slack, _), do: "bree slack connect"
   def setup(:git, _), do: "bree auth link github, then bree git connect github"
   def setup(:repository, _), do: "bree git repos add <owner/name>"
