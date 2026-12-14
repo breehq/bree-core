@@ -498,6 +498,16 @@ defmodule Bree.MCP.Servers do
     for t <- tools, do: s.name <> "__" <> t["name"]
   end
 
+  @doc """
+  The namespaced names of every tool known for the server, from its shared
+  list and anyone's private one, without fetching.
+  """
+  def all_known_tool_names(%Server{} = s) do
+    (s.tools ++ List.flatten(Sessions.all_tools(s)))
+    |> Enum.map(&(s.name <> "__" <> &1["name"]))
+    |> Enum.uniq()
+  end
+
   @doc "The server's shared tool list as last fetched, namespaced."
   def cached_tools(%Server{} = s) do
     for t <- s.tools,
