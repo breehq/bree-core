@@ -190,6 +190,46 @@ defmodule Bree.MCPDiscoveryTest do
       assert BreeWeb.MCP.instructions(task) =~ "- builds: CI builds."
     end
 
+    test "a server that acts as each person is listed with how to link until the person has", c do
+      mcp = start_supervised!({TestMCPServer, [auth: :oauth]}, id: :oauth)
+      register!(c, "tracker", %{"auth" => "person", "description" => "The issue tracker."}, mcp)
+      {:ok, rule} = Policy.add_rule(c.owner, %{"tool" => "tracker__*", "outcome" => "deny"})
+
+      note = "(Not linked for the person you act for: they run bree mcp link tracker.)"
+      line = "- tracker: The issue tracker. " <> note
+
+      # Nobody has linked, so no tool is known, and a deny rule can't hide it yet.
+      assert BreeWeb.MCP.instructions(c.ctx) =~ line <> "\n"
+      {:ok, _} = Policy.remove_rule(c.owner, rule.id)
+
+      link!(c, mcp, c.bob_user, "bob", "tracker")
+      _ = Bree.Tools.list(c.ctx)
+
+      bob = BreeWeb.MCP.instructions(c.ctx)
+      assert bob =~ "- tracker: The issue tracker.\n"
+      refute bob =~ "Not linked"
+
+      ada = %{c.ctx | principal: c.ada}
+      assert BreeWeb.MCP.instructions(ada) =~ line <> "\n"
+
+      nobody = BreeWeb.MCP.instructions(%{c.ctx | principal: nil})
+      assert nobody =~ "- tracker: The issue tracker. (Acts as the person an agent works for"
+      refute nobody =~ "Ada" or nobody =~ "Bob"
+
+      # Once a tool is known, a policy that denies every one hides it.
+      {:ok, _} = Policy.add_rule(c.owner, %{"tool" => "tracker__*", "outcome" => "deny"})
+      refute BreeWeb.MCP.instructions(ada) =~ "tracker"
+      refute BreeWeb.MCP.instructions(c.ctx) =~ "tracker"
+
+      # Only to the kinds it's offered to.
+      register!(c, "builds", %{"auth" => "person", "kinds" => ["task"]}, mcp)
+      refute BreeWeb.MCP.instructions(ada) =~ "builds"
+      task = %{ada | agent: c.agent.("task")}
+
+      assert BreeWeb.MCP.instructions(task) =~
+               "- builds: tools named builds__* (Not linked for the person you act for: they run bree mcp link builds.)"
+    end
+
     test "without servers, say nothing about them", c do
       refute BreeWeb.MCP.instructions(c.ctx) =~ "MCP servers"
     end

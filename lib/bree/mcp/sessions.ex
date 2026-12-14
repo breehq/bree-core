@@ -51,6 +51,15 @@ defmodule Bree.MCP.Sessions do
     end
   end
 
+  @doc "Every fresh private tool list of the server, whoever it was listed for."
+  def all_tools(%Server{id: id}) do
+    now = System.system_time(:millisecond)
+
+    :ets.select(@table, [
+      {{{:tools, id, :_}, :"$1", :"$2"}, [{:>, :"$2", now}], [:"$1"]}
+    ])
+  end
+
   def put_tools(%Server{id: id}, principal_id, tools, ttl_ms),
     do:
       :ets.insert(
