@@ -68,7 +68,13 @@ defmodule BreeWeb.Ext.ActionController do
 
     with ["Bearer " <> jwt] <- get_req_header(conn, "authorization"),
          {:ok, identity} <- Bree.ActorAuth.verify(jwt),
-         true <- Hosting.worker_of?(ctx.extension, org, identity) do
+         true <-
+           Hosting.worker_of?(
+             ctx.extension,
+             ctx.delivery && ctx.delivery.version_id,
+             org,
+             identity
+           ) do
       :ok
     else
       other ->

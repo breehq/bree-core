@@ -12,8 +12,9 @@ defmodule Bree.Extensions.Hosting do
   from the build that serves that extension alone, reached only through its
   runner (`Bree.Runner.proxy/6`). A version that needs nothing new goes live
   once its worker is ready, if a member pushed or merged the head; any other
-  waits for an owner's approval. Workers of versions that are no longer live
-  are retired, and idle ones suspended: a request resumes them.
+  waits for an owner's approval. Idle workers are suspended: a request
+  resumes them. Workers of versions that are no longer live are retired,
+  suspended once what they were sent is done, and deleted after a grace.
   """
 
   import Ecto.Query
@@ -25,7 +26,18 @@ defmodule Bree.Extensions.Hosting do
   alias Bree.Agents.Provisioner
   alias Bree.Builds.Build
   alias Bree.Extensions
-  alias Bree.Extensions.{Actor, Approvals, Extension, Host, HostedWorker, Manifest, Version}
+
+  alias Bree.Extensions.{
+    Actor,
+    Approvals,
+    Delivery,
+    Extension,
+    Host,
+    HostedWorker,
+    Manifest,
+    Version
+  }
+
   alias Bree.Git.Repository
   alias Bree.Jobs
 
@@ -645,6 +657,7 @@ defmodule Bree.Extensions.Hosting do
           message = message(e)
 
           Repo.update!(Ecto.Changeset.change(worker, status: "failed", error: message))
+          discard(org.atespace, worker.actor_name)
 
           Audit.record!(org_id, "extension.worker_failed",
             subject: version,
@@ -772,14 +785,19 @@ defmodule Bree.Extensions.Hosting do
         extension: version.manifest["name"]
       )
 
-      case Substrate.delete_actor(org.atespace, worker.actor_name) do
-        {:ok, _} -> :ok
-        {:error, %Substrate.Error{code: :not_found}} -> :ok
-        {:error, e} -> Logger.warning("deleting #{worker.actor_name} failed: #{message(e)}")
-      end
+      discard(org.atespace, worker.actor_name)
     end
 
     :ok
+  end
+
+  # A worker's sandbox that won't serve again holds nothing worth keeping.
+  defp discard(atespace, name) do
+    case Substrate.delete_actor(atespace, name) do
+      {:ok, _} -> :ok
+      {:error, %Substrate.Error{code: :not_found}} -> :ok
+      {:error, e} -> Logger.warning("deleting #{name} failed: #{message(e)}")
+    end
   end
 
   defp port(%Version{build_id: id}) do
@@ -804,22 +822,27 @@ defmodule Bree.Extensions.Hosting do
   end
 
   @doc """
-  Whether `identity`, an actor JWT's, is a worker of the extension: a
-  delivery's calls must come from the sandbox it was sent to.
+  Whether `identity`, an actor JWT's, is the worker a call's lease went to:
+  the worker of `version_id`, the delivery's version, or for a tool call
+  (nil) one of the extension's. A retired worker finishes what it was sent.
   """
-  def worker_of?(%Extension{} = ext, %Organization{atespace: atespace}, %{
+  def worker_of?(%Extension{} = ext, version_id, %Organization{atespace: atespace}, %{
         atespace: atespace,
         actor: actor
       }) do
-    Repo.exists?(
+    query =
       from w in HostedWorker,
         join: v in Version,
         on: v.id == w.version_id,
-        where: v.extension_id == ^ext.id and w.actor_name == ^actor and w.status == "ready"
-    )
+        where:
+          v.extension_id == ^ext.id and w.actor_name == ^actor and
+            w.status in ["ready", "retired"]
+
+    query = if version_id, do: where(query, [w], w.version_id == ^version_id), else: query
+    Repo.exists?(query)
   end
 
-  def worker_of?(_ext, _org, _identity), do: false
+  def worker_of?(_ext, _version_id, _org, _identity), do: false
 
   @doc "The core's action API as workers reach it."
   def api_url, do: Provisioner.core_url() <> "/ext/v1"
@@ -827,9 +850,10 @@ defmodule Bree.Extensions.Hosting do
   ## Sweep
 
   @doc """
-  Suspends workers idle for longer than `idle_ms` whose extension has nothing
-  leased, retires workers of versions no longer pending or live, and deletes
-  the sandboxes of workers retired more than `grace_ms` ago.
+  Suspends workers idle for longer than `idle_ms` with nothing in flight,
+  retires workers of versions no longer pending or live and suspends them
+  once nothing sent to them is in flight, and deletes the sandboxes of
+  workers retired more than `grace_ms` ago.
   """
   def sweep(idle_ms \\ config(:idle_ms, 300_000), grace_ms \\ config(:retire_grace_ms, 900_000)) do
     rows =
@@ -864,17 +888,44 @@ defmodule Bree.Extensions.Hosting do
         end
 
       worker.status in ["ready", "failed"] and not live? ->
-        set(worker, status: "retired", retired_at: now())
+        worker
+        |> set(status: "retired", retired_at: now())
+        |> freeze_retired(version, atespace)
+
+      worker.status == "retired" ->
+        freeze_retired(worker, version, atespace)
 
       worker.status == "ready" and is_nil(worker.suspended_at) and idle?(worker, idle_ms) and
-          not leased?(version) ->
-        case Substrate.suspend_actor(atespace, worker.actor_name, :async) do
-          {:ok, _} -> set(worker, suspended_at: now())
-          {:error, e} -> Logger.warning("suspending #{worker.actor_name} failed: #{message(e)}")
-        end
+          not leased_to?(version) ->
+        suspend(worker, atespace)
 
       true ->
         :ok
+    end
+  end
+
+  # A retired worker is sent nothing new: it's suspended once what it was sent is done.
+  defp freeze_retired(%HostedWorker{suspended_at: nil} = worker, version, atespace) do
+    if leased_to?(version) do
+      :ok
+    else
+      Logger.info("suspending #{worker.actor_name}, a retired extension worker",
+        org_id: worker.org_id,
+        extension: version.manifest["name"],
+        version: version.digest
+      )
+
+      suspend(worker, atespace)
+    end
+  end
+
+  defp freeze_retired(_worker, _version, _atespace), do: :ok
+
+  defp suspend(worker, atespace) do
+    case Substrate.suspend_actor(atespace, worker.actor_name, :async) do
+      {:ok, _} -> set(worker, suspended_at: now())
+      {:error, %Substrate.Error{code: :not_found}} -> set(worker, suspended_at: now())
+      {:error, e} -> Logger.warning("suspending #{worker.actor_name} failed: #{message(e)}")
     end
   end
 
@@ -885,12 +936,18 @@ defmodule Bree.Extensions.Hosting do
   defp idle?(%{last_active_at: at}, idle_ms),
     do: DateTime.diff(now(), at, :millisecond) > idle_ms
 
-  defp leased?(version) do
+  # Whether a delivery sent to the version is in flight. A lease with no
+  # delivery, a tool call's, could be any version's, so it counts.
+  defp leased_to?(version) do
     now = Bree.Clock.now()
 
     Repo.exists?(
       from a in Actor,
-        where: a.extension_id == ^version.extension_id and a.lease_expires_at > ^now
+        left_join: d in Delivery,
+        on: d.id == a.lease_delivery_id,
+        where:
+          a.extension_id == ^version.extension_id and a.lease_expires_at > ^now and
+            (is_nil(d.id) or d.version_id == ^version.id)
     )
   end
 
