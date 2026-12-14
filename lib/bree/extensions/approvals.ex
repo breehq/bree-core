@@ -204,13 +204,19 @@ defmodule Bree.Extensions.Approvals do
   def option_label(_), do: "Approve"
 
   @impl true
-  def outcome_text(%Approval{status: status, details: d}, by, at) do
+  def outcome_text(%Approval{status: status, details: d} = a, by, at) do
     when_ = Approvals.Slack.when_text(at)
     who = if by, do: " by *#{by}*", else: ""
 
     case status do
       "approved" ->
-        "Approved#{who} #{when_}. It's live."
+        case Repo.get(Version, a.subject_id) do
+          %Version{status: "pending"} ->
+            "Approved#{who} #{when_}. It goes live once its worker is ready."
+
+          _ ->
+            "Approved#{who} #{when_}. It's live."
+        end
 
       "declined" ->
         "Declined#{who} #{when_}. It won't run."

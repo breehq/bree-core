@@ -138,8 +138,11 @@ defmodule Bree.Extensions do
   end
 
   @doc """
-  Approves a pending version and makes it the extension's active one, for an
-  owner. The approval covers exactly this version's permissions.
+  Approves a pending version, or a superseded one to roll back to, and makes
+  it the extension's active one, for an owner. The approval covers exactly
+  this version's permissions. A version Bree built goes live once its worker
+  is ready: one whose worker was retired or deleted gets a new one, and stays
+  pending, approved, until it's ready.
   """
   def approve(%Scope{principal: %{role: "owner", kind: "human"} = owner, org: org}, version_id) do
     Repo.transact(fn ->
@@ -172,7 +175,19 @@ defmodule Bree.Extensions do
         )
 
         Bree.Extensions.Approvals.closed(v, "approved", owner.id)
-        activate(v)
+
+        case Bree.Extensions.Hosting.ensure_worker(v) do
+          :ready ->
+            activate(v)
+
+          :starting ->
+            Logger.info("extension version approved; it goes live once its worker is ready",
+              org_id: v.org_id,
+              version: v.digest
+            )
+
+            {:ok, Repo.update!(Ecto.Changeset.change(v, status: "pending"))}
+        end
 
       %Version{status: status} ->
         {:error, {:not_pending, status}}
@@ -211,6 +226,21 @@ defmodule Bree.Extensions do
 
           Bree.Extensions.Approvals.closed(v, "merged_live", merged_by)
           activate(v)
+      end
+    end)
+  end
+
+  @doc "Makes a version an owner approved live, once its worker is ready."
+  def activate_approved(%Version{} = version) do
+    Repo.transact(fn ->
+      Repo.one!(from e in Extension, where: e.id == ^version.extension_id, lock: "FOR UPDATE")
+
+      case Repo.get!(Version, version.id) do
+        %Version{status: "pending", approved_by_id: owner} = v when is_binary(owner) ->
+          activate(v)
+
+        %Version{status: status} ->
+          {:error, {:not_pending, status}}
       end
     end)
   end
