@@ -30,7 +30,7 @@ defmodule BreeWeb.Api.MCPServerController do
     end
   end
 
-  @fields ~w(name url auth secret header prefix kinds client_id client_secret scopes)
+  @fields ~w(name description url auth secret header prefix kinds client_id client_secret scopes)
 
   def create(conn, params) do
     case Servers.register(conn.assigns.scope, Map.take(params, @fields), redirect_uri(conn)) do

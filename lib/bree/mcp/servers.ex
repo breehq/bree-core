@@ -35,6 +35,7 @@ defmodule Bree.MCP.Servers do
   @name ~r/^[a-z][a-z0-9-]*(_[a-z0-9-]+)*$/
   @refused_headers ~w(host content-length content-type accept connection transfer-encoding cookie
     mcp-protocol-version mcp-session-id mcp-method mcp-name)
+  @max_description 200
   @min_ttl 10_000
   @max_ttl 86_400_000
 
@@ -59,7 +60,8 @@ defmodule Bree.MCP.Servers do
   ## Registering
 
   @doc """
-  Registers a server, for an owner. `attrs`: `name`, `url`, `auth` (`none`,
+  Registers a server, for an owner. `attrs`: `name`, `description` (one
+  line, at most 200 characters), `url`, `auth` (`none`,
   `secret` or `person`), `secret`, `header` and `prefix` for `secret`;
   `client_id`, `client_secret` and `scopes` for `person`; `kinds`.
   `redirect_uri` is where people's authorizations come back to, for
@@ -91,7 +93,7 @@ defmodule Bree.MCP.Servers do
 
   def register(_scope, _attrs, _redirect_uri), do: {:error, :not_an_owner}
 
-  @doc "Changes a server's URL, kinds or authentication details, for an owner."
+  @doc "Changes a server's description, URL, kinds or authentication details, for an owner."
   def update(
         %Scope{org: org, principal: %{role: "owner"} = owner} = scope,
         name,
@@ -181,14 +183,41 @@ defmodule Bree.MCP.Servers do
 
   defp fields(org_id, current, attrs) do
     with {:ok, url} <- url(Map.get(attrs, "url", current.url)),
+         {:ok, description} <- description(Map.get(attrs, "description", current.description)),
          {:ok, auth} <- auth(attrs["auth"]),
          {:ok, kinds} <- kinds(Map.get(attrs, "kinds", current.kinds || ["front", "task"])),
          {:ok, secret} <- secret_fields(org_id, auth, current, attrs),
          {:ok, scopes} <- scopes(Map.get(attrs, "scopes", current.scopes || [])),
          :ok <- person_only(auth, attrs) do
-      {:ok, Map.merge(%{url: url, auth: auth, kinds: kinds, scopes: scopes}, secret)}
+      {:ok,
+       Map.merge(
+         %{url: url, description: description, auth: auth, kinds: kinds, scopes: scopes},
+         secret
+       )}
     end
   end
+
+  defp description(nil), do: {:ok, nil}
+
+  defp description(text) when is_binary(text) do
+    text = String.trim(text)
+
+    cond do
+      text == "" ->
+        {:ok, nil}
+
+      text =~ ~r/[\x00-\x1f\x7f]/ ->
+        {:error, {:invalid, "a description is one line of text"}}
+
+      String.length(text) > @max_description ->
+        {:error, {:invalid, "a description is at most #{@max_description} characters"}}
+
+      true ->
+        {:ok, text}
+    end
+  end
+
+  defp description(_), do: {:error, {:invalid, "a description is text"}}
 
   defp url(url) do
     case HTTP.check_url(url) do
@@ -367,7 +396,13 @@ defmodule Bree.MCP.Servers do
 
   defp changed(org_id, owner, action, server, changed \\ nil) do
     data =
-      %{name: server.name, url: server.url, auth: server.auth, kinds: server.kinds}
+      %{
+        name: server.name,
+        description: server.description,
+        url: server.url,
+        auth: server.auth,
+        kinds: server.kinds
+      }
       |> then(&if(changed, do: Map.put(&1, :changed, changed), else: &1))
 
     Audit.record!(org_id, action, principal_id: owner.id, subject: server, data: data)
@@ -416,18 +451,51 @@ defmodule Bree.MCP.Servers do
 
   ## Listing
 
-  @doc "The tools agents of the caller's kind get from the organization's servers, as tool maps."
-  def tools_for(%Context{agent: agent, org: org} = ctx) do
-    for server <- list(org.id),
-        agent.kind in server.kinds,
-        tool <- tools(server, ctx.principal) do
-      %{
-        name: server.name <> "__" <> tool["name"],
-        description: "[#{server.name} MCP server] " <> (tool["description"] || ""),
-        input_schema: tool["inputSchema"] || %{"type" => "object"},
-        call: fn ctx, args -> call(ctx, server, tool, args) end
-      }
+  @doc """
+  The tools agents of the caller's kind get from the organization's servers,
+  as tool maps. Each carries its server as `mcp_server`.
+  """
+  def tools_for(%Context{org: org} = ctx),
+    do: Enum.flat_map(list(org.id), &server_tools(ctx, &1))
+
+  @doc "The tools the caller gets from one server, as tool maps; none for another kind of agent."
+  def server_tools(%Context{agent: agent} = ctx, %Server{} = server) do
+    if agent.kind in server.kinds do
+      for tool <- tools(server, ctx.principal) do
+        %{
+          name: server.name <> "__" <> tool["name"],
+          description: "[#{server.name} MCP server] " <> (tool["description"] || ""),
+          input_schema: tool["inputSchema"] || %{"type" => "object"},
+          call: fn ctx, args -> call(ctx, server, tool, args) end,
+          mcp_server: server
+        }
+      end
+    else
+      []
     end
+  end
+
+  @doc """
+  Whether the person in `principal` has linked their account at a server
+  that acts as each person.
+  """
+  def linked?(%Server{auth: "person"} = s, %Principal{id: id, kind: "human"}) do
+    case Authorizations.get(s, id) do
+      %{issuer: issuer} -> issuer == s.oauth["issuer"]
+      nil -> false
+    end
+  end
+
+  def linked?(_server, _principal), do: false
+
+  @doc """
+  The namespaced names of the server's tools as last fetched for
+  `principal` (their private list, else the shared one), without fetching.
+  """
+  def known_tool_names(%Server{} = s, principal) do
+    pid = principal && principal.id
+    tools = (s.auth == "person" and pid != nil and Sessions.tools(s, pid)) || s.tools
+    for t <- tools, do: s.name <> "__" <> t["name"]
   end
 
   @doc "The server's shared tool list as last fetched, namespaced."
@@ -877,6 +945,7 @@ defmodule Bree.MCP.Servers do
     %{
       id: s.id,
       name: s.name,
+      description: s.description,
       url: s.url,
       auth: s.auth,
       secret: s.secret_name,

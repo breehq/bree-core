@@ -12,7 +12,7 @@ defmodule Bree.Tools.Help do
   def description,
     do:
       "Help: what Bree can do and how. Ask in your own words (\"can I open a pull request?\", " <>
-        "\"how do I watch a task?\") or name a tool, procedure or section. Returns the matching " <>
+        "\"how do I watch a task?\", \"can you do this in Linear?\") or name a tool, procedure, MCP server or section. Returns the matching " <>
         "capabilities, each marked available to you now, available once something is set up (and the " <>
         "command an owner runs), for another kind of agent, or done by people with the CLI. " <>
         "Procedures come with their steps."
@@ -56,7 +56,7 @@ defmodule Bree.Tools.Help do
 
   @impl true
   def call(ctx, %{"question" => question}) do
-    entries = Catalog.entries()
+    entries = Catalog.entries_for(ctx.org)
     found = Catalog.search(question, entries)
 
     Logger.info("bree_help matched #{length(found)}: #{Enum.map_join(found, ", ", & &1.id)}",

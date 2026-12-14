@@ -74,4 +74,38 @@ defmodule Bree.InstructionsBudgetTest do
       assert String.length(instructions) < 2048
     end
   end
+
+  test "the MCP servers listed in the instructions are bounded under Claude Code's cut", c do
+    previous = Application.get_env(:bree, Bree.Tools)
+    Application.put_env(:bree, Bree.Tools, tools: @tools)
+    on_exit(fn -> Application.put_env(:bree, Bree.Tools, previous) end)
+
+    url = Bree.TestMCPServer.mcp_url(start_supervised!({Bree.TestMCPServer, []}))
+
+    for i <- 1..25 do
+      name = "server-#{i}-" <> String.duplicate("x", 20)
+      description = String.duplicate("A long description. ", 10)
+
+      {:ok, _} =
+        Bree.MCP.Servers.register(
+          Scope.new(c.org, c.owner),
+          %{
+            "name" => name,
+            "url" => url,
+            "kinds" => ["front", "task", "run"],
+            "description" => description
+          },
+          "http://bree.test/callback"
+        )
+    end
+
+    for kind <- ["front", "task", "run"] do
+      ctx = %Context{agent: agent(c, kind), org: c.org, principal: c.owner, repository: c.repo}
+      instructions = BreeWeb.MCP.instructions(ctx)
+      listed = length(Regex.scan(~r/^- server-/m, instructions))
+      assert listed in 1..20
+      assert instructions =~ "- and #{25 - listed} more; search by name"
+      assert String.length(instructions) < 3500, "#{kind}: #{String.length(instructions)}"
+    end
+  end
 end
