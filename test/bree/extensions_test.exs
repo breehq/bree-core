@@ -752,6 +752,55 @@ defmodule Bree.ExtensionsTest do
       assert {:ok, %{"channel" => "C0POST"}} = granted
     end
 
+    test "a delivery in flight during an upgrade acts with the version it was sent to", ctx do
+      granted = fn post ->
+        manifest(%{
+          "permissions" => %{"repositories" => ["acme/api"], "slack" => %{"post" => post}}
+        })
+      end
+
+      v1 =
+        install(ctx, granted.(["C0POST"]), fn body ->
+          if body["delivery"]["subscription"] == "opened" do
+            {:ok, m2} = Manifest.parse(granted.([]))
+            id = UUIDv7.generate()
+            secret = Extensions.new_worker_secret()
+
+            v2 =
+              Repo.insert!(%Bree.Extensions.Version{
+                id: id,
+                worker_secret: Bree.Secrets.seal(ctx.org.id, "extension_worker:" <> id, secret),
+                org_id: ctx.org.id,
+                extension_id: Repo.one!(Bree.Extensions.Extension).id,
+                digest: "url:narrower",
+                origin: "url",
+                worker_url: "http://worker.test",
+                manifest: m2,
+                permissions: m2["permissions"],
+                status: "pending"
+              })
+
+            {:ok, _} = Extensions.approve(ctx.scope, v2.id)
+            {:ok, check} = Bree.Extensions.Actions.authenticate(body["delivery"]["token"])
+            send(test_pid(), {:checked_with, check.version.id})
+          end
+
+          result = act(body, "slack.post", %{"channel" => "C0POST", "text" => "hi"}, 1)
+          send(test_pid(), {:posted, body["delivery"]["subscription"], result})
+          %{}
+        end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      route_and_run(ctx)
+      v1_id = v1.id
+      assert_received {:checked_with, ^v1_id}
+      assert_received {:posted, "opened", {:ok, %{"channel" => "C0POST"}}}
+
+      github(ctx, "pull_request_review", pull_request("submitted", 1))
+      route_and_run(ctx)
+      assert_received {:posted, "review", {:error, "denied", _}}
+    end
+
     test "another extension's thread still needs the channel granted", ctx do
       install(
         ctx,

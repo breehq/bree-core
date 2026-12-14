@@ -64,9 +64,9 @@ defmodule Bree.Extensions.Actions do
            end) do
       Repo.put_org(instance.org_id)
       extension = Repo.get!(Extension, instance.extension_id)
-      version = Repo.get!(Version, extension.active_version_id)
       principal = Repo.get!(Principal, extension.principal_id)
       delivery = Repo.get(Bree.Extensions.Delivery, instance.lease_delivery_id)
+      version = leased_version(delivery, extension)
 
       {:ok,
        %Context{
@@ -88,6 +88,12 @@ defmodule Bree.Extensions.Actions do
   end
 
   def authenticate(_), do: {:error, :stale}
+
+  # A delivery is checked against the version it was sent to, even after an upgrade; a tool call against the live one.
+  defp leased_version(%{version_id: id}, _extension) when is_binary(id),
+    do: Repo.get!(Version, id)
+
+  defp leased_version(_delivery, extension), do: Repo.get!(Version, extension.active_version_id)
 
   defp hops(%{event_id: id}) when is_binary(id) do
     case Repo.get(Bree.Events.Event, id) do
