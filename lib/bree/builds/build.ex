@@ -33,6 +33,8 @@ defmodule Bree.Builds.Build do
     field :steps, :map, default: %{}
     field :image, :string
     field :runtime, :map
+    # Its environment's network requests, as the builder reported them (ADR 0033).
+    field :network, :map
     field :key, :string
     field :template, :string
     field :warm_tag, :string

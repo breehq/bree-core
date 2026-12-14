@@ -19,6 +19,8 @@ defmodule Bree.Extensions.Deliveries do
   alias Bree.{Audit, Events, Jobs, Repo}
   alias Bree.Events.Event
 
+  alias Bree.Extensions.Feed
+
   alias Bree.Extensions.{
     Actor,
     Delivery,
@@ -261,6 +263,7 @@ defmodule Bree.Extensions.Deliveries do
   defp deliver(lease) do
     meta = meta(lease)
     started = System.monotonic_time(:millisecond)
+    Feed.started(lease)
 
     result =
       safely(fn ->
@@ -277,19 +280,38 @@ defmodule Bree.Extensions.Deliveries do
         case safely(fn -> apply_result(lease, answer) end) do
           :ok ->
             Logger.info("extension delivery handled in #{elapsed} ms", meta)
+            Feed.finished(lease, "done", elapsed, outcome(lease.delivery.id))
 
           :stale ->
+            Feed.finished(lease, "stale", elapsed)
+
             Logger.warning(
               "extension delivery's result came after its lease moved on; discarded",
               meta
             )
 
           {:error, message} ->
-            fail(lease, message, meta)
+            fail(lease, message, meta, elapsed)
         end
 
       {:error, message} ->
-        fail(lease, message, meta)
+        fail(lease, message, meta, elapsed)
+    end
+  end
+
+  defp outcome(delivery_id) do
+    case Repo.get(Delivery, delivery_id) do
+      %Delivery{summary: %{} = s} ->
+        %{
+          calls: s["calls"],
+          waits: s["waits"],
+          timers: s["timers"],
+          state_changed: s["state_changed"],
+          done: s["done"]
+        }
+
+      _ ->
+        %{}
     end
   end
 
@@ -744,7 +766,7 @@ defmodule Bree.Extensions.Deliveries do
   defp check(_, message), do: {:error, message}
 
   # A failed attempt: tried again later, or the actor parks.
-  defp fail(lease, message, meta) do
+  defp fail(lease, message, meta, elapsed) do
     message = String.slice(message, 0, 2000)
 
     Repo.transact(fn ->
@@ -784,32 +806,22 @@ defmodule Bree.Extensions.Deliveries do
 
             {:ok, :parked}
           else
-            Repo.update!(
-              Ecto.Changeset.change(delivery,
-                last_error: message,
-                available_at: DateTime.add(now, backoff_ms(delivery.attempts), :millisecond)
-              )
-            )
-
+            next = DateTime.add(now, backoff_ms(delivery.attempts), :millisecond)
+            Repo.update!(Ecto.Changeset.change(delivery, last_error: message, available_at: next))
             release(actor)
-            {:ok, :retry}
+            {:ok, {:retry, next}}
           end
       end
     end)
     |> case do
       {:ok, :parked} ->
         Logger.error("extension actor parked: #{message}", meta)
-
-        Bree.Activity.publish(lease.actor.org_id, "extension.parked", %{
-          extension: lease.extension.name,
-          actor: lease.actor.key,
-          error: message
-        })
-
+        Feed.finished(lease, "parked", elapsed, %{error: message})
         breaker(lease)
 
-      {:ok, :retry} ->
+      {:ok, {:retry, next}} ->
         Logger.warning("extension delivery failed, to be tried again: #{message}", meta)
+        Feed.finished(lease, "retry", elapsed, %{error: message, next_at: next})
 
       {:ok, :stale} ->
         Logger.warning("extension delivery failed after its lease moved on: #{message}", meta)

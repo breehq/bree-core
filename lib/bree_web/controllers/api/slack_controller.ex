@@ -7,7 +7,7 @@ defmodule BreeWeb.Api.SlackController do
   alias BreeWeb.Api.Errors
   alias BreeWeb.URLs
 
-  plug :require_scope, "setup" when action in [:create_app]
+  plug :require_scope, "setup" when action in [:create_app, :update_app]
   plug :require_scope, "write" when action in [:disconnect]
 
   # The app is the install's; its workspaces are an organization's, read in its scope.
@@ -52,6 +52,41 @@ defmodule BreeWeb.Api.SlackController do
   def create_app(conn, _params),
     do: Errors.send_error(conn, 400, "invalid", "configuration_token is required")
 
+  def update_app(conn, %{"configuration_token" => token}) when is_binary(token) do
+    with url when is_binary(url) <- Application.get_env(:bree, :webhook_url) || :no_webhook_url,
+         {:ok, app} <-
+           Slack.update_app(
+             conn.assigns.auth.user,
+             token,
+             URLs.base(conn),
+             String.trim_trailing(url, "/")
+           ) do
+      json(conn, %{app: app(app), scopes: Slack.bot_scopes()})
+    else
+      :no_webhook_url ->
+        Errors.send_error(
+          conn,
+          409,
+          "not_configured",
+          "set BREE_WEBHOOK_URL to the webhook listener's public URL first"
+        )
+
+      {:error, reason} ->
+        error(conn, reason)
+    end
+  end
+
+  def update_app(conn, _params),
+    do: Errors.send_error(conn, 400, "invalid", "configuration_token is required")
+
+  def channels(conn, params) do
+    case Slack.Channels.list(conn.assigns.scope, name: params["name"]) do
+      {:ok, channels} -> json(conn, %{channels: channels})
+      {:error, {:no_workspace, message}} -> Errors.send_error(conn, 409, "not_connected", message)
+      {:error, message} -> Errors.send_error(conn, 502, "slack", message)
+    end
+  end
+
   def show(conn, _params) do
     scope = conn.assigns.scope
     app = Slack.app()
@@ -90,6 +125,15 @@ defmodule BreeWeb.Api.SlackController do
         403,
         "forbidden",
         "only an admin of this install can create its Slack app"
+      )
+
+  defp error(conn, :no_app),
+    do:
+      Errors.send_error(
+        conn,
+        409,
+        "not_configured",
+        "this install has no Slack app yet: bree slack app create"
       )
 
   defp error(conn, :exists),

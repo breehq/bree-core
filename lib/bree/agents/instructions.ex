@@ -41,7 +41,7 @@ defmodule Bree.Agents.Instructions do
     - Each message starts with who sent it. Several people may be in the
       conversation, and a message can arrive while you work: take it into account.
     - Write plain Markdown. Keep replies short: they're read in chat.
-    """ <> credentials(agent, nil)
+    """ <> credentials(agent, nil) <> network(agent, nil)
   end
 
   def system_prompt(%Agent{kind: "run"} = agent, repo, _task) do
@@ -62,7 +62,7 @@ defmodule Bree.Agents.Instructions do
       the schema you were given. Don't call it before you're sure. If you
       can't decide, answer as the schema allows and say why.
     - After `respond`, stop.
-    """ <> credentials(agent, repo)
+    """ <> credentials(agent, repo) <> network(agent, repo)
   end
 
   def system_prompt(%Agent{kind: "task"} = agent, repo, task) do
@@ -98,7 +98,7 @@ defmodule Bree.Agents.Instructions do
       front agent passing on instructions, or someone steering you directly.
       Messages can arrive while you work: follow the latest direction, and you act
       for whoever sent it.
-    """ <> credentials(agent, repo)
+    """ <> credentials(agent, repo) <> network(agent, repo)
   end
 
   # The hosts whose requests carry a credential the organization granted to
@@ -127,6 +127,22 @@ defmodule Bree.Agents.Instructions do
         #{Enum.join(lines, "\n")}
         """
     end
+  end
+
+  # Guidance only: the egress policy is what decides (ADR 0033).
+  defp network(agent, repo) do
+    ask =
+      if Bree.Network.Requests.enabled_for?(agent.org_id, agent.kind, repo),
+        do:
+          "\n  If the work needs a host that's closed, call `request_network_access` with the\n" <>
+            "  hosts and why; a person decides, and you get a message with the answer.",
+        else: ""
+
+    """
+    - Your sandbox reaches only the hosts the organization allows. A name that
+      doesn't resolve is closed, not down: `network_policy` lists what's open
+      and why.#{ask}
+    """
   end
 
   defp start(_repo, %{pull_request: n, branch: branch}) when is_integer(n),

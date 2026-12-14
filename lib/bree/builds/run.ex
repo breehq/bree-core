@@ -224,8 +224,13 @@ defmodule Bree.Builds.Run do
     }
 
     case Builder.build(org.id, request, &builder_event(build, &1)) do
-      {:ok, %{"event" => "built", "image" => image, "runtime" => runtime}} ->
-        Builds.advance(build, image: image, runtime: runtime)
+      {:ok, %{"event" => "built", "image" => image, "runtime" => runtime} = built} ->
+        network = built["network"]
+
+        case Bree.Network.check_environment(build.org_id, build.environment, network) do
+          :ok -> Builds.advance(build, image: image, runtime: runtime, network: network)
+          {:error, message} -> {:error, build, message}
+        end
 
       {:ok, %{"event" => "failed", "message" => message}} ->
         withheld = Bree.Builds.Secrets.withheld(build, repo && repo.path, trusted)

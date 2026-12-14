@@ -411,7 +411,112 @@ defmodule Bree.ExtensionHostingTest do
       assert {:error, message} = Hosting.start_worker(ctx.org.id, worker.id)
       assert message =~ "describes itself differently"
       assert Repo.reload!(worker).status == "failed"
+      # Its sandbox won't serve: it's deleted.
+      name = worker.actor_name
+      assert_received {:deleted, ^name}
       assert Repo.reload!(v).status == "pending"
+    end
+  end
+
+  describe "a lost worker" do
+    test "whose sandbox crashed is replaced from the same build, and serves again", ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v} = Extensions.approve(ctx.scope, version("review-loop").id)
+      old = worker_of(v).actor_name
+
+      stub(Bree.RunnerMock, :proxy, fn
+        {"acme", ^old}, _, _, _, _, _ -> {:error, %{status: 500, message: "no answer"}}
+        t, m, port, path, body, ms -> Bree.FakeRunner.proxy(t, m, port, path, body, ms)
+      end)
+
+      stub(Bree.SubstrateMock, :get_actor, fn "acme", ^old ->
+        {:ok, %{name: old, state: :crashed, crash_message: "snapshot lost"}}
+      end)
+
+      assert {:error, _} = Hosting.call(v, "/handle", "{}", 1_000)
+      assert_received {:deleted, ^old}
+
+      w = worker_of(v)
+      assert w.status == "starting"
+      assert w.error =~ "snapshot lost"
+      refute w.actor_name == old
+
+      drain()
+      w = worker_of(v)
+      assert w.status == "ready"
+      name = w.actor_name
+      assert_received {:forked, ^name, "warm-v1"}
+
+      assert {:ok, %{status: 200}} =
+               Hosting.call(v, "/handle", Jason.encode!(%{"delivery" => %{}}), 1_000)
+    end
+
+    test "whose sandbox restores slowly is waited for before its service starts", ctx do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      stub(Bree.RunnerMock, :info, fn
+        {_, "xw-" <> _} = t ->
+          if Agent.get_and_update(calls, &{&1, &1 + 1}) < 2,
+            do: {:error, %{status: 503, message: "restoring"}},
+            else: Bree.FakeRunner.info(t)
+
+        t ->
+          Bree.FakeRunner.info(t)
+      end)
+
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      assert worker_of(version("review-loop")).status == "ready"
+      assert Agent.get(calls, & &1) >= 3
+    end
+
+    test "that failed is restarted for a live version, at most once a minute", ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v} = Extensions.approve(ctx.scope, version("review-loop").id)
+      w = worker_of(v)
+
+      Repo.update_all(from(x in HostedWorker, where: x.id == ^w.id),
+        set: [status: "failed", error: "post /v1/services returned 504"]
+      )
+
+      assert {:error, %{message: m}} = Hosting.call(v, "/handle", "{}", 1_000)
+      assert m =~ "being restarted"
+      assert worker_of(v).status == "failed"
+
+      Repo.update_all(from(x in HostedWorker, where: x.id == ^w.id),
+        set: [updated_at: DateTime.add(DateTime.utc_now(), -120)]
+      )
+
+      assert {:error, _} = Hosting.call(v, "/handle", "{}", 1_000)
+      assert %{status: "starting", error: "restarted after: " <> _} = worker_of(v)
+      drain()
+      assert worker_of(v).status == "ready"
+      refute worker_of(v).actor_name == w.actor_name
+    end
+
+    test "that's only slow is left alone", ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v} = Extensions.approve(ctx.scope, version("review-loop").id)
+      old = worker_of(v).actor_name
+
+      expect(Bree.RunnerMock, :proxy, fn _, _, _, _, _, _ ->
+        {:error, %{status: 504, message: "timeout"}}
+      end)
+
+      expect(Bree.SubstrateMock, :get_actor, fn "acme", ^old ->
+        {:ok, %{name: old, state: :running}}
+      end)
+
+      assert {:error, _} = Hosting.call(v, "/handle", "{}", 1_000)
+      assert %{status: "ready", actor_name: ^old} = worker_of(v)
+      refute_received {:deleted, ^old}
     end
   end
 
@@ -446,5 +551,115 @@ defmodule Bree.ExtensionHostingTest do
       assert Repo.reload!(old).status == "deleted"
       assert worker_of(version("review-loop")).status == "ready"
     end
+
+    test "suspends a retired worker at once when nothing sent to it is in flight", ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v1} = Extensions.approve(ctx.scope, version("review-loop").id)
+      old = worker_of(v1)
+
+      built(ctx, "v2", %{
+        "review-loop" => manifest(%{"sdk" => %{"name" => "test", "version" => "2"}})
+      })
+
+      pushed(ctx, "v2", "bob")
+      v2 = version("review-loop")
+      assert v2.status == "active"
+
+      # A delivery in flight on the live version doesn't keep the retired one awake.
+      lease(ctx, v2, v2.id)
+      tool_call = lease(ctx, v2, nil)
+
+      Hosting.sweep(60_000, 60_000)
+      name = old.actor_name
+      assert %{status: "retired", suspended_at: nil} = Repo.reload!(old)
+      refute_received {:suspended, ^name}
+
+      Repo.update_all(from(a in Actor, where: a.id == ^tool_call.id),
+        set: [lease_expires_at: nil]
+      )
+
+      Hosting.sweep(60_000, 60_000)
+      assert_received {:suspended, ^name}
+      assert %{status: "retired", suspended_at: %DateTime{}} = Repo.reload!(old)
+      new_name = worker_of(v2).actor_name
+      refute_received {:suspended, ^new_name}
+
+      Hosting.sweep(60_000, 60_000)
+      refute_received {:suspended, ^name}
+      Hosting.sweep(60_000, 0)
+      assert_received {:deleted, ^name}
+      assert Repo.reload!(old).status == "deleted"
+    end
+
+    test "a retired worker finishes the delivery it was sent, then is suspended", ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v1} = Extensions.approve(ctx.scope, version("review-loop").id)
+      old = worker_of(v1)
+      test = self()
+
+      Agent.update(ctx.sandboxes, fn s ->
+        %{
+          s
+          | handler: fn actor, body ->
+              Repo.update_all(from(v in Version, where: v.id == ^v1.id),
+                set: [status: "superseded"]
+              )
+
+              Hosting.sweep(60_000, 60_000)
+              worker = Repo.reload!(old)
+              call = call_action(body["delivery"]["token"], [{"authorization", jwt(actor)}])
+              send(test, {:mid_delivery, worker, call})
+              %{"state" => %{"seen" => true}}
+            end
+        }
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 7))
+      route_and_run(ctx)
+
+      name = old.actor_name
+      assert_received {:mid_delivery, %{status: "retired", suspended_at: nil}, call}
+      assert {200, %{"ok" => true}} = call
+      refute_received {:suspended, ^name}
+      assert Repo.one!(from a in Actor, where: a.key == "pr:555#7").state == %{"seen" => true}
+
+      Hosting.sweep(60_000, 60_000)
+      assert_received {:suspended, ^name}
+    end
+  end
+
+  # An actor of the version's extension holding a live lease for a delivery
+  # sent to `version_id`, or with no delivery, as a tool call's.
+  defp lease(ctx, version, version_id) do
+    actor =
+      Repo.insert!(%Actor{
+        org_id: ctx.org.id,
+        extension_id: version.extension_id,
+        type: "pr",
+        key: "lease-" <> UUIDv7.generate(),
+        created: true,
+        lease_expires_at: DateTime.add(Bree.Clock.now(), 60)
+      })
+
+    delivery_id =
+      if version_id do
+        Repo.insert!(%Bree.Extensions.Delivery{
+          org_id: ctx.org.id,
+          extension_id: version.extension_id,
+          actor_id: actor.id,
+          kind: "event",
+          dedupe: UUIDv7.generate(),
+          version_id: version_id,
+          available_at: Bree.Clock.now()
+        }).id
+      else
+        UUIDv7.generate()
+      end
+
+    Repo.update!(Ecto.Changeset.change(actor, lease_delivery_id: delivery_id))
   end
 end

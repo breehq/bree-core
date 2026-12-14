@@ -436,20 +436,29 @@ defmodule Bree.Agents.Server do
     step(state, :provision, fn -> set_up(agent, org) end)
   end
 
+  # A failure once the sandbox may exist says so: `{:error, why, :sandbox}`.
   defp set_up(agent, org) do
-    with {:ok, source} <- template_for(agent, org) do
+    with {:ok, source} <- template_for(agent, org),
+         {:ok, rules, session} <- plan(agent) do
       target = {org.atespace, agent.actor_name}
 
-      with {:ok, rules, session} <- Provisioner.plan(agent),
-           :ok <- create_actor(org.atespace, agent.actor_name, source),
+      with :ok <- create_actor(org.atespace, agent.actor_name, source),
            {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
            {:ok, info} <- put_session(target, session, now_ms() + provision_wait_ms()),
            :ok <- checkout(target, agent) do
         {:ok, info["acp_session_id"]}
       else
-        {:error, %SetupError{} = error} -> {:error, error}
-        {:error, error} -> {:error, error_message(error)}
+        {:error, %SetupError{} = error} -> {:error, error, :sandbox}
+        {:error, error} -> {:error, error_message(error), :sandbox}
       end
+    end
+  end
+
+  defp plan(agent) do
+    case Provisioner.plan(agent) do
+      {:ok, rules, session} -> {:ok, rules, session}
+      {:error, %SetupError{} = error} -> {:error, error}
+      {:error, error} -> {:error, error_message(error)}
     end
   end
 
@@ -478,6 +487,12 @@ defmodule Bree.Agents.Server do
   end
 
   defp stepped(state, :provision, {:error, why}), do: provision_failed(state, why)
+
+  defp stepped(%{agent: agent, org: org} = state, :provision, {:error, why, :sandbox}) do
+    put_away(agent, org, error_message(why))
+    provision_failed(state, why)
+  end
+
   defp stepped(state, :move, {move, result}), do: moved(state, move, result)
   defp stepped(state, :recover, result), do: recovered(state, result)
 
@@ -513,6 +528,49 @@ defmodule Bree.Agents.Server do
           ),
         failed_at: now_ms()
     }
+  end
+
+  # A sandbox that never held a session holds nothing of anyone's, and its
+  # keyed checkout would fail again: it's deleted, and a retry starts afresh.
+  # One that held a session is only suspended.
+  defp put_away(%{acp_session_id: nil} = agent, org, why) do
+    Claims.check_now!()
+
+    case Substrate.delete_actor(org.atespace, agent.actor_name) do
+      {:ok, _} ->
+        Audit.record!(org.id, "agent.sandbox_deleted",
+          agent_id: agent.id,
+          subject: agent,
+          data: %{actor: agent.actor_name, reason: "setting it up failed: #{why}"}
+        )
+
+        Logger.info("deleted #{agent.actor_name}, whose setup failed")
+
+      {:error, %Substrate.Error{code: :not_found}} ->
+        :ok
+
+      {:error, e} ->
+        Logger.error(
+          "deleting #{agent.actor_name}, whose setup failed, failed: #{error_message(e)}"
+        )
+    end
+  end
+
+  defp put_away(agent, org, _why) do
+    Claims.check_now!()
+
+    case Substrate.suspend_actor(org.atespace, agent.actor_name, :async) do
+      {:ok, _} ->
+        :ok
+
+      {:error, %Substrate.Error{code: :not_found}} ->
+        :ok
+
+      {:error, e} ->
+        Logger.error(
+          "suspending #{agent.actor_name}, whose setup failed, failed: #{error_message(e)}"
+        )
+    end
   end
 
   # A task's workspace starts from a clone of its repository, made once per workspace.
@@ -572,6 +630,17 @@ defmodule Bree.Agents.Server do
   end
 
   ## Messages
+
+  # A deleted sandbox takes no more messages (ADR 0032).
+  defp deliver(%{agent: %{status: "deleted"} = agent} = state) do
+    for message <- Agents.queued_messages(agent.id) do
+      message
+      |> Agents.update_message!(status: "failed", error: "the agent's sandbox was deleted")
+      |> message_failed(agent)
+    end
+
+    settle(state)
+  end
 
   # A new message retries setting up a failed sandbox, at most once per interval.
   defp deliver(%{agent: %{status: "failed"} = agent} = state) do
@@ -957,7 +1026,7 @@ defmodule Bree.Agents.Server do
     Logger.info("moving to build #{move["build_id"]}")
 
     step(state, :move, fn ->
-      {move, Bree.Workspaces.move(agent, org, move, fn -> Provisioner.plan(agent) end)}
+      {move, Bree.Workspaces.move(agent, org, move, &Provisioner.plan(agent, build: &1))}
     end)
   end
 

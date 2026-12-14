@@ -223,6 +223,20 @@ defmodule Bree.Golden.FakeGitHub do
 
   defp answer("GET", ["repositories", _id, "pulls", n], _, _), do: pull_answer(n)
 
+  defp answer("GET", ["repositories", id, "commits", sha, "pulls"], _, _) do
+    pulls = Agent.get(__MODULE__, &Map.values(&1.pulls))
+
+    {200,
+     Enum.filter(
+       pulls,
+       &(get_in(&1, ["head", "sha"]) == sha and
+           to_string(get_in(&1, ["base", "repo", "id"])) == id)
+     )}
+  end
+
+  defp answer("GET", ["repositories", _id, "commits", _sha, "branches-where-head"], _, _),
+    do: {200, []}
+
   defp answer(method, ["repos", owner, name | rest], body, _login) do
     path = owner <> "/" <> name
 

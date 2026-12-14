@@ -45,6 +45,7 @@ defmodule BreeWeb.Router do
     get "/orgs", OrgController, :index
     post "/orgs", OrgController, :create
     post "/slack/app", SlackController, :create_app
+    patch "/slack/app", SlackController, :update_app
     post "/git/app/webhook", GitAppController, :webhook
   end
 
@@ -53,6 +54,7 @@ defmodule BreeWeb.Router do
 
     get "/org", CurrentOrgController, :show
     get "/slack", SlackController, :show
+    get "/slack/channels", SlackController, :channels
     delete "/slack/connections/:team_id", SlackController, :disconnect
     get "/git/connections", GitController, :connections
     post "/git/connections/:provider", GitController, :connect
@@ -88,6 +90,8 @@ defmodule BreeWeb.Router do
     post "/conversations/:id/messages", ConversationController, :message
     get "/conversations/:id/events", ConversationController, :events
 
+    get "/task-settings", TaskSettingsController, :show
+    patch "/task-settings", TaskSettingsController, :update
     get "/tasks", TaskController, :index
     post "/tasks", TaskController, :create
     get "/tasks/:id", TaskController, :show
@@ -112,6 +116,15 @@ defmodule BreeWeb.Router do
     get "/event-types", ExtensionController, :event_types
     get "/event-samples", ExtensionController, :event_samples
     get "/tasks/:id/environment", TaskController, :environment
+    get "/tasks/:id/network", TaskController, :network
+    get "/network", NetworkController, :show
+    patch "/network", NetworkController, :update
+    post "/network/rules", NetworkController, :add_rule
+    delete "/network/rules/:id", NetworkController, :remove_rule
+    get "/network/requests", NetworkController, :requests
+    get "/network/requests/:id", NetworkController, :request
+    post "/network/requests/:id/approve", NetworkController, :approve
+    post "/network/requests/:id/decline", NetworkController, :decline
   end
 
   # Extension workers' actions (ADR 0030), authenticated by a delivery's lease token.

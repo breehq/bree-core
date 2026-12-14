@@ -160,7 +160,8 @@ defmodule Bree.Activity do
           end),
         tasks: tasks,
         builds: builds,
-        conversations: conversations
+        conversations: conversations,
+        extensions: Bree.Extensions.Feed.snapshot(org.id, since)
       }
     end)
   end

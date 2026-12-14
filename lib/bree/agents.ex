@@ -362,37 +362,143 @@ defmodule Bree.Agents do
   end
 
   @doc """
+  Deletes the agent's sandbox for good, with its snapshots, for `reason`, as
+  `principal` (ADR 0032). It's done holding the agent's claim (ADR 0028), so
+  no coordinator runs it meanwhile, and only while it has nothing in flight.
+  Returns `:busy` when its coordinator runs or it has work: try again later.
+  """
+  def delete_sandbox(%Agent{status: "deleted"}, _principal, _reason), do: :ok
+
+  def delete_sandbox(%Agent{} = agent, %Principal{} = principal, reason) do
+    if Server.whereis(agent.id) do
+      :busy
+    else
+      case Bree.Claims.acquire("agent", agent.id, agent.org_id) do
+        :taken ->
+          :busy
+
+        {:ok, claim} ->
+          Bree.Claims.hold(claim)
+
+          try do
+            delete_held(Repo.get!(Agent, agent.id), principal, reason)
+          after
+            Bree.Claims.release(claim)
+          end
+      end
+    end
+  end
+
+  defp delete_held(%Agent{status: "deleted"}, _principal, _reason), do: :ok
+
+  defp delete_held(agent, principal, reason) do
+    if busy?(agent.id) do
+      :busy
+    else
+      atespace = Repo.get!(Organization, agent.org_id).atespace
+      actors = Enum.reject([agent.actor_name, agent.previous_actor, agent.next_actor], &is_nil/1)
+      meta = [org_id: agent.org_id, agent_id: agent.id, agent_kind: agent.kind]
+      Bree.Claims.check_now!()
+
+      case Enum.find_value(actors, &delete_actor(atespace, &1)) do
+        nil ->
+          Repo.transact(fn ->
+            update_agent!(agent, status: "deleted", previous_actor: nil, next_actor: nil)
+
+            Audit.record!(agent.org_id, "agent.sandbox_deleted",
+              principal_id: principal.id,
+              agent_id: agent.id,
+              subject: agent,
+              data: %{actors: actors, reason: reason}
+            )
+
+            {:ok, :ok}
+          end)
+
+          Logger.info("sandbox deleted: #{reason}", meta ++ [actor: agent.actor_name])
+          :ok
+
+        {actor, message} ->
+          Logger.error("deleting sandbox #{actor} failed: #{message}", meta ++ [actor: actor])
+          {:error, "deleting sandbox #{actor} failed: #{message}"}
+      end
+    end
+  end
+
+  # Nil once the actor is gone, whether or not it was there.
+  defp delete_actor(atespace, actor) do
+    case Bree.Substrate.delete_actor(atespace, actor) do
+      {:ok, _} -> nil
+      {:error, %Bree.Substrate.Error{code: :not_found}} -> nil
+      {:error, %{message: message}} -> {actor, message}
+      {:error, other} -> {actor, inspect(other)}
+    end
+  end
+
+  @doc """
   Writes the egress policy of each of the organization's agents that has a
-  sandbox again, after a grant to agents changed (ADR 0025). Their gateway
-  resolves values at each request, and the core checks the grant then too.
+  sandbox again, after a grant to agents (ADR 0025) or the organization's
+  network (ADR 0033) changed. Their gateway resolves values at each request,
+  and the core checks the grant then too.
   """
   def refresh_egress(org_id) do
-    org = Repo.get!(Organization, org_id)
-
-    agents =
+    Repo.with_org(org_id, fn ->
       Repo.all(
         from a in Agent,
-          where: a.org_id == ^org_id and not is_nil(a.actor_name) and a.status != "failed"
+          where:
+            a.org_id == ^org_id and not is_nil(a.actor_name) and
+              a.status not in ["failed", "deleted"]
       )
+    end)
+    |> Enum.each(&refresh_agent_egress/1)
+  end
 
-    for agent <- agents do
+  @doc """
+  Writes one agent's egress policy again. An environment request the ceiling
+  no longer covers is left out, and said so on the activity feed: a running
+  sandbox can't fail its build after the fact, but it mustn't keep the access.
+  """
+  def refresh_agent_egress(%Agent{actor_name: nil}), do: :ok
+
+  def refresh_agent_egress(%Agent{} = agent) do
+    Repo.with_org(agent.org_id, fn ->
+      org = Repo.get!(Organization, agent.org_id)
+      repo = Bree.Agents.Provisioner.repository(agent)
+
       result =
-        with {:ok, _kind, rules} <-
-               Bree.Agents.Provisioner.rules(agent, Bree.Agents.Provisioner.repository(agent)) do
-          Bree.Substrate.put_egress_policy(org.atespace, agent.actor_name, rules)
+        with {:ok, _kind, composed} <- Bree.Agents.Provisioner.policy(agent, repo, strict: false),
+             {:ok, _} <-
+               Bree.Substrate.put_egress_policy(org.atespace, agent.actor_name, composed.rules) do
+          {:ok, composed}
         end
 
       case result do
-        {:ok, _} ->
+        {:ok, %{refused: []}} ->
           :ok
 
-        error ->
-          Logger.warning("couldn't update an agent's egress policy: #{inspect(error)}",
+        {:ok, %{refused: refused}} ->
+          hosts = Enum.map(refused, &(&1.host || &1.path))
+
+          Logger.warning("left environment requests out of an agent's egress policy",
             agent_id: agent.id,
-            org_id: org_id
+            org_id: agent.org_id,
+            hosts: hosts
+          )
+
+          Bree.Activity.publish(agent.org_id, "network.refused", %{
+            agent_id: agent.id,
+            actor: agent.actor_name,
+            environment: hd(refused).environment,
+            hosts: hosts
+          })
+
+        error ->
+          Logger.error("couldn't update an agent's egress policy: #{inspect(error)}",
+            agent_id: agent.id,
+            org_id: agent.org_id
           )
       end
-    end
+    end)
 
     :ok
   end

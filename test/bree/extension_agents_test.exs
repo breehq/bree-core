@@ -308,4 +308,58 @@ defmodule Bree.ExtensionAgentsTest do
     assert ended.causation["extension"] == "review-loop" or
              ended.causation["principal"]["kind"] == "extension"
   end
+
+  test "the actor that started a task hears it expired", ctx do
+    on_exit(&Bree.Clock.reset/0)
+
+    Repo.insert!(%Bree.Accounts.Principal{
+      org_id: ctx.org.id,
+      kind: "bree",
+      handle: "bree",
+      name: "Bree"
+    })
+
+    install(ctx, fn body ->
+      state = body["actor"]["state"] || %{}
+
+      case body["delivery"]["kind"] do
+        "event" ->
+          {:ok, %{"task" => task}} =
+            act(
+              body,
+              "tasks.start",
+              %{"repository" => "acme/api", "title" => "Tidy", "instructions" => "tidy up"},
+              1
+            )
+
+          %{"state" => %{"task" => task["id"], "ended" => []}}
+
+        "task" ->
+          event = body["event"]
+
+          if event["type"] == "task.ended",
+            do: %{"state" => Map.update!(state, "ended", &(&1 ++ [event["payload"]]))},
+            else: %{}
+      end
+    end)
+
+    open_pr(ctx, 1)
+    wait_until(fn -> Repo.one(Task) != nil end)
+    task = Repo.one(Task)
+    actor = fn -> Repo.one(from a in Actor, where: a.key == "pr:555#1") end
+    wait_until(fn -> match?([%{"status" => "idle"}], actor.().state["ended"]) end, 400)
+    wait_until(fn -> Bree.Agents.Server.whereis(task.agent_id) == nil end)
+
+    Bree.Clock.advance(15 * 24 * 3_600_000)
+    :ok = Bree.Tasks.Expiry.sweep()
+    assert Repo.reload(task).status == "expired"
+
+    wait_until(fn -> length(actor.().state["ended"]) == 2 end, 400)
+
+    assert [_, %{"id" => id, "status" => "expired", "reason" => "inactive"}] =
+             actor.().state["ended"]
+
+    assert id == task.id
+    wait_until(fn -> Repo.get!(Agents.Agent, task.agent_id).status == "deleted" end)
+  end
 end

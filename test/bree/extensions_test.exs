@@ -95,8 +95,30 @@ defmodule Bree.ExtensionsTest do
   describe "manifests" do
     test "are validated, and permissions described in the core's own words" do
       assert {:ok, m} = Manifest.parse(manifest())
-      assert {"github", "write pull_requests"} in Manifest.describe(m["permissions"])
-      assert {"repositories", "acme/api"} in Manifest.describe(m["permissions"])
+      assert {"GitHub", "read and change pull requests"} in Manifest.describe(m["permissions"])
+      assert {"GitHub", "read check runs"} in Manifest.describe(m["permissions"])
+      assert {"Repositories", "acme/api"} in Manifest.describe(m["permissions"])
+
+      {:ok, p} =
+        Manifest.permissions(%{
+          "github" => %{"contents" => "read", "merge" => "write", "issues" => "write"},
+          "slack" => %{"post" => ["C0123456"], "listen" => ["C0999999"]}
+        })
+
+      label = fn
+        "C0123456" -> "#pr-reviews (C0123456)"
+        id -> id
+      end
+
+      assert Manifest.describe(p, label) == [
+               {"GitHub", "read code"},
+               {"GitHub", "read and change issues"},
+               {"GitHub", "merge pull requests"},
+               {"Slack", "post in #pr-reviews (C0123456)"},
+               {"Slack", "read every message in C0999999"}
+             ]
+
+      assert Manifest.channels(p) == ["C0123456", "C0999999"]
 
       assert {:error, msg} = Manifest.parse(manifest(%{"name" => "Bad Name"}))
       assert msg =~ "name"
@@ -118,7 +140,7 @@ defmodule Bree.ExtensionsTest do
           "slack" => %{"post" => ["C0123456"]}
         })
 
-      assert Manifest.new_permissions(b, a) == [{"slack", "post in C0123456"}]
+      assert Manifest.new_permissions(b, a) == [{"Slack", "post in C0123456"}]
       assert Manifest.new_permissions(a, b) == []
     end
   end
@@ -139,7 +161,7 @@ defmodule Bree.ExtensionsTest do
         Extensions.register_url(ctx.scope, "http://worker.test", Extensions.new_worker_secret())
 
       assert version.status == "pending"
-      assert {"github", "write pull_requests"} in new
+      assert {"GitHub", "read and change pull requests"} in new
 
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)
@@ -264,6 +286,92 @@ defmodule Bree.ExtensionsTest do
       a = Repo.get!(Actor, a.id)
       assert a.status == "active"
       assert a.state == %{"reviewed" => true}
+    end
+  end
+
+  describe "the activity feed" do
+    setup ctx do
+      Phoenix.PubSub.subscribe(Bree.PubSub, Bree.Activity.topic(ctx.org.id))
+      :ok
+    end
+
+    test "follows an event from routing through its delivery, and the snapshot has it", ctx do
+      install(ctx, manifest(), fn _ -> %{"state" => %{"ok" => true}} end)
+      assert_received {:activity, %{kind: "extension.live", extension: "review-loop"}}
+
+      github(ctx, "pull_request", pull_request("opened", 7))
+      route_and_run(ctx)
+
+      assert_received {:activity,
+                       %{
+                         kind: "extension.event",
+                         type: "pull_request",
+                         action: "opened",
+                         actors: 1
+                       }}
+
+      assert_received {:activity, %{kind: "extension.queued", actor: "pr:555#7"}}
+
+      assert_received {:activity,
+                       %{
+                         kind: "extension.delivery",
+                         phase: "started",
+                         actor: "pr:555#7",
+                         event: "github pull_request.opened"
+                       }}
+
+      assert_received {:activity,
+                       %{kind: "extension.delivery", phase: "done", calls: 0, state_changed: true}}
+
+      snap = Bree.Extensions.Feed.snapshot(ctx.org.id, DateTime.add(DateTime.utc_now(), -60))
+      assert [%{name: "review-loop", status: "active", pending: []}] = snap.extensions
+      assert [%{key: "pr:555#7", status: "active", busy: false}] = snap.actors
+      assert [%{status: "done", type: "pull_request", action: "opened"}] = snap.deliveries
+    end
+
+    test "shows retries, parking and an owner unparking", ctx do
+      Application.put_env(
+        :bree,
+        Bree.Extensions.Deliveries,
+        Keyword.put(Application.get_env(:bree, Bree.Extensions.Deliveries), :max_attempts, 2)
+      )
+
+      on_exit(fn ->
+        Application.put_env(
+          :bree,
+          Bree.Extensions.Deliveries,
+          Keyword.delete(Application.get_env(:bree, Bree.Extensions.Deliveries), :max_attempts)
+        )
+      end)
+
+      install(ctx, manifest(), fn body ->
+        {:ok, _} = act(body, "log", %{"level" => "info", "message" => "trying"})
+        {:status, 500, "boom"}
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      a = Repo.one!(Actor)
+      Deliveries.run(ctx.org.id, a.id)
+
+      # Each call says which attempt of its delivery made it.
+      assert_received {:activity, %{kind: "extension.call", action: "log", attempt: 1}}
+      assert_received {:activity, %{kind: "extension.delivery", phase: "retry", error: error}}
+      assert error =~ "boom"
+      assert_received {:activity, %{kind: "extension.call", action: "log", attempt: 2}}
+
+      snap = Bree.Extensions.Feed.snapshot(ctx.org.id, DateTime.add(DateTime.utc_now(), -60))
+
+      assert [%{status: "pending", attempts: 2, next_at: %DateTime{}, error: "" <> _}] =
+               snap.deliveries
+
+      assert_received {:activity, %{kind: "extension.lifecycle", action: "actor_parked"}}
+      assert_received {:activity, %{kind: "extension.delivery", phase: "parked"}}
+
+      {:ok, _} = Extensions.unpark(ctx.scope, a.id, skip: true)
+
+      assert_received {:activity,
+                       %{kind: "extension.lifecycle", action: "actor_unparked", actor: "pr:555#1"}}
     end
   end
 

@@ -131,6 +131,7 @@ defmodule Bree.Extensions.Actions do
         Logger.warning("extension's #{action} refused (#{code}): #{message}", meta)
     end
 
+    Bree.Extensions.Feed.call(ctx, action, args, result)
     result
   end
 

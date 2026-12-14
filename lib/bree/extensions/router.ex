@@ -118,7 +118,9 @@ defmodule Bree.Extensions.Router do
       |> Map.get({event.source, event.type}, [])
       |> Enum.flat_map(&route_subscription(&1, event, map, ctx))
 
-    static ++ route_waits(event, map, ctx)
+    woken = static ++ route_waits(event, map, ctx)
+    Bree.Extensions.Feed.routed(event, length(Enum.uniq(woken)))
+    woken
   end
 
   defp route_subscription(%Subscription{} = sub, event, map, ctx) do
@@ -357,28 +359,30 @@ defmodule Bree.Extensions.Router do
   defp insert(actor, attrs) do
     now = Bree.Clock.now()
 
-    Repo.insert_all(
-      Delivery,
-      [
-        Map.merge(
-          %{
-            id: UUIDv7.generate(),
-            org_id: actor.org_id,
-            extension_id: actor.extension_id,
-            actor_id: actor.id,
-            status: "pending",
-            attempts: 0,
-            available_at: now,
-            inserted_at: now,
-            updated_at: now
-          },
-          attrs
-        )
-      ],
-      on_conflict: :nothing,
-      conflict_target: [:actor_id, :dedupe]
-    )
+    {inserted, _} =
+      Repo.insert_all(
+        Delivery,
+        [
+          Map.merge(
+            %{
+              id: UUIDv7.generate(),
+              org_id: actor.org_id,
+              extension_id: actor.extension_id,
+              actor_id: actor.id,
+              status: "pending",
+              attempts: 0,
+              available_at: now,
+              inserted_at: now,
+              updated_at: now
+            },
+            attrs
+          )
+        ],
+        on_conflict: :nothing,
+        conflict_target: [:actor_id, :dedupe]
+      )
 
+    if inserted > 0, do: Bree.Extensions.Feed.queued(actor, attrs)
     :ok
   end
 

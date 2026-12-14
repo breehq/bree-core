@@ -12,16 +12,22 @@ defmodule Bree.Audit do
   def record!(org_id, action, opts \\ []) do
     subject = opts[:subject]
 
-    Repo.insert!(%Event{
-      org_id: org_id,
-      action: action,
-      principal_id: opts[:principal_id],
-      user_id: opts[:user_id],
-      agent_id: opts[:agent_id],
-      subject_type: subject && subject.__struct__ |> Module.split() |> List.last(),
-      subject_id: subject && subject.id,
-      outcome: opts[:outcome] || "ok",
-      data: opts[:data] || %{}
-    })
+    event =
+      Repo.insert!(%Event{
+        org_id: org_id,
+        action: action,
+        principal_id: opts[:principal_id],
+        user_id: opts[:user_id],
+        agent_id: opts[:agent_id],
+        subject_type: subject && subject.__struct__ |> Module.split() |> List.last(),
+        subject_id: subject && subject.id,
+        outcome: opts[:outcome] || "ok",
+        data: opts[:data] || %{}
+      })
+
+    if String.starts_with?(action, "extension."),
+      do: Bree.Extensions.Feed.audited(org_id, action, subject, opts)
+
+    event
   end
 end

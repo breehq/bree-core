@@ -153,10 +153,38 @@ defmodule Bree.GitProviders.GitHub do
          number: pr["number"],
          url: pr["html_url"],
          head: pr["head"]["ref"],
-         same_repository: to_string(get_in(pr, ["head", "repo", "id"])) == repo.external_id
+         same_repository: to_string(get_in(pr, ["head", "repo", "id"])) == repo.external_id,
+         state: pull_request_state(pr)
        }}
     end
   end
+
+  @impl true
+  def refs_at(connection, repo, commit) do
+    base = "/repositories/#{repo.external_id}/commits/#{commit}"
+
+    with {:ok, token} <-
+           api_token(connection, repo, :app, %{"contents" => "read", "pull_requests" => "read"}),
+         {:ok, pulls} <- list(token, base <> "/pulls"),
+         {:ok, branches} <- list(token, base <> "/branches-where-head") do
+      {:ok,
+       for(p <- pulls, get_in(p, ["head", "sha"]) == commit, do: "refs/pull/#{p["number"]}/head") ++
+         for(%{"name" => name} <- branches, do: "refs/heads/" <> name)}
+    end
+  end
+
+  defp list(token, path) do
+    case App.user_get(token, path) do
+      {:ok, items} when is_list(items) -> {:ok, items}
+      {:ok, _} -> {:ok, []}
+      {:error, :not_found} -> {:ok, []}
+      {:error, message} -> {:error, message}
+    end
+  end
+
+  defp pull_request_state(%{"merged" => true}), do: "merged"
+  defp pull_request_state(%{"state" => "closed"}), do: "closed"
+  defp pull_request_state(_pr), do: "open"
 
   defp api_token(_connection, _repo, {:user, token}, _permissions), do: {:ok, token}
 
@@ -205,6 +233,17 @@ defmodule Bree.GitProviders.GitHub do
       do: {:ok, %{repository: to_string(id), branch: branch}}
 
   def pushed_branch(_event, _payload), do: :ignore
+
+  @impl true
+  def pull_request_changed("pull_request", %{
+        "action" => action,
+        "number" => number,
+        "repository" => %{"id" => id}
+      })
+      when action in ["closed", "reopened"] and is_integer(number),
+      do: {:ok, %{repository: to_string(id), number: number}}
+
+  def pull_request_changed(_event, _payload), do: :ignore
 
   defp secret do
     case App.webhook_secret() do

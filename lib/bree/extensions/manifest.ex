@@ -499,44 +499,65 @@ defmodule Bree.Extensions.Manifest do
 
   def new_permissions(wanted, granted), do: describe(wanted) -- describe(granted)
 
-  @doc "Every permission as `{area, detail}` lines, in the order owners read them."
-  @spec describe(map) :: [{String.t(), String.t()}]
-  def describe(p) do
+  @github_words %{
+    "pull_requests" => "pull requests",
+    "issues" => "issues",
+    "contents" => "code",
+    "checks" => "check runs",
+    "statuses" => "commit statuses",
+    "actions" => "Actions workflow runs",
+    "metadata" => "repository metadata"
+  }
+
+  @doc """
+  Every permission as `{area, detail}` lines, in the order owners read them,
+  in the core's own words. Every surface that shows permissions shows these.
+  `channel` names a Slack channel id; by default the id stays as it is.
+  """
+  @spec describe(map, (String.t() -> String.t())) :: [{String.t(), String.t()}]
+  def describe(p, channel \\ & &1) do
     repos =
       case p["repositories"] do
-        "all" -> [{"repositories", "every connected repository"}]
-        list -> Enum.map(list, &{"repositories", &1})
+        "all" -> [{"Repositories", "every connected repository"}]
+        list -> Enum.map(list, &{"Repositories", &1})
       end
 
     github =
       for {perm, level} <- Enum.sort(p["github"]) do
-        if perm == "merge",
-          do: {"github", "merge pull requests"},
-          else: {"github", "#{level} #{perm}"}
+        words = @github_words[perm]
+
+        cond do
+          perm == "merge" -> {"GitHub", "merge pull requests"}
+          level == "write" -> {"GitHub", "read and change #{words}"}
+          true -> {"GitHub", "read #{words}"}
+        end
       end
 
     tasks =
       if p["tasks"]["start"],
-        do: [{"tasks", "start tasks, #{p["tasks"]["max_concurrent"]} at a time"}],
+        do: [{"Tasks", "start tasks, #{p["tasks"]["max_concurrent"]} at a time"}],
         else: []
 
     agents =
       if p["agents"]["run"],
         do: [
-          {"agents",
+          {"Agents",
            "run short-lived agents, #{p["agents"]["max_concurrent"]} at a time, #{p["agents"]["per_day"]} a day"}
         ],
         else: []
 
     slack =
-      Enum.map(p["slack"]["post"], &{"slack", "post in #{&1}"}) ++
-        if(p["slack"]["dm"], do: [{"slack", "message people directly"}], else: []) ++
-        Enum.map(p["slack"]["listen"], &{"slack", "read every message in #{&1}"}) ++
-        Enum.map(p["slack"]["route"], &{"slack", "decide who answers messages in #{&1}"})
+      Enum.map(p["slack"]["post"], &{"Slack", "post in #{channel.(&1)}"}) ++
+        if(p["slack"]["dm"], do: [{"Slack", "message people directly"}], else: []) ++
+        Enum.map(p["slack"]["listen"], &{"Slack", "read every message in #{channel.(&1)}"}) ++
+        Enum.map(
+          p["slack"]["route"],
+          &{"Slack", "decide who answers messages in #{channel.(&1)}"}
+        )
 
     people =
       if p["people"]["lookup"],
-        do: [{"people", "look up members across Slack and GitHub"}],
+        do: [{"People", "look up members across Slack and GitHub"}],
         else: []
 
     secrets =
@@ -546,11 +567,16 @@ defmodule Bree.Extensions.Manifest do
             do: "connector verification only",
             else: "sent to #{Enum.join(s["hosts"], ", ")}"
 
-        {"secrets", "use #{s["name"]} (#{hosts})"}
+        {"Secrets", "use #{s["name"]} (#{hosts})"}
       end
 
     repos ++ github ++ tasks ++ agents ++ slack ++ people ++ secrets
   end
+
+  @doc "The Slack channel ids the permissions name."
+  @spec channels(map | nil) :: [String.t()]
+  def channels(%{"slack" => s}), do: Enum.uniq(s["post"] ++ s["listen"] ++ s["route"])
+  def channels(_), do: []
 
   @doc """
   Everything an owner approves about a version, as `{area, detail}` lines:
@@ -558,33 +584,36 @@ defmodule Bree.Extensions.Manifest do
   text), its public connector endpoints, and what people outside the
   organization can start.
   """
-  @spec approval(map) :: [{String.t(), String.t()}]
-  def approval(manifest) do
+  @spec approval(map, (String.t() -> String.t())) :: [{String.t(), String.t()}]
+  def approval(manifest, channel \\ & &1) do
     tools =
       for t <- manifest["tools"] || [],
           do:
-            {"tools", "offers its agents #{t["name"]}: #{String.slice(t["description"], 0, 200)}"}
+            {"Tools", "offers its agents #{t["name"]}: #{String.slice(t["description"], 0, 200)}"}
 
     connectors =
       for c <- manifest["connectors"] || [],
           do:
-            {"connectors",
+            {"Connectors",
              "receives signed requests as #{c["name"]}, verified with #{c["secret"]}"}
 
     starters =
       for a <- manifest["actors"] || [],
           s <- a["subscriptions"],
           s["start"] and s["non_members"] do
-        {"non-members",
+        {"Non-members",
          "people outside the organization can start a #{a["type"]} with #{s["source"]} #{s["type"]}"}
       end
 
-    describe(manifest["permissions"]) ++ tools ++ connectors ++ starters
+    describe(manifest["permissions"], channel) ++ tools ++ connectors ++ starters
   end
 
   @doc "What `wanted` (a manifest) asks an owner to approve beyond `granted` (one, or nil)."
-  def new_approval(wanted, nil), do: approval(wanted)
-  def new_approval(wanted, granted), do: approval(wanted) -- approval(granted)
+  def new_approval(wanted, granted, channel \\ & &1)
+  def new_approval(wanted, nil, channel), do: approval(wanted, channel)
+
+  def new_approval(wanted, granted, channel),
+    do: approval(wanted, channel) -- approval(granted, channel)
 
   @doc """
   Whether a version's needs are covered by an approved version's, so it may
