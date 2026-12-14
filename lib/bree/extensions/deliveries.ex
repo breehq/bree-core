@@ -1,16 +1,16 @@
 defmodule Bree.Extensions.Deliveries do
   @moduledoc """
-  Runs an actor's deliveries, one at a time and in order (ADR 0030).
+  Runs a workflow instance's deliveries, one at a time and in order (ADR 0030).
 
-  To deliver, the core takes the actor's **lease**: a new attempt number and
-  token on the actor row, with an expiry. The worker's calls during the
+  To deliver, the core takes the workflow instance's **lease**: a new attempt number and
+  token on the workflow instance row, with an expiry. The worker's calls during the
   delivery carry the token and are refused once the lease has moved on; its
-  result is applied only while the attempt is still the actor's. A handler
+  result is applied only while the attempt is still the workflow instance's. A handler
   that outlives its lease changes nothing.
 
   A failed delivery is tried again with backoff; after its last attempt the
-  actor is **parked**: later deliveries queue behind it until an owner
-  retries or skips. A version whose deliveries park several actors in a short
+  workflow instance is **parked**: later deliveries queue behind it until an owner
+  retries or skips. A version whose deliveries park several workflow instances in a short
   time is paused.
   """
 
@@ -22,7 +22,7 @@ defmodule Bree.Extensions.Deliveries do
   alias Bree.Extensions.Feed
 
   alias Bree.Extensions.{
-    Actor,
+    WorkflowInstance,
     Delivery,
     Extension,
     Router,
@@ -45,41 +45,41 @@ defmodule Bree.Extensions.Deliveries do
   def deadline_ms, do: config(:deadline_ms, @deadline_ms)
   def max_attempts, do: config(:max_attempts, @max_attempts)
 
-  @doc "Makes sure the actor's deliveries get run."
-  def wake(%Actor{} = actor), do: wake_id(actor.org_id, actor.id)
+  @doc "Makes sure the workflow instance's deliveries get run."
+  def wake(%WorkflowInstance{} = instance), do: wake_id(instance.org_id, instance.id)
 
-  def wake_id(org_id, actor_id),
-    do: Jobs.enqueue(Bree.Jobs.ExtensionDeliver.for(org_id, actor_id))
+  def wake_id(org_id, workflow_instance_id),
+    do: Jobs.enqueue(Bree.Jobs.ExtensionDeliver.for(org_id, workflow_instance_id))
 
-  @doc "Wakes every actor of the extension with something pending."
+  @doc "Wakes every workflow instance of the extension with something pending."
   def wake_extension(%Extension{} = e) do
     Repo.all(
       from d in Delivery,
         where: d.extension_id == ^e.id and d.status == "pending",
         distinct: true,
-        select: d.actor_id
+        select: d.workflow_instance_id
     )
     |> Enum.each(&wake_id(e.org_id, &1))
   end
 
   @doc """
-  Runs the actor's pending deliveries until there are none it may run now.
+  Runs the workflow instance's pending deliveries until there are none it may run now.
   Returns `:ok`, or `{:snooze, seconds}` when another attempt holds the lease.
   """
-  def run(org_id, actor_id) do
-    Repo.with_org(org_id, fn -> loop(org_id, actor_id, 0) end)
+  def run(org_id, workflow_instance_id) do
+    Repo.with_org(org_id, fn -> loop(org_id, workflow_instance_id, 0) end)
   end
 
-  defp loop(_org_id, _actor_id, n) when n >= 100, do: {:snooze, 1}
+  defp loop(_org_id, _instance_id, n) when n >= 100, do: {:snooze, 1}
 
-  defp loop(org_id, actor_id, n) do
-    case lease(actor_id) do
+  defp loop(org_id, workflow_instance_id, n) do
+    case lease(workflow_instance_id) do
       {:ok, lease} ->
         deliver(lease)
-        loop(org_id, actor_id, n + 1)
+        loop(org_id, workflow_instance_id, n + 1)
 
       {:later, at} ->
-        Jobs.enqueue(Bree.Jobs.ExtensionDeliver.for(org_id, actor_id, at))
+        Jobs.enqueue(Bree.Jobs.ExtensionDeliver.for(org_id, workflow_instance_id, at))
         :ok
 
       :busy ->
@@ -90,40 +90,48 @@ defmodule Bree.Extensions.Deliveries do
     end
   end
 
-  # Takes the lease and the actor's next delivery, counting the attempt.
-  defp lease(actor_id) do
+  # Takes the lease and the workflow instance's next delivery, counting the attempt.
+  defp lease(workflow_instance_id) do
     now = Bree.Clock.now()
     token = :crypto.strong_rand_bytes(32)
 
-    if extension_busy?(actor_id, now), do: :busy, else: lease(actor_id, now, token)
+    if extension_busy?(workflow_instance_id, now),
+      do: :busy,
+      else: lease(workflow_instance_id, now, token)
   end
 
   @per_extension 10
 
   # One extension runs at most this many deliveries at once, across nodes,
   # so a slow one can't take every slot of the queue.
-  defp extension_busy?(actor_id, now) do
-    case Repo.one(from a in Actor, where: a.id == ^actor_id, select: a.extension_id) do
+  defp extension_busy?(workflow_instance_id, now) do
+    case Repo.one(
+           from a in WorkflowInstance,
+             where: a.id == ^workflow_instance_id,
+             select: a.extension_id
+         ) do
       nil ->
         false
 
       ext ->
         Repo.aggregate(
-          from(a in Actor,
-            where: a.extension_id == ^ext and a.lease_expires_at > ^now and a.id != ^actor_id
+          from(a in WorkflowInstance,
+            where:
+              a.extension_id == ^ext and a.lease_expires_at > ^now and
+                a.id != ^workflow_instance_id
           ),
           :count
         ) >= config(:per_extension, @per_extension)
     end
   end
 
-  defp lease(actor_id, now, token) do
+  defp lease(workflow_instance_id, now, token) do
     Repo.transact(fn ->
-      {n, actors} =
+      {n, instances} =
         Repo.update_all(
-          from(a in Actor,
+          from(a in WorkflowInstance,
             where:
-              a.id == ^actor_id and a.status == "active" and
+              a.id == ^workflow_instance_id and a.status == "active" and
                 (is_nil(a.lease_expires_at) or a.lease_expires_at < ^now),
             select: a
           ),
@@ -137,44 +145,48 @@ defmodule Bree.Extensions.Deliveries do
         )
 
       cond do
-        n == 1 -> take(hd(actors), token, now)
-        busy?(actor_id, now) -> {:ok, :busy}
+        n == 1 -> take(hd(instances), token, now)
+        busy?(workflow_instance_id, now) -> {:ok, :busy}
         true -> {:ok, :idle}
       end
     end)
     |> case do
-      {:ok, result} -> result
-      {:error, _} = e -> raise "leasing actor #{actor_id} failed: #{inspect(e)}"
+      {:ok, result} ->
+        result
+
+      {:error, _} = e ->
+        raise "leasing workflow instance #{workflow_instance_id} failed: #{inspect(e)}"
     end
   end
 
-  defp busy?(actor_id, now) do
+  defp busy?(workflow_instance_id, now) do
     Repo.exists?(
-      from a in Actor,
-        where: a.id == ^actor_id and a.status == "active" and a.lease_expires_at >= ^now
+      from a in WorkflowInstance,
+        where:
+          a.id == ^workflow_instance_id and a.status == "active" and a.lease_expires_at >= ^now
     )
   end
 
-  defp take(%Actor{} = actor, token, now) do
-    extension = Repo.get!(Extension, actor.extension_id)
+  defp take(%WorkflowInstance{} = instance, token, now) do
+    extension = Repo.get!(Extension, instance.extension_id)
     version = extension.active_version_id && Repo.get(Version, extension.active_version_id)
 
     head =
       Repo.one(
         from d in Delivery,
-          where: d.actor_id == ^actor.id and d.status == "pending",
+          where: d.workflow_instance_id == ^instance.id and d.status == "pending",
           order_by: d.position,
           limit: 1
       )
 
     cond do
       head == nil or extension.status != "active" or version == nil ->
-        release(actor)
+        release(instance)
         {:ok, :idle}
 
-      runaway?(actor, now) ->
+      runaway?(instance, now) ->
         park(
-          actor,
+          instance,
           extension,
           "it handled more than #{@runaway_count} deliveries in #{div(@runaway_window_s, 60)} minutes; a loop is likely",
           now
@@ -183,7 +195,7 @@ defmodule Bree.Extensions.Deliveries do
         {:ok, :idle}
 
       DateTime.compare(head.available_at, now) == :gt ->
-        release(actor)
+        release(instance)
         {:ok, {:later, head.available_at}}
 
       true ->
@@ -196,14 +208,14 @@ defmodule Bree.Extensions.Deliveries do
             )
           )
 
-        actor = Repo.update!(Ecto.Changeset.change(actor, lease_delivery_id: head.id))
+        instance = Repo.update!(Ecto.Changeset.change(instance, lease_delivery_id: head.id))
 
         {:ok,
          {:ok,
           %{
-            actor: actor,
+            instance: instance,
             token: token,
-            attempt: actor.lease_attempt,
+            attempt: instance.lease_attempt,
             delivery: head,
             extension: extension,
             version: version,
@@ -212,20 +224,21 @@ defmodule Bree.Extensions.Deliveries do
     end
   end
 
-  defp runaway?(actor, now) do
+  defp runaway?(instance, now) do
     since = DateTime.add(now, -@runaway_window_s, :second)
 
     Repo.aggregate(
       from(d in Delivery,
-        where: d.actor_id == ^actor.id and d.status == "done" and d.finished_at > ^since
+        where:
+          d.workflow_instance_id == ^instance.id and d.status == "done" and d.finished_at > ^since
       ),
       :count
     ) >= @runaway_count
   end
 
-  defp park(actor, extension, reason, now) do
+  defp park(instance, extension, reason, now) do
     Repo.update!(
-      Ecto.Changeset.change(actor,
+      Ecto.Changeset.change(instance,
         status: "parked",
         parked_reason: reason,
         parked_at: now,
@@ -235,17 +248,17 @@ defmodule Bree.Extensions.Deliveries do
       )
     )
 
-    Audit.record!(actor.org_id, "extension.actor_parked",
+    Audit.record!(instance.org_id, "extension.workflow_instance_parked",
       principal_id: extension.principal_id,
-      subject: actor,
+      subject: instance,
       outcome: "error",
       data: %{error: reason}
     )
 
-    Logger.error("extension actor parked: #{reason}",
-      org_id: actor.org_id,
+    Logger.error("extension workflow instance parked: #{reason}",
+      org_id: instance.org_id,
       extension: extension.name,
-      actor: actor.id
+      workflow_instance: instance.id
     )
   end
 
@@ -253,9 +266,11 @@ defmodule Bree.Extensions.Deliveries do
   defp basis_seq(%Delivery{event_seq: seq}) when is_integer(seq), do: seq
   defp basis_seq(%Delivery{org_id: org_id}), do: Events.last_seq(org_id)
 
-  defp release(%Actor{} = actor) do
+  defp release(%WorkflowInstance{} = instance) do
     Repo.update_all(
-      from(a in Actor, where: a.id == ^actor.id and a.lease_attempt == ^actor.lease_attempt),
+      from(a in WorkflowInstance,
+        where: a.id == ^instance.id and a.lease_attempt == ^instance.lease_attempt
+      ),
       set: [lease_expires_at: nil, lease_token_hash: nil, lease_delivery_id: nil]
     )
   end
@@ -317,12 +332,12 @@ defmodule Bree.Extensions.Deliveries do
 
   @doc "The `/handle` request for a lease."
   def body(lease) do
-    %{actor: actor, delivery: d, extension: ext, version: version, token: token} = lease
+    %{instance: instance, delivery: d, extension: ext, version: version, token: token} = lease
 
-    with {:ok, event} <- event_for(d, actor) do
+    with {:ok, event} <- event_for(d, instance) do
       {:ok,
        %{
-         "protocol" => 1,
+         "protocol" => Bree.Extensions.Manifest.protocol(),
          "api" => api_url(version),
          "delivery" => %{
            "id" => d.id,
@@ -336,7 +351,7 @@ defmodule Bree.Extensions.Deliveries do
            "replay" => Bree.Extensions.Journal.any?(d.id)
          },
          "extension" => %{"id" => ext.id, "name" => ext.name, "version" => version.digest},
-         "actor" => actor_map(actor, version),
+         "workflow_instance" => instance_map(instance, version),
          "event" => event
        }}
     end
@@ -345,39 +360,39 @@ defmodule Bree.Extensions.Deliveries do
   defp protocol_kind("schedule"), do: "event"
   defp protocol_kind(kind), do: kind
 
-  @doc "The actor as the protocol sends it."
-  def actor_map(%Actor{} = actor, %Version{} = version) do
+  @doc "The workflow instance as the protocol sends it."
+  def instance_map(%WorkflowInstance{} = instance, %Version{} = version) do
     %{
-      "id" => actor.id,
-      "type" => actor.type,
-      "key" => actor.key,
-      "keys" => keys_of(actor),
-      "new" => not actor.created,
-      "state" => actor.state,
-      "state_version" => actor.state_version || version.manifest["state_version"],
-      "written_by" => written_by(actor)
+      "id" => instance.id,
+      "type" => instance.type,
+      "key" => instance.key,
+      "keys" => keys_of(instance),
+      "new" => not instance.created,
+      "state" => instance.state,
+      "state_version" => instance.state_version || version.manifest["state_version"],
+      "written_by" => written_by(instance)
     }
   end
 
-  defp written_by(%Actor{written_by_id: nil}), do: nil
+  defp written_by(%WorkflowInstance{written_by_id: nil}), do: nil
 
-  defp written_by(%Actor{written_by_id: id}) do
+  defp written_by(%WorkflowInstance{written_by_id: id}) do
     case Repo.get(Version, id) do
       %Version{digest: d} -> d
       nil -> nil
     end
   end
 
-  defp keys_of(%Actor{id: id}) do
+  defp keys_of(%WorkflowInstance{id: id}) do
     Repo.all(
-      from k in "extension_actor_keys",
-        where: k.actor_id == type(^id, :binary_id),
+      from k in "extension_workflow_instance_keys",
+        where: k.workflow_instance_id == type(^id, :binary_id),
         order_by: k.key,
         select: k.key
     )
   end
 
-  defp event_for(%Delivery{kind: kind, event_id: id}, _actor)
+  defp event_for(%Delivery{kind: kind, event_id: id}, _instance)
        when kind in ["event", "wait", "task"] do
     case Repo.get(Event, id) do
       %Event{} = e -> {:ok, Events.to_protocol(e)}
@@ -404,17 +419,17 @@ defmodule Bree.Extensions.Deliveries do
     e -> {:error, "applying the handler's result failed: " <> Exception.message(e)}
   end
 
-  # Applies a handler's result while the attempt is still the actor's.
+  # Applies a handler's result while the attempt is still the workflow instance's.
   defp apply_result(lease, answer) do
     with {:ok, result} <- validate(answer, lease) do
       Repo.transact(fn ->
         case Repo.one(
-               from a in Actor,
-                 where: a.id == ^lease.actor.id and a.lease_attempt == ^lease.attempt,
+               from a in WorkflowInstance,
+                 where: a.id == ^lease.instance.id and a.lease_attempt == ^lease.attempt,
                  lock: "FOR NO KEY UPDATE"
              ) do
           nil -> {:ok, :stale}
-          actor -> {:ok, commit(actor, lease, result)}
+          instance -> {:ok, commit(instance, lease, result)}
         end
       end)
       |> case do
@@ -426,55 +441,66 @@ defmodule Bree.Extensions.Deliveries do
     end
   end
 
-  # A declined delivery is done; the actor stays unaccepted while anything else
+  # A declined delivery is done; the workflow instance stays unaccepted while anything else
   # waits for it (a later starter is offered as new again, a schedule keeps
   # ticking), and goes when nothing does.
-  defp commit(%Actor{created: false} = actor, lease, %{decline: true} = result) do
+  defp commit(%WorkflowInstance{created: false} = instance, lease, %{decline: true} = result) do
     finish_delivery(lease, Map.put(result, :done, false), Bree.Clock.now())
 
     waiting? =
-      Repo.exists?(from d in Delivery, where: d.actor_id == ^actor.id and d.status == "pending") or
-        Repo.exists?(from t in Timer, where: t.actor_id == ^actor.id and t.kind == "schedule")
+      Repo.exists?(
+        from d in Delivery,
+          where: d.workflow_instance_id == ^instance.id and d.status == "pending"
+      ) or
+        Repo.exists?(
+          from t in Timer, where: t.workflow_instance_id == ^instance.id and t.kind == "schedule"
+        )
 
     if waiting? do
       Repo.update!(
-        Ecto.Changeset.change(actor,
+        Ecto.Changeset.change(instance,
           lease_expires_at: nil,
           lease_token_hash: nil,
           lease_delivery_id: nil
         )
       )
     else
-      Repo.delete!(actor)
+      Repo.delete!(instance)
     end
 
-    Logger.info("extension declined a new actor", meta(lease))
+    Logger.info("extension declined a new workflow instance", meta(lease))
     :ok
   end
 
-  defp commit(%Actor{} = actor, lease, %{done: true} = result) do
+  defp commit(%WorkflowInstance{} = instance, lease, %{done: true} = result) do
     now = Bree.Clock.now()
     finish_delivery(lease, result, now)
 
     Repo.delete_all(
-      from k in "extension_actor_keys", where: k.actor_id == type(^actor.id, :binary_id)
+      from k in "extension_workflow_instance_keys",
+        where: k.workflow_instance_id == type(^instance.id, :binary_id)
     )
 
-    Repo.delete_all(from w in Wait, where: w.actor_id == ^actor.id)
-    Repo.delete_all(from t in Timer, where: t.actor_id == ^actor.id and t.kind != "schedule")
+    Repo.delete_all(from w in Wait, where: w.workflow_instance_id == ^instance.id)
+
+    Repo.delete_all(
+      from t in Timer, where: t.workflow_instance_id == ^instance.id and t.kind != "schedule"
+    )
 
     Repo.update_all(
-      from(d in Delivery, where: d.actor_id == ^actor.id and d.status == "pending"),
-      set: [status: "skipped", finished_at: now, last_error: "the actor was done"]
+      from(d in Delivery,
+        where: d.workflow_instance_id == ^instance.id and d.status == "pending"
+      ),
+      set: [status: "skipped", finished_at: now, last_error: "the workflow instance was done"]
     )
 
     Repo.update!(
-      Ecto.Changeset.change(actor,
+      Ecto.Changeset.change(instance,
         status: "done",
         created: true,
         done_at: now,
-        state: result.state || actor.state,
-        state_version: result.state_version || actor.state_version,
+        state: result.state || instance.state,
+        state_version: result.state_version || instance.state_version,
         written_by_id: lease.version.id,
         lease_expires_at: nil,
         lease_token_hash: nil,
@@ -485,20 +511,21 @@ defmodule Bree.Extensions.Deliveries do
     :ok
   end
 
-  defp commit(%Actor{} = actor, lease, result) do
+  defp commit(%WorkflowInstance{} = instance, lease, result) do
     now = Bree.Clock.now()
 
-    with :ok <- apply_waits(actor, lease, result, now),
-         :ok <- apply_timers(actor, lease, result, now) do
+    with :ok <- apply_waits(instance, lease, result, now),
+         :ok <- apply_timers(instance, lease, result, now) do
       finish_delivery(lease, result, now)
 
       Repo.update!(
-        Ecto.Changeset.change(actor,
+        Ecto.Changeset.change(instance,
           created: true,
-          state: if(result.keep_state, do: actor.state, else: result.state),
+          state: if(result.keep_state, do: instance.state, else: result.state),
           state_version:
-            if(result.keep_state, do: actor.state_version, else: result.state_version),
-          written_by_id: if(result.keep_state, do: actor.written_by_id, else: lease.version.id),
+            if(result.keep_state, do: instance.state_version, else: result.state_version),
+          written_by_id:
+            if(result.keep_state, do: instance.written_by_id, else: lease.version.id),
           lease_expires_at: nil,
           lease_token_hash: nil,
           lease_delivery_id: nil
@@ -528,41 +555,45 @@ defmodule Bree.Extensions.Deliveries do
     )
   end
 
-  defp apply_waits(actor, lease, result, now) do
+  defp apply_waits(instance, lease, result, now) do
     names = result.cancel_waits ++ Enum.map(result.waits, & &1["name"])
 
     if names != [] do
-      Repo.delete_all(from w in Wait, where: w.actor_id == ^actor.id and w.name in ^names)
+      Repo.delete_all(
+        from w in Wait, where: w.workflow_instance_id == ^instance.id and w.name in ^names
+      )
 
       Repo.delete_all(
         from t in Timer,
-          where: t.actor_id == ^actor.id and t.kind == "deadline" and t.name in ^names
+          where:
+            t.workflow_instance_id == ^instance.id and t.kind == "deadline" and t.name in ^names
       )
     end
 
     if result.waits == [] do
       :ok
     else
-      existing = Repo.aggregate(from(w in Wait, where: w.actor_id == ^actor.id), :count)
+      existing =
+        Repo.aggregate(from(w in Wait, where: w.workflow_instance_id == ^instance.id), :count)
 
       if existing + length(result.waits) > @max_waits do
-        {:error, "an actor may hold at most #{@max_waits} waits"}
+        {:error, "a workflow instance may hold at most #{@max_waits} waits"}
       else
-        Router.lock!(actor.org_id)
-        Enum.each(result.waits, &register_wait(actor, lease, &1, now))
+        Router.lock!(instance.org_id)
+        Enum.each(result.waits, &register_wait(instance, lease, &1, now))
         :ok
       end
     end
   end
 
-  defp register_wait(actor, lease, w, now) do
+  defp register_wait(instance, lease, w, now) do
     [{path, value} | _] = Enum.sort(w["match"])
 
     wait = %Wait{
       id: UUIDv7.generate(),
-      org_id: actor.org_id,
-      extension_id: actor.extension_id,
-      actor_id: actor.id,
+      org_id: instance.org_id,
+      extension_id: instance.extension_id,
+      workflow_instance_id: instance.id,
       name: w["name"],
       source: w["source"],
       type: w["type"],
@@ -578,7 +609,7 @@ defmodule Bree.Extensions.Deliveries do
 
     case Router.catch_up_wait(wait, lease.extension, lease.version.permissions) do
       %Event{} = event ->
-        Router.insert_delivery(actor, %{
+        Router.insert_delivery(instance, %{
           kind: "wait",
           dedupe: "wait:#{wait.id}",
           event_id: event.id,
@@ -590,35 +621,37 @@ defmodule Bree.Extensions.Deliveries do
         Repo.insert!(%{wait | inserted_at: now, updated_at: now})
 
         if wait.deadline_at do
-          put_timer(actor, "deadline", wait.name, wait.deadline_at, now)
+          put_timer(instance, "deadline", wait.name, wait.deadline_at, now)
         end
     end
   end
 
-  defp apply_timers(actor, _lease, result, now) do
+  defp apply_timers(instance, _lease, result, now) do
     if result.cancel_timers != [] do
       Repo.delete_all(
         from t in Timer,
-          where: t.actor_id == ^actor.id and t.kind == "timer" and t.name in ^result.cancel_timers
+          where:
+            t.workflow_instance_id == ^instance.id and t.kind == "timer" and
+              t.name in ^result.cancel_timers
       )
     end
 
     existing =
       Repo.aggregate(
-        from(t in Timer, where: t.actor_id == ^actor.id and t.kind == "timer"),
+        from(t in Timer, where: t.workflow_instance_id == ^instance.id and t.kind == "timer"),
         :count
       )
 
     if existing + length(result.timers) > @max_timers do
-      {:error, "an actor may hold at most #{@max_timers} timers"}
+      {:error, "a workflow instance may hold at most #{@max_timers} timers"}
     else
-      Enum.each(result.timers, &put_timer(actor, "timer", &1["name"], &1["at"], now))
+      Enum.each(result.timers, &put_timer(instance, "timer", &1["name"], &1["at"], now))
       :ok
     end
   end
 
-  @doc "Sets an actor's timer (or a wait's deadline), replacing one of the same kind and name."
-  def put_timer(actor, kind, name, %DateTime{} = at, now) do
+  @doc "Sets a workflow instance's timer (or a wait's deadline), replacing one of the same kind and name."
+  def put_timer(instance, kind, name, %DateTime{} = at, now) do
     at = usec(at)
 
     Repo.insert_all(
@@ -626,9 +659,9 @@ defmodule Bree.Extensions.Deliveries do
       [
         %{
           id: UUIDv7.generate(),
-          org_id: actor.org_id,
-          extension_id: actor.extension_id,
-          actor_id: actor.id,
+          org_id: instance.org_id,
+          extension_id: instance.extension_id,
+          workflow_instance_id: instance.id,
           name: name,
           kind: kind,
           fire_at: at,
@@ -637,10 +670,10 @@ defmodule Bree.Extensions.Deliveries do
         }
       ],
       on_conflict: [set: [fire_at: at, updated_at: now]],
-      conflict_target: [:actor_id, :kind, :name]
+      conflict_target: [:workflow_instance_id, :kind, :name]
     )
 
-    Bree.Extensions.Timers.schedule(actor.org_id, at)
+    Bree.Extensions.Timers.schedule(instance.org_id, at)
   end
 
   # Validates a handler's answer (protocol, *Deliveries*).
@@ -765,20 +798,20 @@ defmodule Bree.Extensions.Deliveries do
   defp check(true, _), do: :ok
   defp check(_, message), do: {:error, message}
 
-  # A failed attempt: tried again later, or the actor parks.
+  # A failed attempt: tried again later, or the workflow instance parks.
   defp fail(lease, message, meta, elapsed) do
     message = String.slice(message, 0, 2000)
 
     Repo.transact(fn ->
       case Repo.one(
-             from a in Actor,
-               where: a.id == ^lease.actor.id and a.lease_attempt == ^lease.attempt,
+             from a in WorkflowInstance,
+               where: a.id == ^lease.instance.id and a.lease_attempt == ^lease.attempt,
                lock: "FOR NO KEY UPDATE"
            ) do
         nil ->
           {:ok, :stale}
 
-        actor ->
+        instance ->
           delivery = Repo.get!(Delivery, lease.delivery.id)
           now = Bree.Clock.now()
 
@@ -786,7 +819,7 @@ defmodule Bree.Extensions.Deliveries do
             Repo.update!(Ecto.Changeset.change(delivery, last_error: message))
 
             Repo.update!(
-              Ecto.Changeset.change(actor,
+              Ecto.Changeset.change(instance,
                 status: "parked",
                 parked_reason:
                   "delivery #{delivery.id} failed #{delivery.attempts} times: #{message}",
@@ -797,9 +830,9 @@ defmodule Bree.Extensions.Deliveries do
               )
             )
 
-            Audit.record!(actor.org_id, "extension.actor_parked",
+            Audit.record!(instance.org_id, "extension.workflow_instance_parked",
               principal_id: lease.extension.principal_id,
-              subject: actor,
+              subject: instance,
               outcome: "error",
               data: %{delivery: delivery.id, error: message}
             )
@@ -808,14 +841,14 @@ defmodule Bree.Extensions.Deliveries do
           else
             next = DateTime.add(now, backoff_ms(delivery.attempts), :millisecond)
             Repo.update!(Ecto.Changeset.change(delivery, last_error: message, available_at: next))
-            release(actor)
+            release(instance)
             {:ok, {:retry, next}}
           end
       end
     end)
     |> case do
       {:ok, :parked} ->
-        Logger.error("extension actor parked: #{message}", meta)
+        Logger.error("extension workflow instance parked: #{message}", meta)
         Feed.finished(lease, "parked", elapsed, %{error: message})
         breaker(lease)
 
@@ -832,14 +865,14 @@ defmodule Bree.Extensions.Deliveries do
   def backoff_ms(n),
     do: config(:backoff_ms, fn n -> min(10_000 * Integer.pow(2, max(n - 1, 0)), 900_000) end).(n)
 
-  # Several actors of one version parked in a short time: the version is broken.
+  # Several workflow instances of one version parked in a short time: the version is broken.
   defp breaker(lease) do
     {count, seconds} = config(:park_breaker, @park_breaker)
     since = DateTime.add(Bree.Clock.now(), -seconds, :second)
 
     parked =
       Repo.aggregate(
-        from(a in Actor,
+        from(a in WorkflowInstance,
           where:
             a.extension_id == ^lease.extension.id and a.status == "parked" and
               a.parked_at >= ^since
@@ -848,7 +881,8 @@ defmodule Bree.Extensions.Deliveries do
       )
 
     if parked >= count do
-      reason = "#{parked} actors parked within #{seconds} seconds; the version may be broken"
+      reason =
+        "#{parked} workflow instances parked within #{seconds} seconds; the version may be broken"
 
       Repo.update_all(
         from(e in Extension, where: e.id == ^lease.extension.id and e.status == "active"),
@@ -867,7 +901,7 @@ defmodule Bree.Extensions.Deliveries do
   end
 
   @doc """
-  Wakes every actor with a due delivery and no live lease: a wake-up lost to
+  Wakes every workflow instance with a due delivery and no live lease: a wake-up lost to
   a crash, or a node that died mid-delivery, is found within a minute.
   """
   def sweep do
@@ -875,9 +909,9 @@ defmodule Bree.Extensions.Deliveries do
 
     Repo.system(fn ->
       Repo.all(
-        from a in Actor,
+        from a in WorkflowInstance,
           join: d in Delivery,
-          on: d.actor_id == a.id and d.status == "pending" and d.available_at <= ^now,
+          on: d.workflow_instance_id == a.id and d.status == "pending" and d.available_at <= ^now,
           where:
             a.status == "active" and (is_nil(a.lease_expires_at) or a.lease_expires_at < ^now),
           distinct: true,
@@ -891,11 +925,11 @@ defmodule Bree.Extensions.Deliveries do
   @doc "Log metadata for a lease."
   def meta(lease) do
     [
-      org_id: lease.actor.org_id,
+      org_id: lease.instance.org_id,
       extension: lease.extension.name,
       version: lease.version.digest,
-      actor: lease.actor.id,
-      key: lease.actor.key,
+      workflow_instance: lease.instance.id,
+      key: lease.instance.key,
       delivery: lease.delivery.id,
       event: lease.delivery.event_id,
       attempt: lease.delivery.attempts

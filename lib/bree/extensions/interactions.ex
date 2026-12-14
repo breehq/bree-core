@@ -1,7 +1,7 @@
 defmodule Bree.Extensions.Interactions do
   @moduledoc """
   Clicks on extensions' Slack buttons (ADR 0030): each is an `interaction`
-  delivery for the actor that posted the button, carrying the person who
+  delivery for the workflow instance that posted the button, carrying the person who
   clicked (when they've linked Slack and are a member) and the button's
   intent, if it has one. Acting on the intent for the person is checked when
   the handler asks (`Bree.Extensions.Actions`).
@@ -16,7 +16,7 @@ defmodule Bree.Extensions.Interactions do
   def ours?(%{"action_id" => "bree_ext:" <> _}), do: true
   def ours?(_), do: false
 
-  @doc "Delivers a click to the actor that posted the button."
+  @doc "Delivers a click to the workflow instance that posted the button."
   def receive(
         %Connection{} = connection,
         payload,
@@ -25,8 +25,8 @@ defmodule Bree.Extensions.Interactions do
     Repo.with_org(connection.org_id, fn ->
       with {:ok, id} <- Ecto.UUID.cast(intent_id),
            %Intent{} = intent <- Repo.get(Intent, id),
-           %Bree.Extensions.Actor{status: status} when status != "done" <-
-             Repo.get(Bree.Extensions.Actor, intent.actor_id) do
+           %Bree.Extensions.WorkflowInstance{status: status} when status != "done" <-
+             Repo.get(Bree.Extensions.WorkflowInstance, intent.workflow_instance_id) do
         slack_user = get_in(payload, ["user", "id"])
 
         person =
@@ -67,7 +67,11 @@ defmodule Bree.Extensions.Interactions do
 
         Repo.transact(fn ->
           Router.insert_delivery(
-            %{id: intent.actor_id, org_id: intent.org_id, extension_id: intent.extension_id},
+            %{
+              id: intent.workflow_instance_id,
+              org_id: intent.org_id,
+              extension_id: intent.extension_id
+            },
             %{
               kind: "interaction",
               dedupe: "click:#{intent.id}:#{action["action_ts"]}",
@@ -75,19 +79,20 @@ defmodule Bree.Extensions.Interactions do
             }
           )
 
-          Deliveries.wake_id(intent.org_id, intent.actor_id)
+          Deliveries.wake_id(intent.org_id, intent.workflow_instance_id)
           {:ok, :ok}
         end)
 
         Logger.info("extension button clicked",
           org_id: intent.org_id,
-          actor: intent.actor_id,
+          instance: intent.workflow_instance_id,
           button: intent.button
         )
 
         :ok
       else
-        _ -> Logger.info("a click on an extension button whose actor is gone; ignored")
+        _ ->
+          Logger.info("a click on an extension button whose workflow instance is gone; ignored")
       end
     end)
   end

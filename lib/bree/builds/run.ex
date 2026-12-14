@@ -51,9 +51,9 @@ defmodule Bree.Builds.Run do
 
     case Builds.mark_failed(build, "the build was cancelled") do
       {:ok, build} ->
-        if build.warm_actor do
-          Builds.forget_warm_actor(build, build.warm_actor)
-          Substrate.delete_actor(org.atespace, build.warm_actor)
+        if build.warm_sandbox do
+          Builds.forget_warm_sandbox(build, build.warm_sandbox)
+          Substrate.delete_actor(org.atespace, build.warm_sandbox)
         end
 
         emit(build, %{event: "failed", error: build.error})
@@ -310,9 +310,9 @@ defmodule Bree.Builds.Run do
           Builds.mark_ready(build, template: template, warm_tag: nil)
 
         warm ->
-          with {:ok, build} <- warm_actor(build, atespace, key) do
+          with {:ok, build} <- warm_sandbox(build, atespace, key) do
             try do
-              warm_stage(build, atespace, template, build.warm_actor, key, warm)
+              warm_stage(build, atespace, template, build.warm_sandbox, key, warm)
             after
               discard_warm(atespace, build)
             end
@@ -324,25 +324,25 @@ defmodule Bree.Builds.Run do
   # The sandbox the warm stage runs in. A resumed build keeps the one its last
   # run made when that sandbox's runner can say how the warm command went;
   # otherwise the stage starts over in a new one.
-  defp warm_actor(build, atespace, key) do
+  defp warm_sandbox(build, atespace, key) do
     cond do
-      build.warm_actor && Process.get(:bree_build_resumed) &&
-          Runner.resumable?({atespace, build.warm_actor}) ->
-        Logger.info("carrying on in the warm sandbox #{build.warm_actor}")
+      build.warm_sandbox && Process.get(:bree_build_resumed) &&
+          Runner.resumable?({atespace, build.warm_sandbox}) ->
+        Logger.info("carrying on in the warm sandbox #{build.warm_sandbox}")
         {:ok, build}
 
       true ->
         discard_warm(atespace, build)
         [%Claims.Claim{epoch: epoch} | _] = Enum.filter(Claims.held(), &(&1.kind == "build"))
-        Builds.advance(build, warm_actor: "warm-#{binary_part(key, 0, 12)}-#{epoch}")
+        Builds.advance(build, warm_sandbox: "warm-#{binary_part(key, 0, 12)}-#{epoch}")
     end
   end
 
-  defp discard_warm(_atespace, %Build{warm_actor: nil}), do: :ok
+  defp discard_warm(_atespace, %Build{warm_sandbox: nil}), do: :ok
 
-  defp discard_warm(atespace, %Build{warm_actor: actor} = build) do
-    Builds.forget_warm_actor(build, actor)
-    Substrate.delete_actor(atespace, actor)
+  defp discard_warm(atespace, %Build{warm_sandbox: sandbox} = build) do
+    Builds.forget_warm_sandbox(build, sandbox)
+    Substrate.delete_actor(atespace, sandbox)
     :ok
   end
 
@@ -411,32 +411,32 @@ defmodule Bree.Builds.Run do
     end
   end
 
-  defp warm_stage(build, atespace, template, actor, key, warm) do
-    target = {atespace, actor}
+  defp warm_stage(build, atespace, template, sandbox, key, warm) do
+    target = {atespace, sandbox}
     services = warm_services(build.runtime, warm)
     tag = "warm-" <> binary_part(key, 0, 12)
 
-    with {:ok, _} <- create_actor(build, atespace, actor, template),
+    with {:ok, _} <- create_sandbox(build, atespace, sandbox, template),
          {:ok, _} <-
            runner(
              build,
              "starting services",
              wake(fn ->
-               unless_crashed(atespace, actor, fn -> Runner.start_services(target, services) end)
+               unless_crashed(atespace, sandbox, fn -> Runner.start_services(target, services) end)
              end)
            )
-           |> crashed(build, atespace, actor),
+           |> crashed(build, atespace, sandbox),
          {:ok, result} <- warm_run(build, target, warm["run"]),
          :ok <- warm_result(build, result),
-         {:ok, _} <- substrate(build, Substrate.suspend_actor(atespace, actor, :sync)),
-         {:ok, :ok} <- substrate(build, Substrate.create_tag(atespace, tag, actor)),
+         {:ok, _} <- substrate(build, Substrate.suspend_actor(atespace, sandbox, :sync)),
+         {:ok, :ok} <- substrate(build, Substrate.create_tag(atespace, tag, sandbox)),
          :ok <- tag_ready(build, atespace, tag, now_ms() + @golden_deadline_ms) do
       Builds.mark_ready(build, template: template, warm_tag: tag)
     end
   end
 
-  defp create_actor(build, atespace, actor, template) do
-    case Substrate.create_actor(atespace, actor, template) do
+  defp create_sandbox(build, atespace, sandbox, template) do
+    case Substrate.create_actor(atespace, sandbox, template) do
       {:error, %Substrate.Error{code: :already_exists}} -> {:ok, :exists}
       result -> substrate(build, result)
     end
@@ -515,17 +515,17 @@ defmodule Bree.Builds.Run do
     end
   end
 
-  # A crashed actor's runner never answers; stop waiting for it.
-  defp unless_crashed(atespace, actor, fun) do
-    case Substrate.get_actor(atespace, actor) do
+  # A crashed sandbox's runner never answers; stop waiting for it.
+  defp unless_crashed(atespace, sandbox, fun) do
+    case Substrate.get_actor(atespace, sandbox) do
       {:ok, %{state: :crashed}} -> {:error, %{status: 500, message: "the warm sandbox crashed"}}
       _ -> fun.()
     end
   end
 
-  # An actor that crashed says why better than its runner's silence does.
-  defp crashed({:error, build, message}, _build, atespace, actor) do
-    case Substrate.get_actor(atespace, actor) do
+  # A sandbox that crashed says why better than its runner's silence does.
+  defp crashed({:error, build, message}, _build, atespace, sandbox) do
+    case Substrate.get_actor(atespace, sandbox) do
       {:ok, %{state: :crashed, crash_message: crash}} when is_binary(crash) ->
         {:error, build, explain(crash)}
 
@@ -534,7 +534,7 @@ defmodule Bree.Builds.Run do
     end
   end
 
-  defp crashed(result, _build, _atespace, _actor), do: result
+  defp crashed(result, _build, _atespace, _sandbox), do: result
 
   # Substrate names the container that failed; for an image service, say which service it is.
   defp explain(message) do

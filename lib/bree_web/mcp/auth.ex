@@ -1,7 +1,7 @@
 defmodule BreeWeb.MCP.Auth do
   @moduledoc """
   Authenticates MCP callers by the actor JWT that Substrate's egress gateway injects, and
-  assigns `:tool_context` for the agent behind the actor.
+  assigns `:tool_context` for the agent behind the sandbox.
   """
   @behaviour Plug
 
@@ -16,7 +16,7 @@ defmodule BreeWeb.MCP.Auth do
   @impl true
   def call(conn, _opts) do
     with {:ok, token} <- bearer(conn),
-         {:ok, identity} <- Bree.ActorAuth.verify(token),
+         {:ok, identity} <- Bree.SandboxAuth.verify(token),
          {:ok, {agent, org}} <- lookup(identity) do
       {principal, repository} =
         Bree.Repo.with_org(org.id, fn ->
@@ -49,9 +49,9 @@ defmodule BreeWeb.MCP.Auth do
     end
   end
 
-  defp lookup(%{atespace: atespace, actor: actor}) do
-    case Lookup.by_actor(atespace, actor) do
-      nil -> {:error, {:unknown_actor, "#{atespace}/#{actor}"}}
+  defp lookup(%{atespace: atespace, sandbox: sandbox}) do
+    case Lookup.by_sandbox(atespace, sandbox) do
+      nil -> {:error, {:unknown_sandbox, "#{atespace}/#{sandbox}"}}
       found -> {:ok, found}
     end
   end

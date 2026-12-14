@@ -2,8 +2,8 @@ defmodule Bree.Extensions.Tools do
   @moduledoc """
   Extensions' provenance-scoped tools (ADR 0030): offered only to agents an
   extension started (its tasks and short-lived agents), namespaced
-  `<extension>__<tool>`, and handled by the actor that started the agent, in
-  a call lane beside its queue: the call waits for the actor's lease, runs
+  `<extension>__<tool>`, and handled by the workflow instance that started the agent, in
+  a call lane beside its queue: the call waits for the workflow instance's lease, runs
   against its state, may change it, and returns its result or error to the
   agent. A tool call isn't retried.
   """
@@ -12,7 +12,7 @@ defmodule Bree.Extensions.Tools do
   import Ecto.Query
   alias Bree.Repo
   alias Bree.Tools.Context
-  alias Bree.Extensions.{Actor, Deliveries, Extension, Version, Worker}
+  alias Bree.Extensions.{WorkflowInstance, Deliveries, Extension, Version, Worker}
   alias Bree.Extensions.Actions.Origins
 
   @deadline_ms 30_000
@@ -60,13 +60,17 @@ defmodule Bree.Extensions.Tools do
   defp call(ctx, origin, ext, tool, args) do
     with :ok <- Bree.JSONSchema.validate(tool["input_schema"], args),
          {:ok, lease} <-
-           lease(origin.actor_id, origin.hops, System.monotonic_time(:millisecond) + @deadline_ms) do
+           lease(
+             origin.workflow_instance_id,
+             origin.hops,
+             System.monotonic_time(:millisecond) + @deadline_ms
+           ) do
       try do
         version = Repo.get!(Version, ext.active_version_id)
-        actor = Repo.get!(Actor, origin.actor_id)
+        instance = Repo.get!(WorkflowInstance, origin.workflow_instance_id)
 
         body = %{
-          "protocol" => 1,
+          "protocol" => Bree.Extensions.Manifest.protocol(),
           "api" => Deliveries.api_url(version),
           "call" => %{
             "id" => lease.call_id,
@@ -77,7 +81,7 @@ defmodule Bree.Extensions.Tools do
           "tool" => tool["name"],
           "arguments" => args,
           "caller" => caller(ctx),
-          "actor" => Deliveries.actor_map(actor, version)
+          "workflow_instance" => Deliveries.instance_map(instance, version)
         }
 
         case Worker.tool(version, body, @deadline_ms) do
@@ -112,17 +116,17 @@ defmodule Bree.Extensions.Tools do
     %{"agent_id" => agent.id, "kind" => agent.kind, "task_id" => task && task.id}
   end
 
-  # Takes the actor's lease for a call, waiting for a delivery in progress up to the deadline.
-  defp lease(actor_id, hops, deadline) do
+  # Takes the workflow instance's lease for a call, waiting for a delivery in progress up to the deadline.
+  defp lease(workflow_instance_id, hops, deadline) do
     now = Bree.Clock.now()
     token = :crypto.strong_rand_bytes(32)
     call_id = UUIDv7.generate()
 
-    {n, actors} =
+    {n, instances} =
       Repo.update_all(
-        from(a in Actor,
+        from(a in WorkflowInstance,
           where:
-            a.id == ^actor_id and a.status == "active" and
+            a.id == ^workflow_instance_id and a.status == "active" and
               (is_nil(a.lease_expires_at) or a.lease_expires_at < ^now),
           select: a
         ),
@@ -138,17 +142,24 @@ defmodule Bree.Extensions.Tools do
     cond do
       n == 1 ->
         {:ok,
-         %{actor_id: actor_id, attempt: hd(actors).lease_attempt, token: token, call_id: call_id}}
+         %{
+           workflow_instance_id: workflow_instance_id,
+           attempt: hd(instances).lease_attempt,
+           token: token,
+           call_id: call_id
+         }}
 
       System.monotonic_time(:millisecond) > deadline ->
         {:error, "the workflow is busy; try again shortly"}
 
-      not Repo.exists?(from a in Actor, where: a.id == ^actor_id and a.status == "active") ->
+      not Repo.exists?(
+        from a in WorkflowInstance, where: a.id == ^workflow_instance_id and a.status == "active"
+      ) ->
         {:error, "the workflow that offered this tool has ended"}
 
       true ->
         Process.sleep(@poll_ms)
-        lease(actor_id, hops, deadline)
+        lease(workflow_instance_id, hops, deadline)
     end
   end
 
@@ -163,7 +174,9 @@ defmodule Bree.Extensions.Tools do
   defp store_state(lease, state, answer, version) do
     {n, _} =
       Repo.update_all(
-        from(a in Actor, where: a.id == ^lease.actor_id and a.lease_attempt == ^lease.attempt),
+        from(a in WorkflowInstance,
+          where: a.id == ^lease.workflow_instance_id and a.lease_attempt == ^lease.attempt
+        ),
         set: [
           state: state,
           state_version: answer["state_version"] || version.manifest["state_version"],
@@ -177,10 +190,15 @@ defmodule Bree.Extensions.Tools do
 
   defp release(lease) do
     Repo.update_all(
-      from(a in Actor, where: a.id == ^lease.actor_id and a.lease_attempt == ^lease.attempt),
+      from(a in WorkflowInstance,
+        where: a.id == ^lease.workflow_instance_id and a.lease_attempt == ^lease.attempt
+      ),
       set: [lease_expires_at: nil, lease_token_hash: nil, lease_delivery_id: nil]
     )
 
-    Deliveries.wake_id(Repo.get!(Actor, lease.actor_id).org_id, lease.actor_id)
+    Deliveries.wake_id(
+      Repo.get!(WorkflowInstance, lease.workflow_instance_id).org_id,
+      lease.workflow_instance_id
+    )
   end
 end

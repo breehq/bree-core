@@ -3,7 +3,7 @@ defmodule Bree.Extensions.Actions.Tasks do
   Tasks for extensions: start them as the extension (ADR 0030), steer, stop
   and read the ones it started. A task an extension starts is remembered as
   its origin, with the provenance tools it offered, so the task's own events
-  and tool calls find their way back to the actor.
+  and tool calls find their way back to the workflow instance.
   """
 
   import Ecto.Query
@@ -115,7 +115,7 @@ defmodule Bree.Extensions.Actions.Tasks do
   defp started(ctx, attrs, tools, seq) do
     origin = %{
       extension_id: ctx.extension.id,
-      actor_id: ctx.actor.id,
+      workflow_instance_id: ctx.instance.id,
       tools: tools,
       event_id: ctx.event_id,
       hops: ctx.hops + 1,

@@ -14,11 +14,11 @@ defmodule Bree.TestExtensions do
   def manifest(overrides \\ %{}) do
     Map.merge(
       %{
-        "protocol" => 1,
+        "protocol" => 2,
         "name" => "review-loop",
         "sdk" => %{"name" => "test", "version" => "0"},
         "state_version" => 1,
-        "actors" => [
+        "workflow_instances" => [
           %{
             "type" => "pull_request",
             "subscriptions" => [

@@ -9,7 +9,7 @@ defmodule Bree.Extensions.Subscription do
     field :extension_id, :binary_id
     field :version_id, :binary_id
     field :subscription, :string
-    field :actor_type, :string
+    field :workflow_instance_type, :string
     field :source, :string
     field :type, :string
     field :actions, {:array, :string}

@@ -41,7 +41,7 @@ config :bree, Bree.Substrate, impl: Bree.Substrate.GRPC
 config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
 config :tzdata, :autoupdate, :disabled
 
-config :bree, Bree.ActorAuth,
+config :bree, Bree.SandboxAuth,
   issuer: "https://idp.ate-system.svc",
   audience: "bree-core"
 

@@ -1,6 +1,6 @@
 defmodule Bree.Extensions.HostedWorker do
   @moduledoc """
-  The sandbox a version Bree built runs in: one Substrate actor forked from
+  The sandbox a version Bree built runs in: one sandbox forked from
   its build, serving that extension alone. Idle ones are suspended; a request
   through Substrate's router resumes them.
   """
@@ -11,7 +11,7 @@ defmodule Bree.Extensions.HostedWorker do
   schema "extension_workers" do
     field :org_id, :binary_id
     field :version_id, :binary_id
-    field :actor_name, :string
+    field :sandbox_name, :string
     field :status, :string
     field :error, :string
     field :last_active_at, :utc_datetime_usec

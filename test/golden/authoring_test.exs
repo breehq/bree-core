@@ -100,7 +100,7 @@ defmodule Bree.Golden.AuthoringTest do
     # It runs: a pull request waiting a day for Grace's review pings her in #eng.
     FakeGitHub.open_pull(4, %{"requested_reviewers" => [%{"login" => "grace"}]})
     github(ctx, "pull_request", FakeGitHub.pull_event("opened", 4))
-    eventually(fn -> actor("pr:555#4") && actor("pr:555#4").state != nil end)
+    eventually(fn -> instance("pr:555#4") && instance("pr:555#4").state != nil end)
     advance(ctx, 86_400_000 + 60_000)
     ping = eventually(fn -> Enum.find(slack_posts(), &(&1["channel"] == "C0ENG000000")) end)
     assert ping["text"] =~ "<@UGRACE>"
@@ -114,7 +114,7 @@ defmodule Bree.Golden.AuthoringTest do
           "key" => "pr:555#4"
         })
 
-      [%{"deliveries" => ds}] = Jason.decode!(deliveries)["actors"]
+      [%{"deliveries" => ds}] = Jason.decode!(deliveries)["workflow_instances"]
 
       Enum.any?(
         ds,

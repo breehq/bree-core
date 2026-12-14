@@ -1,18 +1,18 @@
 defmodule Bree.Extensions.Feed do
   @moduledoc """
-  Extensions on the activity feed (`Bree.Activity`): events routed to actors,
+  Extensions on the activity feed (`Bree.Activity`): events routed to workflow instances,
   deliveries and the calls they make, and each extension's lifecycle (versions
   registered, owners asked to approve them or why none could be, approved,
-  live; actors parked and unparked; pauses).
+  live; workflow instances parked and unparked; pauses).
   """
 
   import Ecto.Query
   alias Bree.Activity
   alias Bree.Accounts.Principal
-  alias Bree.Extensions.{Actor, Extension, Version}
+  alias Bree.Extensions.{WorkflowInstance, Extension, Version}
   alias Bree.Repo
 
-  @doc "An event the router sent to `count` actors."
+  @doc "An event the router sent to `count` workflow instances."
   def routed(_event, 0), do: :ok
 
   def routed(event, count) do
@@ -21,17 +21,17 @@ defmodule Bree.Extensions.Feed do
       source: event.source,
       type: event.type,
       action: event.action,
-      actors: count
+      workflow_instances: count
     })
   end
 
-  @doc "A delivery queued for an actor."
-  def queued(actor, attrs) do
-    Activity.publish(actor.org_id, "extension.queued", %{
-      extension_id: actor.extension_id,
-      actor_id: actor.id,
-      actor: Map.get(actor, :key),
-      actor_type: Map.get(actor, :type),
+  @doc "A delivery queued for a workflow instance."
+  def queued(instance, attrs) do
+    Activity.publish(instance.org_id, "extension.queued", %{
+      extension_id: instance.extension_id,
+      workflow_instance_id: instance.id,
+      workflow_instance_key: Map.get(instance, :key),
+      workflow_instance_type: Map.get(instance, :type),
       kind: attrs[:kind],
       seq: attrs[:event_seq],
       name: attrs[:subscription] || attrs[:wait] || attrs[:timer]
@@ -48,9 +48,9 @@ defmodule Bree.Extensions.Feed do
       attempt: d.attempts,
       extension_id: lease.extension.id,
       extension: lease.extension.name,
-      actor_id: lease.actor.id,
-      actor: lease.actor.key,
-      actor_type: lease.actor.type,
+      workflow_instance_id: lease.instance.id,
+      workflow_instance_key: lease.instance.key,
+      workflow_instance_type: lease.instance.type,
       kind: d.kind,
       seq: d.event_seq,
       name: d.subscription || d.wait || d.timer,
@@ -75,9 +75,9 @@ defmodule Bree.Extensions.Feed do
           attempt: d.attempts,
           extension_id: lease.extension.id,
           extension: lease.extension.name,
-          actor_id: lease.actor.id,
-          actor: lease.actor.key,
-          actor_type: lease.actor.type,
+          workflow_instance_id: lease.instance.id,
+          workflow_instance_key: lease.instance.key,
+          workflow_instance_type: lease.instance.type,
           kind: d.kind,
           ms: elapsed_ms
         },
@@ -98,8 +98,8 @@ defmodule Bree.Extensions.Feed do
     Activity.publish(ctx.org_id, "extension.call", %{
       extension_id: ctx.extension.id,
       extension: ctx.extension.name,
-      actor_id: ctx.actor && ctx.actor.id,
-      actor: ctx.actor && ctx.actor.key,
+      workflow_instance_id: ctx.instance && ctx.instance.id,
+      workflow_instance_key: ctx.instance && ctx.instance.key,
       delivery_id: ctx.delivery_id,
       attempt: ctx.delivery && ctx.delivery.attempts,
       action: action,
@@ -110,7 +110,7 @@ defmodule Bree.Extensions.Feed do
   end
 
   @lifecycle ~w(registered approval_requested approval_undelivered approved declined merged_live
-                deployed paused resumed actor_parked actor_unparked hosting_configured
+                deployed paused resumed workflow_instance_parked workflow_instance_unparked hosting_configured
                 hosting_disabled worker_failed worker_replaced)
 
   @doc "An extension's audited change, for the ones worth watching."
@@ -143,7 +143,7 @@ defmodule Bree.Extensions.Feed do
 
   @doc """
   An organization's extensions for the activity page's first view: each with
-  its live and waiting versions, its actors changed since `since`, and recent
+  its live and waiting versions, its workflow instances changed since `since`, and recent
   deliveries.
   """
   def snapshot(org_id, since) do
@@ -175,9 +175,9 @@ defmodule Bree.Extensions.Feed do
       )
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
-    actors =
+    instances =
       Repo.all(
-        from a in Actor,
+        from a in WorkflowInstance,
           where:
             a.org_id == ^org_id and
               (a.updated_at > ^naive or a.status == "parked" or not is_nil(a.lease_delivery_id)),
@@ -195,29 +195,29 @@ defmodule Bree.Extensions.Feed do
           }
       )
 
-    ids = Enum.map(actors, & &1.id)
+    ids = Enum.map(instances, & &1.id)
 
     waits =
       Repo.all(
         from w in Bree.Extensions.Wait,
-          where: w.actor_id in ^ids,
-          select: {w.actor_id, %{name: w.name, deadline_at: w.deadline_at}}
+          where: w.workflow_instance_id in ^ids,
+          select: {w.workflow_instance_id, %{name: w.name, deadline_at: w.deadline_at}}
       )
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
     timers =
       Repo.all(
         from t in Bree.Extensions.Timer,
-          where: t.actor_id in ^ids,
-          select: {t.actor_id, %{name: t.name, kind: t.kind, fire_at: t.fire_at}}
+          where: t.workflow_instance_id in ^ids,
+          select: {t.workflow_instance_id, %{name: t.name, kind: t.kind, fire_at: t.fire_at}}
       )
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
     deliveries =
       Repo.all(
         from d in Bree.Extensions.Delivery,
-          join: a in Actor,
-          on: a.id == d.actor_id,
+          join: a in WorkflowInstance,
+          on: a.id == d.workflow_instance_id,
           left_join: ev in Bree.Events.Event,
           on: ev.id == d.event_id,
           where: d.org_id == ^org_id and d.updated_at > ^naive,
@@ -226,8 +226,8 @@ defmodule Bree.Extensions.Feed do
           select: %{
             id: d.id,
             extension_id: d.extension_id,
-            actor_id: d.actor_id,
-            actor: a.key,
+            workflow_instance_id: d.workflow_instance_id,
+            workflow_instance_key: a.key,
             kind: d.kind,
             name: coalesce(d.subscription, coalesce(d.wait, d.timer)),
             seq: d.event_seq,
@@ -251,8 +251,8 @@ defmodule Bree.Extensions.Feed do
           |> Map.put(:digest, short(e.digest))
           |> Map.put(:pending, Enum.map(pending[e.id] || [], &%{&1 | digest: short(&1.digest)}))
         end),
-      actors:
-        Enum.map(actors, fn a ->
+      workflow_instances:
+        Enum.map(instances, fn a ->
           a |> Map.put(:waits, waits[a.id] || []) |> Map.put(:timers, timers[a.id] || [])
         end),
       deliveries: deliveries
@@ -270,13 +270,13 @@ defmodule Bree.Extensions.Feed do
       status: v.status
     }
 
-  defp subject_attrs(%Actor{} = a),
+  defp subject_attrs(%WorkflowInstance{} = a),
     do: %{
       extension_id: a.extension_id,
       extension: extension_name(a.extension_id),
-      actor_id: a.id,
-      actor: a.key,
-      actor_type: a.type
+      workflow_instance_id: a.id,
+      workflow_instance_key: a.key,
+      workflow_instance_type: a.type
     }
 
   defp subject_attrs(%{__struct__: mod} = s),

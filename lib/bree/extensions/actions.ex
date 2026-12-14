@@ -11,20 +11,20 @@ defmodule Bree.Extensions.Actions do
   import Ecto.Query
   alias Bree.{Audit, Repo}
   alias Bree.Accounts.Principal
-  alias Bree.Extensions.{Actor, Deliveries, Extension, Journal, Router, Version}
+  alias Bree.Extensions.{WorkflowInstance, Deliveries, Extension, Journal, Router, Version}
 
   @effects ~w(tasks.start tasks.message tasks.stop tasks.cancel agents.run slack.post slack.update slack.dm slack.handoff
-    actors.emit keys.claim keys.release activity.publish)
+    workflow_instances.emit keys.claim keys.release activity.publish)
   @reads ~w(tasks.get people.lookup log)
   @http ~w(github.request http.request)
   # Performed in the journal's own transaction: exactly once.
-  @internal ~w(actors.emit keys.claim keys.release activity.publish tasks.message tasks.stop tasks.cancel)
+  @internal ~w(workflow_instances.emit keys.claim keys.release activity.publish tasks.message tasks.stop tasks.cancel)
 
   defmodule Context do
     @moduledoc false
     defstruct [
       :org_id,
-      :actor,
+      :instance,
       :extension,
       :version,
       :principal,
@@ -44,33 +44,33 @@ defmodule Bree.Extensions.Actions do
     with {:ok, raw} <- Base.url_decode64(token, padding: false),
          hash = Deliveries.hash(raw),
          now = Bree.Clock.now(),
-         %Actor{} = actor <-
+         %WorkflowInstance{} = instance <-
            Repo.system(fn ->
              Repo.one(
-               from a in Actor,
+               from a in WorkflowInstance,
                  where:
                    a.lease_token_hash == ^hash and a.lease_expires_at > ^now and
                      not is_nil(a.lease_delivery_id)
              )
            end) do
-      Repo.put_org(actor.org_id)
-      extension = Repo.get!(Extension, actor.extension_id)
+      Repo.put_org(instance.org_id)
+      extension = Repo.get!(Extension, instance.extension_id)
       version = Repo.get!(Version, extension.active_version_id)
       principal = Repo.get!(Principal, extension.principal_id)
-      delivery = Repo.get(Bree.Extensions.Delivery, actor.lease_delivery_id)
+      delivery = Repo.get(Bree.Extensions.Delivery, instance.lease_delivery_id)
 
       {:ok,
        %Context{
-         org_id: actor.org_id,
-         actor: actor,
+         org_id: instance.org_id,
+         instance: instance,
          extension: extension,
          version: version,
          principal: principal,
-         delivery_id: actor.lease_delivery_id,
-         attempt: actor.lease_attempt,
-         basis_seq: (delivery && delivery.event_seq) || Bree.Events.last_seq(actor.org_id),
+         delivery_id: instance.lease_delivery_id,
+         attempt: instance.lease_attempt,
+         basis_seq: (delivery && delivery.event_seq) || Bree.Events.last_seq(instance.org_id),
          event_id: delivery && delivery.event_id,
-         hops: if(delivery, do: hops(delivery), else: actor.lease_hops),
+         hops: if(delivery, do: hops(delivery), else: instance.lease_hops),
          delivery: delivery
        }}
     else
@@ -99,7 +99,7 @@ defmodule Bree.Extensions.Actions do
     meta = [
       org_id: ctx.org_id,
       extension: ctx.extension.name,
-      actor: ctx.actor.id,
+      workflow_instance: ctx.instance.id,
       delivery: ctx.delivery_id,
       call: action,
       seq: seq
@@ -193,7 +193,7 @@ defmodule Bree.Extensions.Actions do
 
   # Effects that reach people or other systems stop where a chain of
   # extension-caused events has grown too long.
-  @guarded ~w(tasks.start tasks.message agents.run slack.post slack.dm slack.update actors.emit github.request http.request)
+  @guarded ~w(tasks.start tasks.message agents.run slack.post slack.dm slack.update workflow_instances.emit github.request http.request)
 
   defp loop_guard(ctx, action, _args) do
     if action in @guarded and ctx.hops >= max_hops(),
@@ -299,12 +299,12 @@ defmodule Bree.Extensions.Actions do
   defp replay(%{"ok" => false, "code" => c, "message" => m, "extra" => e}), do: {:error, c, m, e}
   defp replay(%{"ok" => false, "code" => c, "message" => m}), do: {:error, c, m}
 
-  # The lease is still this attempt's, for this delivery; locks the actor row for the transaction.
+  # The lease is still this attempt's, for this delivery; locks the workflow instance row for the transaction.
   defp fenced!(ctx) do
     case Repo.one(
-           from a in Actor,
+           from a in WorkflowInstance,
              where:
-               a.id == ^ctx.actor.id and a.lease_attempt == ^ctx.attempt and
+               a.id == ^ctx.instance.id and a.lease_attempt == ^ctx.attempt and
                  a.lease_delivery_id == ^ctx.delivery_id,
              lock: "FOR SHARE",
              select: a.id
@@ -333,21 +333,21 @@ defmodule Bree.Extensions.Actions do
   defp perform(ctx, "people.lookup", args, _seq),
     do: Bree.Extensions.Actions.People.lookup(ctx, args)
 
-  defp perform(ctx, "actors.emit", args, seq), do: emit(ctx, args, seq)
+  defp perform(ctx, "workflow_instances.emit", args, seq), do: emit(ctx, args, seq)
   defp perform(ctx, "keys.claim", args, _seq), do: claim(ctx, args)
   defp perform(ctx, "keys.release", args, _seq), do: release(ctx, args)
   defp perform(ctx, "activity.publish", args, _seq), do: publish(ctx, args)
   defp perform(ctx, "log", args, _seq), do: log(ctx, args)
 
-  ## actors.emit
+  ## workflow_instances.emit
 
   defp emit(ctx, %{"type" => type, "key" => key} = args, seq)
        when is_binary(type) and is_binary(key) do
-    types = Enum.map(ctx.version.manifest["actors"], & &1["type"])
+    types = Enum.map(ctx.version.manifest["workflow_instances"], & &1["type"])
 
     cond do
       type not in types ->
-        {:error, "invalid", "no actor type #{type}"}
+        {:error, "invalid", "no workflow instance type #{type}"}
 
       byte_size(key) > 1000 or key == "" ->
         {:error, "invalid", "key must be 1 to 1000 bytes"}
@@ -357,26 +357,27 @@ defmodule Bree.Extensions.Actions do
          "this event is #{ctx.hops} steps from anything a person did; emits stop here"}
 
       true ->
-        actor =
-          Router.actor_for(ctx.extension.id, type, key) ||
-            (args["create"] == true && Router.create_actor(ctx.extension, type, key)) || nil
+        instance =
+          Router.instance_for(ctx.extension.id, type, key) ||
+            (args["create"] == true && Router.create_instance(ctx.extension, type, key)) || nil
 
-        case actor do
+        case instance do
           nil ->
-            {:error, "not_found", "no #{type} actor holds #{key}; pass create: true to start one"}
+            {:error, "not_found",
+             "no #{type} workflow instance holds #{key}; pass create: true to start one"}
 
-          %Actor{} = target ->
+          %WorkflowInstance{} = target ->
             event =
               Bree.Events.synthetic(
                 "bree",
-                "actor.emitted",
+                "workflow_instance.emitted",
                 %{
-                  "from" => %{"type" => ctx.actor.type, "key" => ctx.actor.key},
+                  "from" => %{"type" => ctx.instance.type, "key" => ctx.instance.key},
                   "payload" => args["payload"]
                 },
                 causation: %{
                   "extension" => ctx.extension.name,
-                  "actor_id" => ctx.actor.id,
+                  "workflow_instance_id" => ctx.instance.id,
                   "hops" => ctx.hops + 1
                 }
               )
@@ -388,7 +389,7 @@ defmodule Bree.Extensions.Actions do
             })
 
             Deliveries.wake(target)
-            {:ok, %{"actor_id" => target.id}}
+            {:ok, %{"workflow_instance_id" => target.id}}
         end
     end
   end
@@ -402,47 +403,54 @@ defmodule Bree.Extensions.Actions do
 
     {n, _} =
       Repo.insert_all(
-        "extension_actor_keys",
+        "extension_workflow_instance_keys",
         [
           %{
             org_id: Ecto.UUID.dump!(ctx.org_id),
             extension_id: Ecto.UUID.dump!(ctx.extension.id),
-            actor_type: ctx.actor.type,
+            workflow_instance_type: ctx.instance.type,
             key: key,
-            actor_id: Ecto.UUID.dump!(ctx.actor.id),
+            workflow_instance_id: Ecto.UUID.dump!(ctx.instance.id),
             claimed_seq: ctx.basis_seq
           }
         ],
         on_conflict: :nothing
       )
 
-    holder = Router.actor_for(ctx.extension.id, ctx.actor.type, key)
+    holder = Router.instance_for(ctx.extension.id, ctx.instance.type, key)
 
     cond do
       n == 1 ->
-        Router.catch_up_key(ctx.actor, ctx.extension, ctx.version.permissions, key, ctx.basis_seq)
-        Deliveries.wake(ctx.actor)
+        Router.catch_up_key(
+          ctx.instance,
+          ctx.extension,
+          ctx.version.permissions,
+          key,
+          ctx.basis_seq
+        )
+
+        Deliveries.wake(ctx.instance)
         {:ok, %{"claimed" => key}}
 
-      holder && holder.id == ctx.actor.id ->
+      holder && holder.id == ctx.instance.id ->
         {:ok, %{"claimed" => key}}
 
       true ->
-        {:error, "conflict", "another #{ctx.actor.type} actor holds #{key}"}
+        {:error, "conflict", "another #{ctx.instance.type} workflow instance holds #{key}"}
     end
   end
 
   defp claim(_ctx, _), do: {:error, "invalid", "claim needs a key of 1 to 1000 bytes"}
 
   defp release(ctx, %{"key" => key}) when is_binary(key) do
-    if key == ctx.actor.key do
-      {:error, "invalid", "an actor can't release the key it was created with"}
+    if key == ctx.instance.key do
+      {:error, "invalid", "a workflow instance can't release the key it was created with"}
     else
       Repo.delete_all(
-        from k in "extension_actor_keys",
+        from k in "extension_workflow_instance_keys",
           where:
-            k.actor_id == type(^ctx.actor.id, :binary_id) and k.key == ^key and
-              k.actor_type == ^ctx.actor.type
+            k.workflow_instance_id == type(^ctx.instance.id, :binary_id) and k.key == ^key and
+              k.workflow_instance_type == ^ctx.instance.type
       )
 
       {:ok, %{"released" => key}}
@@ -456,15 +464,15 @@ defmodule Bree.Extensions.Actions do
   defp publish(ctx, %{"text" => text} = args) when is_binary(text) do
     Bree.Activity.publish(ctx.org_id, "extension.activity", %{
       extension: ctx.extension.name,
-      actor: ctx.actor.key,
-      actor_type: ctx.actor.type,
+      workflow_instance_key: ctx.instance.key,
+      workflow_instance_type: ctx.instance.type,
       text: String.slice(text, 0, 2000),
       data: args["data"]
     })
 
     Audit.record!(ctx.org_id, "extension.published",
       principal_id: ctx.principal.id,
-      subject: ctx.actor,
+      subject: ctx.instance,
       data: %{text: String.slice(text, 0, 2000)}
     )
 
@@ -478,8 +486,8 @@ defmodule Bree.Extensions.Actions do
       org_id: ctx.org_id,
       extension: ctx.extension.name,
       version: ctx.version.digest,
-      actor: ctx.actor.id,
-      key: ctx.actor.key,
+      workflow_instance: ctx.instance.id,
+      key: ctx.instance.key,
       delivery: ctx.delivery_id,
       source: "extension",
       data: args["data"]

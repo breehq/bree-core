@@ -1,6 +1,6 @@
 defmodule Bree.Runtimes.Runtime do
   @moduledoc """
-  An organization's place on Substrate (ADR 0012): its atespace and the actor
+  An organization's place on Substrate (ADR 0012): its atespace and the sandbox
   template its agents start from. `provisioning` until a first template is
   built, then `ready`; `failed` with the error. A new spec builds a new template
   while the current one keeps serving.

@@ -8,12 +8,12 @@ defmodule Bree.Extensions.Actions.Origins do
   import Ecto.Query
   alias Bree.Repo
 
-  @doc "Records that `kind`/`ref` was caused by the context's actor."
+  @doc "Records that `kind`/`ref` was caused by the context's workflow instance."
   def record(ctx, kind, ref, tools \\ []) do
     insert(%{
       org_id: ctx.org_id,
       extension_id: ctx.extension.id,
-      actor_id: ctx.actor.id,
+      workflow_instance_id: ctx.instance.id,
       kind: kind,
       ref: ref,
       tools: tools,
@@ -31,7 +31,7 @@ defmodule Bree.Extensions.Actions.Origins do
           id: Ecto.UUID.dump!(UUIDv7.generate()),
           org_id: Ecto.UUID.dump!(o.org_id),
           extension_id: Ecto.UUID.dump!(o.extension_id),
-          actor_id: Ecto.UUID.dump!(o.actor_id),
+          workflow_instance_id: Ecto.UUID.dump!(o.workflow_instance_id),
           kind: o.kind,
           ref: to_string(o.ref),
           tools: o[:tools] || [],
@@ -61,7 +61,7 @@ defmodule Bree.Extensions.Actions.Origins do
               insert(%{
                 org_id: org_id,
                 extension_id: origin.extension_id,
-                actor_id: origin.actor_id,
+                workflow_instance_id: origin.workflow_instance_id,
                 kind: "github_commit",
                 ref: "#{repo_external_id}:#{sha}",
                 event_id: origin.event_id,
@@ -107,7 +107,7 @@ defmodule Bree.Extensions.Actions.Origins do
         select: %{
           extension_id: type(o.extension_id, :binary_id),
           extension: e.name,
-          actor_id: type(o.actor_id, :binary_id),
+          workflow_instance_id: type(o.workflow_instance_id, :binary_id),
           tools: o.tools,
           event_id: type(o.event_id, :binary_id),
           hops: o.hops

@@ -1,7 +1,7 @@
 defmodule Bree.Activity.Watcher do
   @moduledoc """
   Follows an organization's sandboxes on Substrate while someone on this node
-  follows its activity: lists its actors every `poll_ms`, and publishes each
+  follows its activity: lists its sandboxes every `poll_ms`, and publishes each
   change of state, with how long the one before it lasted, to this node's
   followers. It stops a little after the last follower leaves.
   """
@@ -24,11 +24,11 @@ defmodule Bree.Activity.Watcher do
     :ok
   end
 
-  @doc "The organization's actors as last seen: name => %{state, worker, since}."
-  def actors(%Organization{} = org) do
+  @doc "The organization's sandboxes as last seen: name => %{state, worker, since}."
+  def sandboxes(%Organization{} = org) do
     case whereis(org.id) do
       nil -> list(org)
-      pid -> GenServer.call(pid, :actors)
+      pid -> GenServer.call(pid, :sandboxes)
     end
   end
 
@@ -69,7 +69,7 @@ defmodule Bree.Activity.Watcher do
     org = Repo.system(fn -> Repo.get!(Organization, org_id) end)
     send(self(), :poll)
     send(self(), :workers)
-    {:ok, %{org: org, watchers: MapSet.new(), actors: list(org), workers: [], linger: nil}}
+    {:ok, %{org: org, watchers: MapSet.new(), sandboxes: list(org), workers: [], linger: nil}}
   end
 
   @impl true
@@ -80,13 +80,13 @@ defmodule Bree.Activity.Watcher do
   end
 
   @impl true
-  def handle_call(:actors, _from, state), do: {:reply, state.actors, state}
+  def handle_call(:sandboxes, _from, state), do: {:reply, state.sandboxes, state}
   def handle_call(:workers, _from, state), do: {:reply, state.workers, state}
 
   @impl true
   def handle_info(:poll, state) do
     Process.send_after(self(), :poll, poll_ms())
-    {:noreply, %{state | actors: diff(state.org, state.actors, list(state.org))}}
+    {:noreply, %{state | sandboxes: diff(state.org, state.sandboxes, list(state.org))}}
   end
 
   def handle_info(:workers, state) do
@@ -115,15 +115,15 @@ defmodule Bree.Activity.Watcher do
   # A failed listing keeps what was last seen.
   defp list(org) do
     case Substrate.list_actors(org.atespace) do
-      {:ok, actors} ->
+      {:ok, sandboxes} ->
         now = System.system_time(:millisecond)
 
-        Map.new(actors, fn a ->
+        Map.new(sandboxes, fn a ->
           {a.name, %{state: a.state, worker: a.worker, since: a.updated_ms || now}}
         end)
 
       {:error, e} ->
-        Logger.warning("listing #{org.atespace}'s actors failed: #{inspect(e)}")
+        Logger.warning("listing #{org.atespace}'s sandboxes failed: #{inspect(e)}")
         nil
     end
   end
@@ -146,8 +146,8 @@ defmodule Bree.Activity.Watcher do
           {name, before}
 
         before ->
-          Activity.publish_local(org.id, "actor", %{
-            actor: name,
+          Activity.publish_local(org.id, "sandbox", %{
+            sandbox: name,
             state: now.state,
             previous: before && before.state,
             worker: now.worker,
@@ -159,8 +159,8 @@ defmodule Bree.Activity.Watcher do
     end)
     |> tap(fn current ->
       for {name, before} <- old, not Map.has_key?(current, name) do
-        Activity.publish_local(org.id, "actor", %{
-          actor: name,
+        Activity.publish_local(org.id, "sandbox", %{
+          sandbox: name,
           state: :deleted,
           previous: before.state,
           worker: nil,

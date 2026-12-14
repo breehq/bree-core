@@ -1,9 +1,9 @@
 defmodule Bree.Agents.Server do
   @moduledoc """
-  The coordinator for one agent (ADR 0020). It provisions the agent's actor,
+  The coordinator for one agent (ADR 0020). It provisions the agent's sandbox,
   sends each message to the harness as it arrives, follows the runner's log,
   tracks runs from the agent's state, answers the harness's requests from
-  policy, and suspends the actor once the agent has nothing to do.
+  policy, and suspends the sandbox once the agent has nothing to do.
 
   An agent has one server among all core nodes: the one on the instance that
   holds its claim (ADR 0028). It's started on demand, wherever nobody live
@@ -154,7 +154,7 @@ defmodule Bree.Agents.Server do
       {:stop, :draining}
     else
       agent = Repo.get!(Agents.Agent, agent_id)
-      Logger.metadata(org_id: agent.org_id, agent_id: agent.id, actor: agent.actor_name)
+      Logger.metadata(org_id: agent.org_id, agent_id: agent.id, sandbox: agent.sandbox_name)
       Process.send_after(self(), :adopted?, adopt_ms())
 
       {:ok,
@@ -207,7 +207,7 @@ defmodule Bree.Agents.Server do
   @impl true
   def handle_continue(:boot, state) do
     agent = Repo.get!(Agents.Agent, state.agent_id)
-    Logger.metadata(org_id: agent.org_id, agent_id: agent.id, actor: agent.actor_name)
+    Logger.metadata(org_id: agent.org_id, agent_id: agent.id, sandbox: agent.sandbox_name)
     state = %{state | agent: agent, org: Repo.get!(Organization, agent.org_id)}
     state = %{state | run: Agents.open_run(agent.id)}
     {:noreply, state |> resume() |> follow() |> deliver()}
@@ -364,13 +364,13 @@ defmodule Bree.Agents.Server do
         {:noreply, %{state | claim: claim} |> resume() |> follow() |> deliver()}
 
       _ ->
-        Logger.warning("the runner of #{state.agent.actor_name} has a later owner; stopping")
+        Logger.warning("the runner of #{state.agent.sandbox_name} has a later owner; stopping")
         {:stop, :normal, state}
     end
   end
 
   def handle_info({:EXIT, pid, reason}, %{follower: pid} = state) do
-    Logger.warning("log follower for #{state.agent.actor_name} exited: #{inspect(reason)}")
+    Logger.warning("log follower for #{state.agent.sandbox_name} exited: #{inspect(reason)}")
     {:noreply, follow(%{state | follower: nil})}
   end
 
@@ -429,7 +429,7 @@ defmodule Bree.Agents.Server do
 
     Bree.Activity.publish(org.id, "agent.setting_up", %{
       agent_id: agent.id,
-      actor: agent.actor_name,
+      sandbox: agent.sandbox_name,
       agent_kind: agent.kind
     })
 
@@ -440,10 +440,10 @@ defmodule Bree.Agents.Server do
   defp set_up(agent, org) do
     with {:ok, source} <- template_for(agent, org),
          {:ok, rules, session} <- plan(agent) do
-      target = {org.atespace, agent.actor_name}
+      target = {org.atespace, agent.sandbox_name}
 
-      with :ok <- create_actor(org.atespace, agent.actor_name, source),
-           {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.actor_name, rules),
+      with :ok <- create_sandbox(org.atespace, agent.sandbox_name, source),
+           {:ok, _} <- Substrate.put_egress_policy(org.atespace, agent.sandbox_name, rules),
            {:ok, info} <- put_session(target, session, now_ms() + provision_wait_ms()),
            :ok <- checkout(target, agent) do
         {:ok, info["acp_session_id"]}
@@ -474,13 +474,18 @@ defmodule Bree.Agents.Server do
       )
 
     Agents.broadcast(agent.id, {:waiting, nil})
-    Bree.Activity.publish(org.id, "agent.created", %{agent_id: agent.id, actor: agent.actor_name})
+
+    Bree.Activity.publish(org.id, "agent.created", %{
+      agent_id: agent.id,
+      sandbox: agent.sandbox_name
+    })
+
     if agent.kind == "task", do: Bree.Tasks.provisioned(agent)
     %{state | agent: agent}
   end
 
   defp stepped(state, :provision, {:wait, why}) do
-    Logger.info("#{state.agent.actor_name} waits: #{why}")
+    Logger.info("#{state.agent.sandbox_name} waits: #{why}")
     Agents.broadcast(state.agent.id, {:waiting, :setting_up})
     Process.send_after(self(), :provision, provision_retry_ms())
     state
@@ -509,7 +514,7 @@ defmodule Bree.Agents.Server do
   defp provision_failed(%{agent: agent, org: org} = state, why) do
     message = error_message(why)
     code = with %SetupError{code: code} <- why, do: code, else: (_ -> nil)
-    Logger.error("provisioning #{agent.actor_name} failed: #{message}", error_code: code)
+    Logger.error("provisioning #{agent.sandbox_name} failed: #{message}", error_code: code)
 
     Audit.record!(org.id, "agent.provisioned",
       agent_id: agent.id,
@@ -536,22 +541,22 @@ defmodule Bree.Agents.Server do
   defp put_away(%{acp_session_id: nil} = agent, org, why) do
     Claims.check_now!()
 
-    case Substrate.delete_actor(org.atespace, agent.actor_name) do
+    case Substrate.delete_actor(org.atespace, agent.sandbox_name) do
       {:ok, _} ->
         Audit.record!(org.id, "agent.sandbox_deleted",
           agent_id: agent.id,
           subject: agent,
-          data: %{actor: agent.actor_name, reason: "setting it up failed: #{why}"}
+          data: %{sandbox: agent.sandbox_name, reason: "setting it up failed: #{why}"}
         )
 
-        Logger.info("deleted #{agent.actor_name}, whose setup failed")
+        Logger.info("deleted #{agent.sandbox_name}, whose setup failed")
 
       {:error, %Substrate.Error{code: :not_found}} ->
         :ok
 
       {:error, e} ->
         Logger.error(
-          "deleting #{agent.actor_name}, whose setup failed, failed: #{error_message(e)}"
+          "deleting #{agent.sandbox_name}, whose setup failed, failed: #{error_message(e)}"
         )
     end
   end
@@ -559,7 +564,7 @@ defmodule Bree.Agents.Server do
   defp put_away(agent, org, _why) do
     Claims.check_now!()
 
-    case Substrate.suspend_actor(org.atespace, agent.actor_name, :async) do
+    case Substrate.suspend_actor(org.atespace, agent.sandbox_name, :async) do
       {:ok, _} ->
         :ok
 
@@ -568,7 +573,7 @@ defmodule Bree.Agents.Server do
 
       {:error, e} ->
         Logger.error(
-          "suspending #{agent.actor_name}, whose setup failed, failed: #{error_message(e)}"
+          "suspending #{agent.sandbox_name}, whose setup failed, failed: #{error_message(e)}"
         )
     end
   end
@@ -615,10 +620,10 @@ defmodule Bree.Agents.Server do
   defp now_ms, do: System.monotonic_time(:millisecond)
 
   # A built environment's workspace forks from its warm tag.
-  defp create_actor(atespace, name, {template, tag}),
+  defp create_sandbox(atespace, name, {template, tag}),
     do: created(Substrate.fork_actor(atespace, name, template, tag))
 
-  defp create_actor(atespace, name, template),
+  defp create_sandbox(atespace, name, template),
     do: created(Substrate.create_actor(atespace, name, template))
 
   defp created(result) do
@@ -713,12 +718,12 @@ defmodule Bree.Agents.Server do
 
         if now_ms() - since < unreachable_wait_ms(state) do
           reason = waiting_reason(e.message)
-          Logger.warning("#{state.agent.actor_name} is unreachable (#{e.message}); retrying")
+          Logger.warning("#{state.agent.sandbox_name} is unreachable (#{e.message}); retrying")
           Agents.broadcast(state.agent.id, {:waiting, reason})
 
           Bree.Activity.publish(state.org.id, "agent.waiting", %{
             agent_id: state.agent.id,
-            actor: state.agent.actor_name,
+            sandbox: state.agent.sandbox_name,
             reason: reason
           })
 
@@ -755,7 +760,7 @@ defmodule Bree.Agents.Server do
     })
 
     Logger.info(
-      "#{state.agent.actor_name} #{outcome} after waiting #{ms} ms" <>
+      "#{state.agent.sandbox_name} #{outcome} after waiting #{ms} ms" <>
         if(reason == :no_room, do: " for a worker with room", else: " to wake"),
       wait_reason: reason,
       waited_ms: ms,
@@ -993,15 +998,15 @@ defmodule Bree.Agents.Server do
   end
 
   # The old sandbox is kept until the first run in the new one ends: if it failed, the agent goes back.
-  defp settle_previous(%{agent: %{previous_actor: nil}} = state, _run), do: state
+  defp settle_previous(%{agent: %{previous_sandbox: nil}} = state, _run), do: state
 
   defp settle_previous(%{agent: agent, org: org} = state, %{status: "failed"} = run) do
-    old = {org.atespace, agent.previous_actor}
+    old = {org.atespace, agent.previous_sandbox}
 
     case Runner.info(old) do
       {:ok, %{"last_seq" => last}} ->
-        state = switch(state, agent.previous_actor, agent.event_cursor - last, nil)
-        Substrate.delete_actor(org.atespace, agent.actor_name)
+        state = switch(state, agent.previous_sandbox, agent.event_cursor - last, nil)
+        Substrate.delete_actor(org.atespace, agent.sandbox_name)
         Audit.record!(org.id, "agent.moved_back", agent_id: agent.id, subject: agent)
 
         notify(state, run_principal(run), """
@@ -1009,15 +1014,15 @@ defmodule Bree.Agents.Server do
         """)
 
       {:error, e} ->
-        Logger.error("moving back to #{agent.previous_actor} failed: #{e.message}")
-        %{state | agent: Agents.update_agent!(agent, previous_actor: nil)}
+        Logger.error("moving back to #{agent.previous_sandbox} failed: #{e.message}")
+        %{state | agent: Agents.update_agent!(agent, previous_sandbox: nil)}
     end
   end
 
   defp settle_previous(%{agent: agent, org: org} = state, _run) do
     Claims.check_now!()
-    Substrate.delete_actor(org.atespace, agent.previous_actor)
-    %{state | agent: Agents.update_agent!(agent, previous_actor: nil)}
+    Substrate.delete_actor(org.atespace, agent.previous_sandbox)
+    %{state | agent: Agents.update_agent!(agent, previous_sandbox: nil)}
   end
 
   # The move stays pending until it's made or has failed, so a server that
@@ -1037,9 +1042,12 @@ defmodule Bree.Agents.Server do
     carry = move["carry"] || []
 
     case result do
-      {:ok, build, actor, services, repository} ->
-        old = agent.actor_name
-        state = switch(state, actor, agent.event_cursor, old, pending_move: nil, next_actor: nil)
+      {:ok, build, sandbox, services, repository} ->
+        old = agent.sandbox_name
+
+        state =
+          switch(state, sandbox, agent.event_cursor, old, pending_move: nil, next_sandbox: nil)
+
         Bree.Tasks.moved(agent, build)
         Substrate.suspend_actor(org.atespace, old, :async)
 
@@ -1047,21 +1055,21 @@ defmodule Bree.Agents.Server do
           principal_id: principal.id,
           agent_id: agent.id,
           subject: build,
-          data: %{from: old, to: actor, carry: carry, repository: repository}
+          data: %{from: old, to: sandbox, carry: carry, repository: repository}
         )
 
-        Logger.info("moved to #{actor}", actor: actor)
+        Logger.info("moved to #{sandbox}", sandbox: sandbox)
 
         notify(
           state,
           principal,
           Bree.Workspaces.moved_message(build, carry, services),
-          "moved:" <> actor
+          "moved:" <> sandbox
         )
 
       {:error, message} ->
         Logger.warning("moving failed: #{message}")
-        agent = Agents.update_agent!(agent, pending_move: nil, next_actor: nil)
+        agent = Agents.update_agent!(agent, pending_move: nil, next_sandbox: nil)
 
         Audit.record!(org.id, "agent.moved",
           principal_id: principal.id,
@@ -1077,18 +1085,18 @@ defmodule Bree.Agents.Server do
     end
   end
 
-  # Points the agent at another actor and follows that actor's log.
-  defp switch(state, actor, seq_offset, previous, also \\ []) do
+  # Points the agent at another sandbox and follows that sandbox's log.
+  defp switch(state, sandbox, seq_offset, previous, also \\ []) do
     state = stop_following(state)
     state = flush_events(state)
 
     agent =
       Agents.update_agent!(
         state.agent,
-        [actor_name: actor, seq_offset: seq_offset, previous_actor: previous] ++ also
+        [sandbox_name: sandbox, seq_offset: seq_offset, previous_sandbox: previous] ++ also
       )
 
-    Logger.metadata(actor: actor)
+    Logger.metadata(sandbox: sandbox)
     follow(%{state | agent: agent})
   end
 
@@ -1152,7 +1160,7 @@ defmodule Bree.Agents.Server do
         suspend_evicted(state, "its agent is still at work after #{eviction_wait_ms()} ms")
 
       state.evict == nil ->
-        Logger.info("#{state.agent.actor_name} is being evicted while its agent works")
+        Logger.info("#{state.agent.sandbox_name} is being evicted while its agent works")
         %{state | evict: Process.send_after(self(), :evict, left)}
 
       true ->
@@ -1164,13 +1172,13 @@ defmodule Bree.Agents.Server do
 
   # The snapshot is stored before the suspend returns, which takes a while.
   defp suspend_evicted(%{agent: agent, org: org} = state, why) do
-    Logger.info("#{agent.actor_name} is being evicted; suspending it: #{why}")
+    Logger.info("#{agent.sandbox_name} is being evicted; suspending it: #{why}")
     if is_reference(state.evict), do: Process.cancel_timer(state.evict)
     state = %{state | evict: nil} |> stop_step() |> stop_following() |> cancel_idle()
 
     step(state, :evict, fn ->
       Claims.check_now!()
-      Substrate.suspend_actor(org.atespace, agent.actor_name, :sync)
+      Substrate.suspend_actor(org.atespace, agent.sandbox_name, :sync)
     end)
   end
 
@@ -1181,7 +1189,7 @@ defmodule Bree.Agents.Server do
     Audit.record!(org.id, "agent.evicted",
       agent_id: agent.id,
       subject: agent,
-      data: %{actor: agent.actor_name, at_work: at_work?}
+      data: %{sandbox: agent.sandbox_name, at_work: at_work?}
     )
 
     state = %{state | agent: agent}
@@ -1194,7 +1202,7 @@ defmodule Bree.Agents.Server do
 
   defp evicted(state, {:error, e}) do
     Logger.error(
-      "suspending #{state.agent.actor_name}, which is being evicted, failed: #{e.message}"
+      "suspending #{state.agent.sandbox_name}, which is being evicted, failed: #{e.message}"
     )
 
     Process.send_after(self(), :evict, eviction_retry_ms())
@@ -1210,14 +1218,14 @@ defmodule Bree.Agents.Server do
       state = stop_following(%{state | crash_checked: now_ms()})
 
       step(state, :recover, fn ->
-        with {:ok, %{state: :crashed} = actor} <-
-               Substrate.get_actor(org.atespace, agent.actor_name),
+        with {:ok, %{state: :crashed} = sandbox} <-
+               Substrate.get_actor(org.atespace, agent.sandbox_name),
              :ok <- Claims.check_now!(),
-             {:ok, _} <- Substrate.revert_actor(org.atespace, agent.actor_name),
+             {:ok, _} <- Substrate.revert_actor(org.atespace, agent.sandbox_name),
              {:ok, info} <- wake(target, now_ms() + provision_wait_ms()) do
-          {:reverted, actor.crash_message, info}
+          {:reverted, sandbox.crash_message, info}
         else
-          {:ok, _actor} -> :fine
+          {:ok, _sandbox} -> :fine
           {:error, e} -> {:error, e.message}
         end
       end)
@@ -1247,7 +1255,7 @@ defmodule Bree.Agents.Server do
 
   defp recovered(state, {:error, why}) do
     Logger.error(
-      "#{state.agent.actor_name} can't be reached, and asking Substrate about it failed: #{why}"
+      "#{state.agent.sandbox_name} can't be reached, and asking Substrate about it failed: #{why}"
     )
 
     state
@@ -1255,7 +1263,7 @@ defmodule Bree.Agents.Server do
 
   # The sandbox is as it was at its last snapshot: its log too, which the core has read further.
   defp recovered(%{agent: agent, org: org} = state, {:reverted, crash, info}) do
-    Logger.error("#{agent.actor_name} crashed (#{crash}); it's back at its last snapshot")
+    Logger.error("#{agent.sandbox_name} crashed (#{crash}); it's back at its last snapshot")
     lost = "the agent's sandbox was lost with the machine it ran on"
 
     for message <- Agents.sent_messages(agent.id), do: failed(message, lost, state)
@@ -1287,7 +1295,7 @@ defmodule Bree.Agents.Server do
     Audit.record!(org.id, "agent.reverted",
       agent_id: agent.id,
       subject: agent,
-      data: %{actor: agent.actor_name, crash: crash}
+      data: %{sandbox: agent.sandbox_name, crash: crash}
     )
 
     state = %{state | agent: agent}
@@ -1300,7 +1308,7 @@ defmodule Bree.Agents.Server do
           """
           Your sandbox was lost with the machine it ran on. You're in it as it was when it was last suspended: files you changed since then, and anything you didn't push, are not here. Check what's there before you go on, and say what was lost to whoever you're working for.
           """,
-          "reverted:#{agent.actor_name}:#{read}"
+          "reverted:#{agent.sandbox_name}:#{read}"
         )
       else
         state
@@ -1379,9 +1387,9 @@ defmodule Bree.Agents.Server do
   defp suspend(%{agent: %{status: "ready"} = agent, org: org}) do
     Claims.check_now!()
 
-    case Substrate.suspend_actor(org.atespace, agent.actor_name, :async) do
+    case Substrate.suspend_actor(org.atespace, agent.sandbox_name, :async) do
       {:ok, _} -> :ok
-      {:error, e} -> Logger.warning("suspending #{agent.actor_name} failed: #{e.message}")
+      {:error, e} -> Logger.warning("suspending #{agent.sandbox_name} failed: #{e.message}")
     end
   end
 
@@ -1410,7 +1418,7 @@ defmodule Bree.Agents.Server do
   defp provision_retry_after_ms,
     do: Application.get_env(:bree, __MODULE__, [])[:provision_retry_after_ms] || 30_000
 
-  defp target(%{org: org, agent: agent}), do: {org.atespace, agent.actor_name}
+  defp target(%{org: org, agent: agent}), do: {org.atespace, agent.sandbox_name}
 
   defp error_message(m) when is_binary(m), do: m
   defp error_message(%{message: m}), do: m

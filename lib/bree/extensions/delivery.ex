@@ -1,7 +1,7 @@
 defmodule Bree.Extensions.Delivery do
   @moduledoc """
-  One thing for an actor to handle: an event its subscription or wait matched,
-  a timer, a wait's deadline, or an event another actor emitted. `dedupe`
+  One thing for a workflow instance to handle: an event its subscription or wait matched,
+  a timer, a wait's deadline, or an event another workflow instance emitted. `dedupe`
   makes routing it twice harmless.
   """
   use Bree.Schema
@@ -12,7 +12,7 @@ defmodule Bree.Extensions.Delivery do
     field :position, :integer, read_after_writes: true
     field :org_id, :binary_id
     field :extension_id, :binary_id
-    field :actor_id, :binary_id
+    field :workflow_instance_id, :binary_id
     field :kind, :string
     field :dedupe, :string
     field :event_id, :binary_id

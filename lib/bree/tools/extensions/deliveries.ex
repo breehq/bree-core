@@ -4,7 +4,7 @@ defmodule Bree.Tools.Extensions.Deliveries do
 
   import Ecto.Query
   alias Bree.{Extensions, Repo}
-  alias Bree.Extensions.{Actor, Delivery, Journal}
+  alias Bree.Extensions.{WorkflowInstance, Delivery, Journal}
 
   @impl true
   def name, do: "extension_deliveries"
@@ -12,7 +12,7 @@ defmodule Bree.Tools.Extensions.Deliveries do
   @impl true
   def description,
     do:
-      "Shows what an extension did: its actors (or one, by key) and their recent deliveries with any error. When you work for an owner, also each actor's state and the calls each delivery made. Use it to debug an extension or see why an actor is parked."
+      "Shows what an extension did: its workflow instances (or one, by key) and their recent deliveries with any error. When you work for an owner, also each workflow instance's state and the calls each delivery made. Use it to debug an extension or see why a workflow instance is parked."
 
   @impl true
   def input_schema,
@@ -22,7 +22,8 @@ defmodule Bree.Tools.Extensions.Deliveries do
         "extension" => %{"type" => "string"},
         "key" => %{
           "type" => "string",
-          "description" => "an actor's key; omit for the most recent actors"
+          "description" =>
+            "a workflow instance's key; omit for the most recent workflow instances"
         },
         "failed_only" => %{"type" => "boolean"}
       },
@@ -46,11 +47,11 @@ defmodule Bree.Tools.Extensions.Deliveries do
         {:error, "no extension #{name}"}
 
       e ->
-        actors =
+        instances =
           case args["key"] do
             nil ->
               Repo.all(
-                from a in Actor,
+                from a in WorkflowInstance,
                   where: a.extension_id == ^e.id,
                   order_by: [desc: a.updated_at],
                   limit: 10
@@ -58,18 +59,20 @@ defmodule Bree.Tools.Extensions.Deliveries do
 
             key ->
               Repo.all(
-                from a in Actor, where: a.extension_id == ^e.id and a.key == ^key, limit: 3
+                from a in WorkflowInstance,
+                  where: a.extension_id == ^e.id and a.key == ^key,
+                  limit: 3
               )
           end
 
         {:ok,
          %{
-           "actors" =>
-             for a <- actors do
+           "workflow_instances" =>
+             for a <- instances do
                deliveries =
                  Repo.all(
                    from d in Delivery,
-                     where: d.actor_id == ^a.id,
+                     where: d.workflow_instance_id == ^a.id,
                      order_by: [desc: d.position],
                      limit: 20
                  )

@@ -38,7 +38,7 @@ defmodule BreeWeb.NetworkApiTest do
             conversation_id: conv.id,
             kind: "task",
             harness: "claude-code",
-            actor_name: "task-1",
+            sandbox_name: "task-1",
             status: "ready"
           })
 

@@ -25,8 +25,8 @@ defmodule Bree.NetworkRequestsTest do
     stub(Bree.SubstrateMock, :create_actor, fn _, name, _ -> {:ok, %{name: name}} end)
     stub(Bree.SubstrateMock, :suspend_actor, fn _, _, _ -> {:ok, %{}} end)
 
-    stub(Bree.SubstrateMock, :put_egress_policy, fn _, actor, rules ->
-      send(test, {:policy, actor, rules})
+    stub(Bree.SubstrateMock, :put_egress_policy, fn _, sandbox, rules ->
+      send(test, {:policy, sandbox, rules})
       {:ok, %{}}
     end)
 
@@ -88,7 +88,7 @@ defmodule Bree.NetworkRequestsTest do
         conversation_id: conv.id,
         kind: "task",
         harness: "claude-code",
-        actor_name: "task-1",
+        sandbox_name: "task-1",
         status: "ready"
       })
 
@@ -98,7 +98,7 @@ defmodule Bree.NetworkRequestsTest do
         conversation_id: conv.id,
         kind: "front",
         harness: "claude-code",
-        actor_name: "front-1",
+        sandbox_name: "front-1",
         status: "ready"
       })
 

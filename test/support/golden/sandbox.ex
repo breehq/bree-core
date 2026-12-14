@@ -35,10 +35,10 @@ defmodule Bree.Golden.Sandbox do
   end
 
   @doc "For `Bree.FakeRunner.serve_services/1`: a sandbox's service, answering through its own network."
-  def serve({atespace, actor}, "extension-worker", spec) do
+  def serve({atespace, sandbox}, "extension-worker", spec) do
     %{root: root, proxy: proxy} = Agent.get(__MODULE__, & &1)
     host = start_host(root, get_in(spec, ["env", "BREE_EXTENSION"]))
-    egress = start_egress(atespace, actor, proxy)
+    egress = start_egress(atespace, sandbox, proxy)
 
     fn method, path, body ->
       body = with_api(body, egress <> "/ext/v1")
@@ -134,10 +134,10 @@ defmodule Bree.Golden.Sandbox do
     end
   end
 
-  defp start_egress(atespace, actor, proxy) do
+  defp start_egress(atespace, sandbox, proxy) do
     {:ok, server} =
       Bandit.start_link(
-        plug: {__MODULE__, {atespace, actor, proxy}},
+        plug: {__MODULE__, {atespace, sandbox, proxy}},
         port: 0,
         ip: {127, 0, 0, 1},
         startup_log: false
@@ -153,13 +153,13 @@ defmodule Bree.Golden.Sandbox do
   def init(opts), do: opts
 
   @impl true
-  def call(conn, {atespace, actor, proxy}) do
+  def call(conn, {atespace, sandbox, proxy}) do
     {:ok, body, conn} = read_body(conn, length: 10_000_000)
 
     headers =
       for {k, v} <- conn.req_headers, k not in ["host", "content-length", "connection"] do
         if k == "authorization" and v == "Bearer placeholder",
-          do: {k, "Bearer " <> Bree.ActorJWT.sign(Bree.ActorJWT.claims(atespace, actor))},
+          do: {k, "Bearer " <> Bree.SandboxJWT.sign(Bree.SandboxJWT.claims(atespace, sandbox))},
           else: {k, v}
       end
 

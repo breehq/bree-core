@@ -229,32 +229,35 @@ defmodule Bree.SecretsTest do
           Agents.create_agent!(a.org, conv.id, "task")
         end)
 
-      %{agent: agent, actor: "spiffe://substrate-actor.local/actor/bree-acme/#{agent.actor_name}"}
+      %{
+        agent: agent,
+        sandbox: "spiffe://substrate-actor.local/actor/bree-acme/#{agent.sandbox_name}"
+      }
     end
 
     test "an agent gets its own organization's credential, and nothing else", %{
       acme: a,
       other: o,
-      actor: actor
+      sandbox: sandbox
     } do
       assert {:ok, "sk-ant-api03-live"} =
-               Credentials.resolve(Models.credential_uri(a.org.id, "anthropic"), actor)
+               Credentials.resolve(Models.credential_uri(a.org.id, "anthropic"), sandbox)
 
       assert {:error, :forbidden} =
-               Credentials.resolve(Models.credential_uri(o.org.id, "anthropic"), actor)
+               Credentials.resolve(Models.credential_uri(o.org.id, "anthropic"), sandbox)
 
       assert {:error, :forbidden} =
-               Credentials.resolve(Models.credential_uri(a.org.id, "github"), actor)
+               Credentials.resolve(Models.credential_uri(a.org.id, "github"), sandbox)
 
       assert {:error, :forbidden} =
-               Credentials.resolve(Models.credential_uri(a.org.id, "openai"), actor)
+               Credentials.resolve(Models.credential_uri(a.org.id, "openai"), sandbox)
 
       stranger = "spiffe://substrate-actor.local/actor/bree-acme/t-nobody"
 
       assert {:error, :forbidden} =
                Credentials.resolve(Models.credential_uri(a.org.id, "anthropic"), stranger)
 
-      assert {:error, :invalid} = Credentials.resolve("ate-secret://k8s.io/default/x/y", actor)
+      assert {:error, :invalid} = Credentials.resolve("ate-secret://k8s.io/default/x/y", sandbox)
 
       assert {:error, :invalid} =
                Credentials.resolve(

@@ -1,4 +1,4 @@
-defmodule Bree.ActorAuth do
+defmodule Bree.SandboxAuth do
   @moduledoc """
   Verifies the actor JWTs that Substrate's egress gateway injects into sandbox traffic.
 
@@ -6,7 +6,7 @@ defmodule Bree.ActorAuth do
   `:persistent_term`. A token naming an unknown `kid` triggers a refetch, at most once
   per `min_refetch_interval` milliseconds.
 
-  Config (`:bree, Bree.ActorAuth`):
+  Config (`:bree, Bree.SandboxAuth`):
 
     * `issuer`: the trusted issuer, compared exactly with `iss` and the discovery document
     * `audience`: the audience `aud` must contain
@@ -24,7 +24,12 @@ defmodule Bree.ActorAuth do
   @algs ~w(ES256 RS256)
   @defaults [min_refetch_interval: 10_000, refresh_interval: 600_000, req_options: []]
 
-  @type identity :: %{atespace: String.t(), actor: String.t(), actor_uid: String.t(), claims: map}
+  @type identity :: %{
+          atespace: String.t(),
+          sandbox: String.t(),
+          actor_uid: String.t(),
+          claims: map
+        }
   @type reason ::
           :malformed
           | :unsupported_alg
@@ -126,24 +131,24 @@ defmodule Bree.ActorAuth do
       not audience?(claims["aud"], config[:audience]) -> {:error, :bad_audience}
       not (is_integer(claims["exp"]) and claims["exp"] > now) -> {:error, :expired}
       not (is_integer(claims["nbf"]) and claims["nbf"] <= now) -> {:error, :not_yet_valid}
-      true -> actor(claims)
+      true -> sandbox(claims)
     end
   end
 
   defp audience?(aud, expected) when is_list(aud) and is_binary(expected), do: expected in aud
   defp audience?(_, _), do: false
 
-  defp actor(%{"sub" => "actor/" <> rest} = claims) do
+  defp sandbox(%{"sub" => "actor/" <> rest} = claims) do
     with [atespace, name] <- String.split(rest, "/"),
          %{"atespace" => ^atespace, "actorName" => ^name, "actorUID" => uid}
          when is_binary(uid) <- claims["actor.ate.dev"] do
-      {:ok, %{atespace: atespace, actor: name, actor_uid: uid, claims: claims}}
+      {:ok, %{atespace: atespace, sandbox: name, actor_uid: uid, claims: claims}}
     else
       _ -> {:error, :bad_actor_claim}
     end
   end
 
-  defp actor(_), do: {:error, :not_actor}
+  defp sandbox(_), do: {:error, :not_actor}
 
   @impl true
   def init(opts) do

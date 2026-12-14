@@ -104,7 +104,7 @@ config :bree, Bree.Kube,
 # bree-builder, port-forwarded by bin/dev core.
 config :bree, Bree.Builder, url: "http://127.0.0.1:18447"
 
-config :bree, Bree.ActorAuth,
+config :bree, Bree.SandboxAuth,
   jwks_connect_url: "https://localhost:18445",
   ca_file: Path.join(dev_state, "core-identity/ca.pem"),
   server_name: "idp.ate-system.svc"

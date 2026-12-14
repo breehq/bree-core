@@ -22,13 +22,13 @@ defmodule Bree.AgentSecretsTest do
       conv =
         Repo.insert!(%Bree.Conversations.Conversation{org_id: org.id, created_by_id: owner.id})
 
-      agent = fn kind, actor ->
+      agent = fn kind, sandbox ->
         Repo.insert!(%Agent{
           org_id: org.id,
           conversation_id: conv.id,
           kind: kind,
           harness: "claude-code",
-          actor_name: actor,
+          sandbox_name: sandbox,
           status: "ready"
         })
       end
@@ -53,7 +53,7 @@ defmodule Bree.AgentSecretsTest do
     end)
   end
 
-  defp actor(name), do: "spiffe://substrate-actor.local/actor/bree-acme/#{name}"
+  defp sandbox(name), do: "spiffe://substrate-actor.local/actor/bree-acme/#{name}"
 
   defp grant(ctx, name, for_, extra \\ %{}) do
     stub(Bree.SubstrateMock, :put_egress_policy, fn _, _, _ -> {:ok, %{}} end)
@@ -82,17 +82,20 @@ defmodule Bree.AgentSecretsTest do
     {:ok, _} = grant(ctx, "linear", ["agents"], %{"repositories" => ["acme/api"]})
     uri = Models.credential_uri(ctx.org.id, "linear")
 
-    assert {:ok, "tok-linear"} = Credentials.resolve(uri, actor("task-1"))
-    assert {:error, :forbidden} = Credentials.resolve(uri, actor("front-1"))
+    assert {:ok, "tok-linear"} = Credentials.resolve(uri, sandbox("task-1"))
+    assert {:error, :forbidden} = Credentials.resolve(uri, sandbox("front-1"))
 
     {:ok, _} = grant(ctx, "linear", ["builds"])
-    assert {:error, :forbidden} = Credentials.resolve(uri, actor("task-1"))
+    assert {:error, :forbidden} = Credentials.resolve(uri, sandbox("task-1"))
 
     {:ok, _} = grant(ctx, "linear", ["agents", "builds"])
-    assert {:ok, "tok-linear"} = Credentials.resolve(uri, actor("front-1"))
+    assert {:ok, "tok-linear"} = Credentials.resolve(uri, sandbox("front-1"))
 
     assert {:ok, "sk-ant-api03-live"} =
-             Credentials.resolve(Models.credential_uri(ctx.org.id, "anthropic"), actor("front-1"))
+             Credentials.resolve(
+               Models.credential_uri(ctx.org.id, "anthropic"),
+               sandbox("front-1")
+             )
   end
 
   test "agents' egress policies carry their granted hosts, and change with the grant", ctx do
@@ -117,8 +120,8 @@ defmodule Bree.AgentSecretsTest do
       refute Enum.any?(front_rules, &match?(%{https: %{hostnames: ["api.linear.app"]}}, &1))
     end)
 
-    stub(Bree.SubstrateMock, :put_egress_policy, fn "bree-acme", actor, rules ->
-      send(test, {:policy, actor, rules})
+    stub(Bree.SubstrateMock, :put_egress_policy, fn "bree-acme", sandbox, rules ->
+      send(test, {:policy, sandbox, rules})
       {:ok, %{}}
     end)
 

@@ -108,11 +108,11 @@ defmodule BreeWeb.Router do
     get "/extensions/:name", ExtensionController, :show
     post "/extensions/:name/pause", ExtensionController, :pause
     post "/extensions/:name/resume", ExtensionController, :resume
-    get "/extensions/:name/actors", ExtensionController, :actors
+    get "/extensions/:name/workflow-instances", ExtensionController, :workflow_instances
     post "/extension-versions/:id/approve", ExtensionController, :approve
     post "/extension-versions/:id/decline", ExtensionController, :decline
-    get "/extension-actors/:id", ExtensionController, :actor_show
-    post "/extension-actors/:id/unpark", ExtensionController, :unpark
+    get "/workflow-instances/:id", ExtensionController, :workflow_instance
+    post "/workflow-instances/:id/unpark", ExtensionController, :unpark
     get "/event-types", ExtensionController, :event_types
     get "/event-samples", ExtensionController, :event_samples
     get "/tasks/:id/environment", TaskController, :environment

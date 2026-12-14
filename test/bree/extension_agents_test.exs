@@ -2,7 +2,7 @@ defmodule Bree.ExtensionAgentsTest do
   @moduledoc """
   Extensions and agents (ADR 0030): `agents.run` short-lived agents that
   answer through `respond`, tasks an extension starts, and the provenance
-  tools it offers them, routed to the actor that started them. Jobs run as
+  tools it offers them, routed to the workflow instance that started them. Jobs run as
   in production; agents talk to the fake runner.
   """
   use Bree.DataCase, async: false
@@ -10,7 +10,7 @@ defmodule Bree.ExtensionAgentsTest do
   import Mox
   import Bree.TestExtensions
   alias Bree.{Agents, Extensions, FakeRunner, Repo, Scope, Tools}
-  alias Bree.Extensions.Actor
+  alias Bree.Extensions.WorkflowInstance
   alias Bree.Tasks.Task
   alias Bree.Tools.Context
 
@@ -73,7 +73,7 @@ defmodule Bree.ExtensionAgentsTest do
             "properties" => %{"fixed" => %{"type" => "array", "items" => %{"type" => "string"}}},
             "required" => ["fixed"]
           },
-          "actor_type" => "pull_request"
+          "workflow_instance_type" => "pull_request"
         }
       ],
       "permissions" => %{
@@ -139,7 +139,8 @@ defmodule Bree.ExtensionAgentsTest do
     Repo.one(from a in Bree.Agents.Agent, where: a.kind == "run")
   end
 
-  test "a short-lived agent answers through respond, and the actor gets the answer", ctx do
+  test "a short-lived agent answers through respond, and the workflow instance gets the answer",
+       ctx do
     install(ctx, fn body ->
       case body["delivery"]["kind"] do
         "event" ->
@@ -176,8 +177,8 @@ defmodule Bree.ExtensionAgentsTest do
     open_pr(ctx, 1)
     wait_until(fn -> run_agent() != nil end)
     agent = run_agent()
-    wait_until(fn -> FakeRunner.prompts({"acme", Repo.reload(agent).actor_name}) != [] end)
-    [prompt] = FakeRunner.prompts({"acme", Repo.reload(agent).actor_name})
+    wait_until(fn -> FakeRunner.prompts({"acme", Repo.reload(agent).sandbox_name}) != [] end)
+    [prompt] = FakeRunner.prompts({"acme", Repo.reload(agent).sandbox_name})
     assert prompt =~ "Review pull request 1."
     assert prompt =~ "respond"
     assert prompt =~ "review-loop extension"
@@ -190,10 +191,11 @@ defmodule Bree.ExtensionAgentsTest do
     assert {:error, _} = Tools.call(tool_ctx, "respond", %{"answer" => %{"verdict" => "approve"}})
 
     wait_until(fn ->
-      (a = Repo.one(from a in Actor, where: a.key == "pr:555#1")) && a.state["step"] == "reviewed"
+      (a = Repo.one(from a in WorkflowInstance, where: a.key == "pr:555#1")) &&
+        a.state["step"] == "reviewed"
     end)
 
-    a = Repo.one(from a in Actor, where: a.key == "pr:555#1")
+    a = Repo.one(from a in WorkflowInstance, where: a.key == "pr:555#1")
 
     assert a.state == %{
              "step" => "reviewed",
@@ -233,16 +235,18 @@ defmodule Bree.ExtensionAgentsTest do
     open_pr(ctx, 1)
 
     wait_until(
-      fn -> (a = Repo.one(from a in Actor, where: a.key == "pr:555#1")) && a.state != nil end,
+      fn ->
+        (a = Repo.one(from a in WorkflowInstance, where: a.key == "pr:555#1")) && a.state != nil
+      end,
       400
     )
 
-    a = Repo.one(from a in Actor, where: a.key == "pr:555#1")
+    a = Repo.one(from a in WorkflowInstance, where: a.key == "pr:555#1")
     assert a.state["type"] == "agent_run.failed"
     assert a.state["error"] =~ "without calling respond"
   end
 
-  test "a task an extension starts runs as the extension and is offered its tools, which reach the actor",
+  test "a task an extension starts runs as the extension and is offered its tools, which reach the workflow instance",
        ctx do
     install(
       ctx,
@@ -271,7 +275,8 @@ defmodule Bree.ExtensionAgentsTest do
       fn body ->
         %{
           "result" => "noted",
-          "state" => Map.put(body["actor"]["state"], "fixed", body["arguments"]["fixed"])
+          "state" =>
+            Map.put(body["workflow_instance"]["state"], "fixed", body["arguments"]["fixed"])
         }
       end
     )
@@ -282,9 +287,9 @@ defmodule Bree.ExtensionAgentsTest do
     principal = Repo.get!(Bree.Accounts.Principal, task.requested_by_id)
     assert principal.kind == "extension"
     agent = Agents.Agent |> Repo.get!(task.agent_id)
-    wait_until(fn -> FakeRunner.prompts({"acme", Repo.reload(agent).actor_name}) != [] end)
+    wait_until(fn -> FakeRunner.prompts({"acme", Repo.reload(agent).sandbox_name}) != [] end)
 
-    assert hd(FakeRunner.prompts({"acme", Repo.reload(agent).actor_name})) =~
+    assert hd(FakeRunner.prompts({"acme", Repo.reload(agent).sandbox_name})) =~
              "From the review-loop extension"
 
     tool_ctx = %Context{agent: Repo.reload(agent), org: ctx.org, principal: principal}
@@ -299,7 +304,7 @@ defmodule Bree.ExtensionAgentsTest do
 
     assert_received {:tool, %{"caller" => %{"kind" => "task"}, "tool" => "report_fixup"}}
 
-    a = Repo.one(from a in Actor, where: a.key == "pr:555#1")
+    a = Repo.one(from a in WorkflowInstance, where: a.key == "pr:555#1")
     assert a.state == %{"task" => task.id, "fixed" => ["f1"]}
 
     # The task's events name the extension as their cause.
@@ -309,7 +314,7 @@ defmodule Bree.ExtensionAgentsTest do
              ended.causation["principal"]["kind"] == "extension"
   end
 
-  test "the actor that started a task hears it expired", ctx do
+  test "the workflow instance that started a task hears it expired", ctx do
     on_exit(&Bree.Clock.reset/0)
 
     Repo.insert!(%Bree.Accounts.Principal{
@@ -320,7 +325,7 @@ defmodule Bree.ExtensionAgentsTest do
     })
 
     install(ctx, fn body ->
-      state = body["actor"]["state"] || %{}
+      state = body["workflow_instance"]["state"] || %{}
 
       case body["delivery"]["kind"] do
         "event" ->
@@ -346,18 +351,18 @@ defmodule Bree.ExtensionAgentsTest do
     open_pr(ctx, 1)
     wait_until(fn -> Repo.one(Task) != nil end)
     task = Repo.one(Task)
-    actor = fn -> Repo.one(from a in Actor, where: a.key == "pr:555#1") end
-    wait_until(fn -> match?([%{"status" => "idle"}], actor.().state["ended"]) end, 400)
+    instance = fn -> Repo.one(from a in WorkflowInstance, where: a.key == "pr:555#1") end
+    wait_until(fn -> match?([%{"status" => "idle"}], instance.().state["ended"]) end, 400)
     wait_until(fn -> Bree.Agents.Server.whereis(task.agent_id) == nil end)
 
     Bree.Clock.advance(15 * 24 * 3_600_000)
     :ok = Bree.Tasks.Expiry.sweep()
     assert Repo.reload(task).status == "expired"
 
-    wait_until(fn -> length(actor.().state["ended"]) == 2 end, 400)
+    wait_until(fn -> length(instance.().state["ended"]) == 2 end, 400)
 
     assert [_, %{"id" => id, "status" => "expired", "reason" => "inactive"}] =
-             actor.().state["ended"]
+             instance.().state["ended"]
 
     assert id == task.id
     wait_until(fn -> Repo.get!(Agents.Agent, task.agent_id).status == "deleted" end)

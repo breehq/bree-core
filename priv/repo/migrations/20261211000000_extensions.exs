@@ -4,7 +4,7 @@ defmodule Bree.Repo.Migrations.Extensions do
   import Bree.Repo.Isolation
 
   # ADR 0030: the event stream, extensions and their versions, compiled
-  # subscriptions, entity actors with their keys, waits and timers, deliveries,
+  # subscriptions, workflow instances with their keys, waits and timers, deliveries,
   # the effect journal, and what the core records to know what an extension caused.
 
   def up do

@@ -2,8 +2,8 @@ defmodule Bree.Runner do
   @moduledoc """
   The core's side of the core–runner protocol (`bree-runner/docs/protocol.md`).
 
-  A target is `{atespace, actor_name}`. Every call goes through Substrate's router,
-  which resumes a suspended actor, and carries a short-lived token for that actor.
+  A target is `{atespace, sandbox_name}`. Every call goes through Substrate's router,
+  which resumes a suspended sandbox, and carries a short-lived token for that sandbox.
   """
 
   @type target :: {String.t(), String.t()}

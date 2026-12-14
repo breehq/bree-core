@@ -9,7 +9,7 @@ defmodule Bree.ActivityTest do
   setup do
     Phoenix.PubSub.subscribe(Bree.PubSub, Activity.topic(@org))
     Process.delete(:activity_seen)
-    %{agent: %Agent{id: Ecto.UUID.generate(), org_id: @org, actor_name: "t-1", kind: "task"}}
+    %{agent: %Agent{id: Ecto.UUID.generate(), org_id: @org, sandbox_name: "t-1", kind: "task"}}
   end
 
   defp entry(update), do: %{"message" => %{"params" => %{"update" => update}}}

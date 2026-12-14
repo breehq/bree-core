@@ -8,7 +8,16 @@ defmodule Bree.ExtensionHostingTest do
 
   alias Bree.{Events, Extensions, Repo, Scope}
   alias Bree.Builds.Build
-  alias Bree.Extensions.{Actor, Deliveries, Host, Hosting, HostedWorker, Router, Version}
+
+  alias Bree.Extensions.{
+    WorkflowInstance,
+    Deliveries,
+    Host,
+    Hosting,
+    HostedWorker,
+    Router,
+    Version
+  }
 
   setup :set_mox_global
   setup :verify_on_exit!
@@ -63,25 +72,25 @@ defmodule Bree.ExtensionHostingTest do
 
     # Each sandbox's extension-worker answers as `bree-extension host` would,
     # with the extensions of the build it was forked from.
-    Bree.FakeRunner.serve_services(fn {_, actor}, "extension-worker", spec ->
+    Bree.FakeRunner.serve_services(fn {_, sandbox}, "extension-worker", spec ->
       only = get_in(spec, ["env", "BREE_EXTENSION"])
 
       fn method, path, body ->
         state = Agent.get(sandboxes, & &1)
-        built = state.builds[state.forks[actor]] || %{}
+        built = state.builds[state.forks[sandbox]] || %{}
         built = if only, do: Map.take(built, [only]), else: built
 
         case {method, String.split(path, "/", trim: true)} do
           {:get, []} ->
-            {200, %{"protocol" => 1, "extensions" => built |> Map.keys() |> Enum.sort()}}
+            {200, %{"protocol" => 2, "extensions" => built |> Map.keys() |> Enum.sort()}}
 
           {:post, [name, "describe"]} when is_map_key(built, name) ->
             {200, built[name]}
 
           {:post, [name, "handle"]} when is_map_key(built, name) ->
             body = Jason.decode!(body)
-            send(test, {:handled, actor, body})
-            {200, (state.handler || fn _, _ -> %{} end).(actor, body)}
+            send(test, {:handled, sandbox, body})
+            {200, (state.handler || fn _, _ -> %{} end).(sandbox, body)}
 
           _ ->
             {404, %{"error" => "no route #{path}"}}
@@ -184,7 +193,11 @@ defmodule Bree.ExtensionHostingTest do
 
   defp route_and_run(ctx) do
     Router.route(ctx.org.id)
-    for a <- Repo.all(Actor), a.status == "active", do: Deliveries.run(ctx.org.id, a.id)
+
+    for a <- Repo.all(WorkflowInstance),
+        a.status == "active",
+        do: Deliveries.run(ctx.org.id, a.id)
+
     :ok
   end
 
@@ -204,8 +217,8 @@ defmodule Bree.ExtensionHostingTest do
     {conn.status, Jason.decode!(conn.resp_body)}
   end
 
-  defp jwt(actor),
-    do: "Bearer " <> Bree.ActorJWT.sign(Bree.ActorJWT.claims("acme", actor))
+  defp jwt(sandbox),
+    do: "Bearer " <> Bree.SandboxJWT.sign(Bree.SandboxJWT.claims("acme", sandbox))
 
   describe "configuring" do
     test "only an owner, in person, names the extensions repository", ctx do
@@ -247,16 +260,16 @@ defmodule Bree.ExtensionHostingTest do
 
       worker = worker_of(v)
       assert worker.status == "ready"
-      target = {"acme", worker.actor_name}
+      target = {"acme", worker.sandbox_name}
 
       assert Bree.FakeRunner.services(target)["extension-worker"]["env"] == %{
                "BREE_EXTENSION" => "review-loop"
              }
 
-      assert_received {:egress, name, [rule]} when name == worker.actor_name
+      assert_received {:egress, name, [rule]} when name == worker.sandbox_name
       assert rule == Bree.Agents.Provisioner.core_rule()
       refute version("other").id == v.id
-      refute worker_of(version("other")).actor_name == worker.actor_name
+      refute worker_of(version("other")).sandbox_name == worker.sandbox_name
 
       {:ok, v} = Extensions.approve(ctx.scope, v.id)
       assert v.status == "active"
@@ -266,17 +279,17 @@ defmodule Bree.ExtensionHostingTest do
       Agent.update(ctx.sandboxes, fn s ->
         %{
           s
-          | handler: fn actor, body ->
+          | handler: fn sandbox, body ->
               token = body["delivery"]["token"]
               assert body["api"] == "http://core.test.svc:80/ext/v1"
 
               send(
                 test,
-                {:calls, actor,
+                {:calls, sandbox,
                  [
                    call_action(token, []),
                    call_action(token, [{"authorization", jwt("t-someone-else")}]),
-                   call_action(token, [{"authorization", jwt(actor)}])
+                   call_action(token, [{"authorization", jwt(sandbox)}])
                  ]}
               )
 
@@ -288,13 +301,16 @@ defmodule Bree.ExtensionHostingTest do
       github(ctx, "pull_request", pull_request("opened", 7))
       route_and_run(ctx)
 
-      actor = worker.actor_name
-      assert_received {:handled, ^actor, %{"delivery" => %{"kind" => "event"}}}
-      assert_received {:calls, ^actor, [no_identity, someone_else, own]}
+      sandbox = worker.sandbox_name
+      assert_received {:handled, ^sandbox, %{"delivery" => %{"kind" => "event"}}}
+      assert_received {:calls, ^sandbox, [no_identity, someone_else, own]}
       assert {403, %{"error" => %{"code" => "denied"}}} = no_identity
       assert {403, %{"error" => %{"code" => "denied"}}} = someone_else
       assert {200, %{"ok" => true}} = own
-      assert Repo.one!(from a in Actor, where: a.key == "pr:555#7").state == %{"seen" => true}
+
+      assert Repo.one!(from a in WorkflowInstance, where: a.key == "pr:555#7").state == %{
+               "seen" => true
+             }
 
       assert {:handle, 8080, "/review-loop/handle"} in Enum.map(
                Bree.FakeRunner.proxied(target),
@@ -412,7 +428,7 @@ defmodule Bree.ExtensionHostingTest do
       assert message =~ "describes itself differently"
       assert Repo.reload!(worker).status == "failed"
       # Its sandbox won't serve: it's deleted.
-      name = worker.actor_name
+      name = worker.sandbox_name
       assert_received {:deleted, ^name}
       assert Repo.reload!(v).status == "pending"
     end
@@ -424,7 +440,7 @@ defmodule Bree.ExtensionHostingTest do
       built(ctx, "v1", %{"review-loop" => manifest()})
       pushed(ctx, "v1", "ada")
       {:ok, v} = Extensions.approve(ctx.scope, version("review-loop").id)
-      old = worker_of(v).actor_name
+      old = worker_of(v).sandbox_name
 
       stub(Bree.RunnerMock, :proxy, fn
         {"acme", ^old}, _, _, _, _, _ -> {:error, %{status: 500, message: "no answer"}}
@@ -441,12 +457,12 @@ defmodule Bree.ExtensionHostingTest do
       w = worker_of(v)
       assert w.status == "starting"
       assert w.error =~ "snapshot lost"
-      refute w.actor_name == old
+      refute w.sandbox_name == old
 
       drain()
       w = worker_of(v)
       assert w.status == "ready"
-      name = w.actor_name
+      name = w.sandbox_name
       assert_received {:forked, ^name, "warm-v1"}
 
       assert {:ok, %{status: 200}} =
@@ -496,7 +512,7 @@ defmodule Bree.ExtensionHostingTest do
       assert %{status: "starting", error: "restarted after: " <> _} = worker_of(v)
       drain()
       assert worker_of(v).status == "ready"
-      refute worker_of(v).actor_name == w.actor_name
+      refute worker_of(v).sandbox_name == w.sandbox_name
     end
 
     test "that's only slow is left alone", ctx do
@@ -504,7 +520,7 @@ defmodule Bree.ExtensionHostingTest do
       built(ctx, "v1", %{"review-loop" => manifest()})
       pushed(ctx, "v1", "ada")
       {:ok, v} = Extensions.approve(ctx.scope, version("review-loop").id)
-      old = worker_of(v).actor_name
+      old = worker_of(v).sandbox_name
 
       expect(Bree.RunnerMock, :proxy, fn _, _, _, _, _, _ ->
         {:error, %{status: 504, message: "timeout"}}
@@ -515,7 +531,7 @@ defmodule Bree.ExtensionHostingTest do
       end)
 
       assert {:error, _} = Hosting.call(v, "/handle", "{}", 1_000)
-      assert %{status: "ready", actor_name: ^old} = worker_of(v)
+      assert %{status: "ready", sandbox_name: ^old} = worker_of(v)
       refute_received {:deleted, ^old}
     end
   end
@@ -533,7 +549,7 @@ defmodule Bree.ExtensionHostingTest do
       refute_received {:suspended, _}
 
       Hosting.sweep(0, 60_000)
-      name = old.actor_name
+      name = old.sandbox_name
       assert_received {:suspended, ^name}
       assert Repo.reload!(old).suspended_at
 
@@ -572,18 +588,18 @@ defmodule Bree.ExtensionHostingTest do
       tool_call = lease(ctx, v2, nil)
 
       Hosting.sweep(60_000, 60_000)
-      name = old.actor_name
+      name = old.sandbox_name
       assert %{status: "retired", suspended_at: nil} = Repo.reload!(old)
       refute_received {:suspended, ^name}
 
-      Repo.update_all(from(a in Actor, where: a.id == ^tool_call.id),
+      Repo.update_all(from(a in WorkflowInstance, where: a.id == ^tool_call.id),
         set: [lease_expires_at: nil]
       )
 
       Hosting.sweep(60_000, 60_000)
       assert_received {:suspended, ^name}
       assert %{status: "retired", suspended_at: %DateTime{}} = Repo.reload!(old)
-      new_name = worker_of(v2).actor_name
+      new_name = worker_of(v2).sandbox_name
       refute_received {:suspended, ^new_name}
 
       Hosting.sweep(60_000, 60_000)
@@ -604,14 +620,14 @@ defmodule Bree.ExtensionHostingTest do
       Agent.update(ctx.sandboxes, fn s ->
         %{
           s
-          | handler: fn actor, body ->
+          | handler: fn sandbox, body ->
               Repo.update_all(from(v in Version, where: v.id == ^v1.id),
                 set: [status: "superseded"]
               )
 
               Hosting.sweep(60_000, 60_000)
               worker = Repo.reload!(old)
-              call = call_action(body["delivery"]["token"], [{"authorization", jwt(actor)}])
+              call = call_action(body["delivery"]["token"], [{"authorization", jwt(sandbox)}])
               send(test, {:mid_delivery, worker, call})
               %{"state" => %{"seen" => true}}
             end
@@ -621,22 +637,25 @@ defmodule Bree.ExtensionHostingTest do
       github(ctx, "pull_request", pull_request("opened", 7))
       route_and_run(ctx)
 
-      name = old.actor_name
+      name = old.sandbox_name
       assert_received {:mid_delivery, %{status: "retired", suspended_at: nil}, call}
       assert {200, %{"ok" => true}} = call
       refute_received {:suspended, ^name}
-      assert Repo.one!(from a in Actor, where: a.key == "pr:555#7").state == %{"seen" => true}
+
+      assert Repo.one!(from a in WorkflowInstance, where: a.key == "pr:555#7").state == %{
+               "seen" => true
+             }
 
       Hosting.sweep(60_000, 60_000)
       assert_received {:suspended, ^name}
     end
   end
 
-  # An actor of the version's extension holding a live lease for a delivery
+  # A workflow instance of the version's extension holding a live lease for a delivery
   # sent to `version_id`, or with no delivery, as a tool call's.
   defp lease(ctx, version, version_id) do
-    actor =
-      Repo.insert!(%Actor{
+    instance =
+      Repo.insert!(%WorkflowInstance{
         org_id: ctx.org.id,
         extension_id: version.extension_id,
         type: "pr",
@@ -650,7 +669,7 @@ defmodule Bree.ExtensionHostingTest do
         Repo.insert!(%Bree.Extensions.Delivery{
           org_id: ctx.org.id,
           extension_id: version.extension_id,
-          actor_id: actor.id,
+          workflow_instance_id: instance.id,
           kind: "event",
           dedupe: UUIDv7.generate(),
           version_id: version_id,
@@ -660,6 +679,6 @@ defmodule Bree.ExtensionHostingTest do
         UUIDv7.generate()
       end
 
-    Repo.update!(Ecto.Changeset.change(actor, lease_delivery_id: delivery_id))
+    Repo.update!(Ecto.Changeset.change(instance, lease_delivery_id: delivery_id))
   end
 end

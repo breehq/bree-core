@@ -76,7 +76,7 @@ defmodule Bree.CoordinatorTest do
     {:ok, conv} = Conversations.create(ctx.scope, %{title: "Release"})
     front = conv.front_agent
     assert_receive {:egress, name, rules}, 1_000
-    assert name == front.actor_name
+    assert name == front.sandbox_name
     uri = "ate-secret://bree.bot/#{ctx.org.id}/anthropic"
 
     assert [
@@ -102,7 +102,7 @@ defmodule Bree.CoordinatorTest do
              mcp_servers: [%{name: "bree"}],
              model_credential: "anthropic_oauth_token"
            } =
-             Bree.FakeRunner.sessions()[front.actor_name]
+             Bree.FakeRunner.sessions()[front.sandbox_name]
 
     tool_ctx = %Bree.Tools.Context{agent: Repo.reload(front), org: ctx.org, principal: ctx.ada}
 
@@ -147,7 +147,7 @@ defmodule Bree.CoordinatorTest do
                     ]},
                    1_000
 
-    assert n == task_agent.actor_name
+    assert n == task_agent.sandbox_name
 
     relay = wait_for_message(front, "core", 1)
     assert relay.body =~ ~s(Task "Bump deps")
@@ -325,19 +325,19 @@ defmodule Bree.CoordinatorTest do
       })
 
     agent = Tasks.agent!(elem(Tasks.get(ctx.org.id, id), 1))
-    actor = agent.actor_name
-    assert_receive {:created, ^actor}, 2_000
-    assert_receive {:deleted, ^actor}, 2_000
+    sandbox = agent.sandbox_name
+    assert_receive {:created, ^sandbox}, 2_000
+    assert_receive {:deleted, ^sandbox}, 2_000
     wait_until(fn -> Repo.reload(agent).status == "failed" end)
     assert Repo.reload(agent).last_error =~ "checking out acme/api failed"
 
-    assert [%{data: %{"actor" => ^actor, "reason" => "setting it up failed: " <> _}}] =
+    assert [%{data: %{"sandbox" => ^sandbox, "reason" => "setting it up failed: " <> _}}] =
              Repo.all(
                from e in Bree.Audit.Event,
                  where: e.action == "agent.sandbox_deleted" and e.agent_id == ^agent.id
              )
 
-    refute_received {:suspended, ^actor}
+    refute_received {:suspended, ^sandbox}
 
     Application.put_env(
       :bree,
@@ -347,9 +347,9 @@ defmodule Bree.CoordinatorTest do
 
     {:ok, _} = Agents.send_message(Repo.reload(agent), ctx.ada, "try again", "core")
     Agents.Server.kick(agent)
-    assert_receive {:created, ^actor}, 2_000
+    assert_receive {:created, ^sandbox}, 2_000
     wait_until(fn -> Repo.reload(agent).status == "ready" end)
-    assert length(Bree.FakeRunner.execs({"acme", actor})) == 2
+    assert length(Bree.FakeRunner.execs({"acme", sandbox})) == 2
     stop_servers()
   end
 
@@ -390,8 +390,8 @@ defmodule Bree.CoordinatorTest do
     front = Repo.reload(conv.front_agent)
     {:ok, m} = Conversations.say(ctx.scope, conv, "hi")
     assert_run(m, "completed")
-    front_actor = front.actor_name
-    assert_received {:created, ^front_actor, "sandbox-test"}
+    front_sandbox = front.sandbox_name
+    assert_received {:created, ^front_sandbox, "sandbox-test"}
 
     tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
     task = %{"title" => "API work", "instructions" => "y", "repository" => "acme/api"}
@@ -405,8 +405,8 @@ defmodule Bree.CoordinatorTest do
     {:ok, %{task_id: id}} = StartTask.call(tool_ctx, Map.put(task, "environment", "api"))
     {:ok, task} = Tasks.get(ctx.org.id, id)
     assert task.build_id == ready.id
-    task_actor = Tasks.agent!(task).actor_name
-    assert_receive {:forked, ^task_actor, "env-api", "warm-api"}, 2_000
+    task_sandbox = Tasks.agent!(task).sandbox_name
+    assert_receive {:forked, ^task_sandbox, "env-api", "warm-api"}, 2_000
     assert Tasks.status(task).environment == "api"
 
     assert {:ok, %{repositories: [%{repository: "acme/api", default_branch: "main"}]}} =
@@ -440,7 +440,7 @@ defmodule Bree.CoordinatorTest do
 
     wait_for_message(front, "core", 1)
 
-    assert Bree.FakeRunner.sessions()[Tasks.agent!(task).actor_name].system_prompt =~
+    assert Bree.FakeRunner.sessions()[Tasks.agent!(task).sandbox_name].system_prompt =~
              "on feature/x, the branch of pull request #7"
 
     {:ok, other} = Conversations.create(ctx.scope)
@@ -568,7 +568,7 @@ defmodule Bree.CoordinatorTest do
     {:ok, task} = Tasks.start(ctx.ada, attrs)
     assert task.conversation_id == nil
     agent = Tasks.agent!(task)
-    target = {ctx.org.atespace, agent.actor_name}
+    target = {ctx.org.atespace, agent.sandbox_name}
 
     [first] = Repo.all(from m in Message, where: m.agent_id == ^agent.id)
     assert %{source: "human", conversation_id: nil} = first
@@ -816,7 +816,7 @@ defmodule Bree.CoordinatorTest do
 
     test "is suspended at once, and stored, when its agent has nothing in flight", ctx do
       {front, _} = front(ctx)
-      name = front.actor_name
+      name = front.sandbox_name
       refute_received {:suspended, _, _}
 
       Bree.FakeRunner.signal({ctx.org.atespace, name})
@@ -830,7 +830,7 @@ defmodule Bree.CoordinatorTest do
     test "with its agent at work, is suspended when the agent starts a tool call, and woken to go on",
          ctx do
       {front, conv, held} = at_work(ctx)
-      name = front.actor_name
+      name = front.sandbox_name
 
       Bree.FakeRunner.signal({ctx.org.atespace, name})
       refute_receive {:suspended, _, _}, 300
@@ -854,7 +854,7 @@ defmodule Bree.CoordinatorTest do
          ctx do
       configure(eviction_wait_ms: 400)
       {front, conv, held} = at_work(ctx)
-      name = front.actor_name
+      name = front.sandbox_name
 
       Bree.FakeRunner.signal({ctx.org.atespace, name})
       refute_receive {:suspended, _, _}, 200
@@ -869,7 +869,7 @@ defmodule Bree.CoordinatorTest do
     @tag :capture_log
     test "is suspended as soon as its agent's run ends", ctx do
       {front, conv, _held} = at_work(ctx)
-      name = front.actor_name
+      name = front.sandbox_name
 
       Bree.FakeRunner.signal({ctx.org.atespace, name})
       refute_receive {:suspended, _, _}, 300
@@ -885,7 +885,7 @@ defmodule Bree.CoordinatorTest do
          ctx do
       configure(crash_check_ms: 50)
       {front, _} = front(ctx)
-      target = {ctx.org.atespace, front.actor_name}
+      target = {ctx.org.atespace, front.sandbox_name}
       {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
       {:ok, before} = Conversations.say(ctx.scope, conv, "hello")
       assert_run(before, "completed")
@@ -973,7 +973,7 @@ defmodule Bree.CoordinatorTest do
 
     test "an agent's owner sends its epoch, and gives the agent up when it stops", ctx do
       {front, _} = front(ctx)
-      target = {ctx.org.atespace, front.actor_name}
+      target = {ctx.org.atespace, front.sandbox_name}
       epoch = Bree.Claims.epoch("agent", front.id)
       assert Bree.FakeRunner.epoch(target) == epoch
       idle(front)
@@ -1019,7 +1019,7 @@ defmodule Bree.CoordinatorTest do
 
       Bree.Agents.Sweeper.sweep()
       assert_run(m, "completed")
-      assert Bree.FakeRunner.epoch({ctx.org.atespace, front.actor_name}) > stale
+      assert Bree.FakeRunner.epoch({ctx.org.atespace, front.sandbox_name}) > stale
       stop_servers()
     end
 
@@ -1053,7 +1053,7 @@ defmodule Bree.CoordinatorTest do
       {:ok, conv} = Conversations.get(ctx.scope, front.conversation_id)
       {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
       wait_until(fn -> Repo.reload(held).status == "inserted" end)
-      target = {ctx.org.atespace, front.actor_name}
+      target = {ctx.org.atespace, front.sandbox_name}
       wait_until(fn -> Agents.cursor(front.id) == length(Bree.FakeRunner.log(target)) end)
       server = Bree.Agents.Server.whereis(front.id)
       ref = Process.monitor(server)
@@ -1109,7 +1109,7 @@ defmodule Bree.CoordinatorTest do
       }
 
       key = {front.org_id, front.id}
-      target = {ctx.org.atespace, front.actor_name}
+      target = {ctx.org.atespace, front.sandbox_name}
       before = length(Bree.FakeRunner.log(target))
 
       assert :cold = Bree.Agents.Server.adopt(key, %{"v" => 99})
@@ -1158,7 +1158,7 @@ defmodule Bree.CoordinatorTest do
     end
 
     defp prompts_text(ctx, front) do
-      {ctx.org.atespace, front.actor_name}
+      {ctx.org.atespace, front.sandbox_name}
       |> Bree.FakeRunner.prompts()
       |> Enum.map(&String.replace(&1, ~r/^From \w+:\n\n/, ""))
     end

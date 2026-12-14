@@ -1,4 +1,4 @@
-defmodule Bree.ActorAuthSubstrateTest do
+defmodule Bree.SandboxAuthSubstrateTest do
   use ExUnit.Case, async: true
 
   @moduletag :substrate
@@ -16,7 +16,7 @@ defmodule Bree.ActorAuthSubstrateTest do
       server_name: "idp.ate-system.svc"
     ]
 
-    start_supervised!({Bree.ActorAuth, name: :dev_idp, config: config})
-    assert {:ok, [_ | _]} = Bree.ActorAuth.refresh(:dev_idp)
+    start_supervised!({Bree.SandboxAuth, name: :dev_idp, config: config})
+    assert {:ok, [_ | _]} = Bree.SandboxAuth.refresh(:dev_idp)
   end
 end

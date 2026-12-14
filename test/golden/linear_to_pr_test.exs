@@ -122,7 +122,7 @@ defmodule Bree.Golden.LinearToPrTest do
     assert in_review.body["variables"]["issueId"] == "issue-uuid-123"
     assert in_review.body["variables"]["url"] =~ "/pull/#{number}"
 
-    # Merged on GitHub: the issue is done, and so is the actor.
+    # Merged on GitHub: the issue is done, and so is the workflow instance.
     FakeGitHub.update_pull(number, &Map.merge(&1, %{"merged" => true, "state" => "closed"}))
     github(ctx, "pull_request", FakeGitHub.pull_event("closed", number))
 
@@ -133,7 +133,7 @@ defmodule Bree.Golden.LinearToPrTest do
       )
     end)
 
-    eventually(fn -> actor("linear:issue-uuid-123") == nil end)
+    eventually(fn -> instance("linear:issue-uuid-123") == nil end)
     assert length(FakeAPI.calls(:golden_linear)) == 2
     assert Repo.aggregate(Task, :count) == 1
   end

@@ -39,8 +39,8 @@ defmodule Bree.Activity.WatcherTest do
 
     assert_receive {:activity,
                     %{
-                      kind: "actor",
-                      actor: "f-1",
+                      kind: "sandbox",
+                      sandbox: "f-1",
                       state: :resuming,
                       previous: :suspended,
                       previous_ms: 4_000
@@ -51,7 +51,7 @@ defmodule Bree.Activity.WatcherTest do
 
     assert_receive {:activity,
                     %{
-                      kind: "actor",
+                      kind: "sandbox",
                       state: :running,
                       previous: :resuming,
                       previous_ms: 180,
@@ -60,7 +60,7 @@ defmodule Bree.Activity.WatcherTest do
                    2_000
 
     states(seq, [])
-    assert_receive {:activity, %{kind: "actor", actor: "f-1", state: :deleted}}, 2_000
+    assert_receive {:activity, %{kind: "sandbox", sandbox: "f-1", state: :deleted}}, 2_000
   end
 
   test "the snapshot holds the organization's sandboxes and workers", %{org: org} do
@@ -69,7 +69,7 @@ defmodule Bree.Activity.WatcherTest do
     end)
 
     snapshot = Activity.snapshot(org)
-    assert [%{name: "t-1", state: :running, worker: "w1", since: 7}] = snapshot.actors
+    assert [%{name: "t-1", state: :running, worker: "w1", since: 7}] = snapshot.sandboxes
     assert [%{name: "w1"}] = snapshot.workers
     assert snapshot.organization.slug == "acme"
   end

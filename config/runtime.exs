@@ -123,7 +123,7 @@ if config_env() == :prod do
 
   host = System.get_env("PHX_HOST") || "example.com"
 
-  config :bree, Bree.ActorAuth,
+  config :bree, Bree.SandboxAuth,
     issuer: System.get_env("BREE_ACTOR_JWT_ISSUER", "https://idp.ate-system.svc"),
     audience: System.get_env("BREE_ACTOR_JWT_AUDIENCE", "bree-core"),
     jwks_connect_url: System.get_env("BREE_ACTOR_JWT_CONNECT_URL"),

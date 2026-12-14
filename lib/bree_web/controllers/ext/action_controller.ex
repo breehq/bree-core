@@ -67,7 +67,7 @@ defmodule BreeWeb.Ext.ActionController do
     org = Bree.Repo.get!(Bree.Accounts.Organization, ctx.org_id)
 
     with ["Bearer " <> jwt] <- get_req_header(conn, "authorization"),
-         {:ok, identity} <- Bree.ActorAuth.verify(jwt),
+         {:ok, identity} <- Bree.SandboxAuth.verify(jwt),
          true <-
            Hosting.worker_of?(
              ctx.extension,
@@ -90,7 +90,7 @@ defmodule BreeWeb.Ext.ActionController do
 
   defp reason({:error, r}), do: r
   defp reason(false), do: :another_sandbox
-  defp reason(_), do: :no_actor_token
+  defp reason(_), do: :no_sandbox_token
 
   defp seq(conn) do
     case get_req_header(conn, "bree-call-seq") do

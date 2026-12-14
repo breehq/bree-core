@@ -4,7 +4,7 @@ defmodule Bree.Extensions.Actions.Slack do
   direct messages when granted. A button may carry an **intent**: the exact
   action a click by a member authorizes, stored by the core when it's posted
   (ADR 0030). A click on any of an extension's buttons is an event for the
-  actor that posted it.
+  workflow instance that posted it.
   """
 
   import Ecto.Query
@@ -90,7 +90,7 @@ defmodule Bree.Extensions.Actions.Slack do
 
   def call(_ctx, action, _args, _seq), do: {:error, "invalid", "#{action} isn't an action"}
 
-  # Owning a thread sends every reply in it to the actor, so an extension may
+  # Owning a thread sends every reply in it to the workflow instance, so an extension may
   # own only a thread it started, or one in a channel it may listen to or route.
   defp may_own(_ctx, _connection, _channel, _thread, false), do: :ok
   defp may_own(_ctx, _connection, _channel, nil, true), do: :ok
@@ -204,7 +204,7 @@ defmodule Bree.Extensions.Actions.Slack do
         Repo.insert!(%Bree.Extensions.Intent{
           org_id: ctx.org_id,
           extension_id: ctx.extension.id,
-          actor_id: ctx.actor.id,
+          workflow_instance_id: ctx.instance.id,
           button: id,
           action: intent && intent["action"],
           arguments: (intent && intent["arguments"]) || %{},
@@ -271,7 +271,7 @@ defmodule Bree.Extensions.Actions.Slack do
   defp audit(ctx, what, where) do
     Bree.Audit.record!(ctx.org_id, "extension.slack",
       principal_id: Bree.Extensions.Actions.attributed(ctx),
-      subject: ctx.actor,
+      subject: ctx.instance,
       data: %{extension: ctx.extension.name, what: what, where: where}
     )
   end

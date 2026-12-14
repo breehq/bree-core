@@ -8,7 +8,7 @@ defmodule Bree.Extensions.Manifest do
 
   alias Bree.Extensions.Conditions
 
-  @protocol 1
+  @protocol 2
   @name ~r/^[a-z][a-z0-9-]{1,39}$/
   @ident ~r/^[a-z][a-z0-9_]{0,39}$/
   @tool_name ~r/^[a-z][a-z0-9_]{0,47}$/
@@ -29,6 +29,9 @@ defmodule Bree.Extensions.Manifest do
 
   @type t :: map
 
+  @doc "The extension protocol version this core speaks."
+  def protocol, do: @protocol
+
   @doc "Validates a `describe` answer. Returns `{:ok, manifest}` normalized, or `{:error, message}`."
   @spec parse(term) :: {:ok, t} | {:error, String.t()}
   def parse(%{"protocol" => @protocol, "name" => name} = m) when is_binary(name) do
@@ -38,11 +41,11 @@ defmodule Bree.Extensions.Manifest do
              "name #{inspect(name)} must be lowercase letters, digits and dashes"
            ),
          {:ok, state_version} <- positive(m["state_version"] || 1, "state_version"),
-         {:ok, actors} <- actors(m["actors"] || []),
-         {:ok, schedules} <- schedules(m["schedules"] || [], actors),
-         {:ok, tools} <- tools(m["tools"] || [], actors),
+         {:ok, instances} <- instances(m["workflow_instances"] || []),
+         {:ok, schedules} <- schedules(m["schedules"] || [], instances),
+         {:ok, tools} <- tools(m["tools"] || [], instances),
          {:ok, connectors} <- connectors(m["connectors"] || []),
-         :ok <- connector_subscriptions(actors, connectors),
+         :ok <- connector_subscriptions(instances, connectors),
          {:ok, permissions} <- permissions(m["permissions"] || %{}),
          :ok <- secrets_declared(connectors, permissions) do
       {:ok,
@@ -51,7 +54,7 @@ defmodule Bree.Extensions.Manifest do
          "name" => name,
          "sdk" => sdk(m["sdk"]),
          "state_version" => state_version,
-         "actors" => actors,
+         "workflow_instances" => instances,
          "schedules" => schedules,
          "tools" => tools,
          "connectors" => connectors,
@@ -71,24 +74,24 @@ defmodule Bree.Extensions.Manifest do
 
   defp sdk(_), do: nil
 
-  defp actors(list) when is_list(list) do
-    with {:ok, actors} <- each(list, &actor/1),
-         :ok <- unique(Enum.map(actors, & &1["type"]), "actor type"),
+  defp instances(list) when is_list(list) do
+    with {:ok, instances} <- each(list, &instance/1),
+         :ok <- unique(Enum.map(instances, & &1["type"]), "workflow instance type"),
          :ok <-
            check(
-             Enum.sum(Enum.map(actors, &length(&1["subscriptions"]))) <= @max_subscriptions,
+             Enum.sum(Enum.map(instances, &length(&1["subscriptions"]))) <= @max_subscriptions,
              "at most #{@max_subscriptions} subscriptions"
            ),
-         do: {:ok, actors}
+         do: {:ok, instances}
   end
 
-  defp actors(_), do: {:error, "actors is a list"}
+  defp instances(_), do: {:error, "workflow_instances is a list"}
 
-  defp actor(%{"type" => type} = a) when is_binary(type) do
+  defp instance(%{"type" => type} = a) when is_binary(type) do
     with :ok <-
            check(
              Regex.match?(@ident, type),
-             "actor type #{inspect(type)} must be lowercase letters, digits and underscores"
+             "workflow instance type #{inspect(type)} must be lowercase letters, digits and underscores"
            ),
          {:ok, subs} <- each(a["subscriptions"] || [], &subscription(type, &1)),
          :ok <- unique(Enum.map(subs, & &1["id"]), "subscription id in #{type}") do
@@ -96,9 +99,9 @@ defmodule Bree.Extensions.Manifest do
     end
   end
 
-  defp actor(_), do: {:error, "an actor needs a type"}
+  defp instance(_), do: {:error, "a workflow instance needs a type"}
 
-  defp subscription(actor, %{"id" => id, "source" => source, "type" => type, "key" => key} = s)
+  defp subscription(instance, %{"id" => id, "source" => source, "type" => type, "key" => key} = s)
        when is_binary(id) and is_binary(type) do
     where = s["where"] || %{}
     actions = s["actions"]
@@ -106,7 +109,7 @@ defmodule Bree.Extensions.Manifest do
     with :ok <-
            check(
              Regex.match?(@subscription_id, id),
-             "subscription id #{inspect(id)} in #{actor} must be letters, digits and _.:+#-, at most 128"
+             "subscription id #{inspect(id)} in #{instance} must be letters, digits and _.:+#-, at most 128"
            ),
          :ok <-
            check(
@@ -143,14 +146,14 @@ defmodule Bree.Extensions.Manifest do
     end
   end
 
-  defp subscription(actor, _),
-    do: {:error, "a subscription in #{actor} needs id, source, type and key"}
+  defp subscription(instance, _),
+    do: {:error, "a subscription in #{instance} needs id, source, type and key"}
 
   defp connector_of(%{"$connector" => name}) when is_binary(name), do: name
   defp connector_of(_), do: nil
 
-  defp schedules(list, actors) when is_list(list) do
-    types = Enum.map(actors, & &1["type"])
+  defp schedules(list, instances) when is_list(list) do
+    types = Enum.map(instances, & &1["type"])
 
     with {:ok, schedules} <- each(list, &schedule(&1, types)),
          :ok <- unique(Enum.map(schedules, & &1["id"]), "schedule id"),
@@ -159,7 +162,10 @@ defmodule Bree.Extensions.Manifest do
 
   defp schedules(_, _), do: {:error, "schedules is a list"}
 
-  defp schedule(%{"id" => id, "cron" => cron, "actor_type" => type, "key" => key} = s, types)
+  defp schedule(
+         %{"id" => id, "cron" => cron, "workflow_instance_type" => type, "key" => key} = s,
+         types
+       )
        when is_binary(id) and is_binary(cron) and is_binary(key) do
     timezone = s["timezone"] || "Etc/UTC"
 
@@ -174,18 +180,24 @@ defmodule Bree.Extensions.Manifest do
              timezone_known?(timezone),
              "schedule #{id}: time zone #{inspect(timezone)} isn't known to this core"
            ),
-         :ok <- check(type in types, "schedule #{id}: no actor type #{inspect(type)}"),
+         :ok <- check(type in types, "schedule #{id}: no workflow instance type #{inspect(type)}"),
          :ok <-
            check(
              key != "" and byte_size(key) <= 500 and not String.contains?(key, "{"),
              "schedule #{id}: key is fixed text"
            ) do
       {:ok,
-       %{"id" => id, "cron" => cron, "timezone" => timezone, "actor_type" => type, "key" => key}}
+       %{
+         "id" => id,
+         "cron" => cron,
+         "timezone" => timezone,
+         "workflow_instance_type" => type,
+         "key" => key
+       }}
     end
   end
 
-  defp schedule(_, _), do: {:error, "a schedule needs id, cron, actor_type and key"}
+  defp schedule(_, _), do: {:error, "a schedule needs id, cron, workflow_instance_type and key"}
 
   defp cron(expr, id) do
     case Oban.Cron.Expression.parse(expr) do
@@ -197,8 +209,8 @@ defmodule Bree.Extensions.Manifest do
 
   defp timezone_known?(tz), do: match?({:ok, _}, DateTime.now(tz))
 
-  defp tools(list, actors) when is_list(list) and length(list) <= @max_tools do
-    types = Enum.map(actors, & &1["type"])
+  defp tools(list, instances) when is_list(list) and length(list) <= @max_tools do
+    types = Enum.map(instances, & &1["type"])
 
     with {:ok, tools} <- each(list, &tool(&1, types)),
          :ok <- unique(Enum.map(tools, & &1["name"]), "tool name"),
@@ -226,8 +238,8 @@ defmodule Bree.Extensions.Manifest do
            ),
          :ok <-
            check(
-             t["actor_type"] in types,
-             "tool #{name}: no actor type #{inspect(t["actor_type"])}"
+             t["workflow_instance_type"] in types,
+             "tool #{name}: no workflow instance type #{inspect(t["workflow_instance_type"])}"
            ) do
       {:ok,
        %{
@@ -235,12 +247,13 @@ defmodule Bree.Extensions.Manifest do
          "description" => desc,
          "input_schema" => schema,
          "scope" => scope,
-         "actor_type" => t["actor_type"]
+         "workflow_instance_type" => t["workflow_instance_type"]
        }}
     end
   end
 
-  defp tool(_, _), do: {:error, "a tool needs name, description, input_schema and actor_type"}
+  defp tool(_, _),
+    do: {:error, "a tool needs name, description, input_schema and workflow_instance_type"}
 
   defp connectors(list) when is_list(list) do
     with {:ok, connectors} <- each(list, &connector/1),
@@ -340,10 +353,10 @@ defmodule Bree.Extensions.Manifest do
 
   defp locator(_, what, name), do: {:error, "connector #{name}: #{what} is {header} or {path}"}
 
-  defp connector_subscriptions(actors, connectors) do
+  defp connector_subscriptions(instances, connectors) do
     names = Enum.map(connectors, & &1["name"])
 
-    actors
+    instances
     |> Enum.flat_map(& &1["subscriptions"])
     |> Enum.find_value(:ok, fn
       %{"source" => "connector", "connector" => c, "id" => id} ->
@@ -598,7 +611,7 @@ defmodule Bree.Extensions.Manifest do
              "receives signed requests as #{c["name"]}, verified with #{c["secret"]}"}
 
     starters =
-      for a <- manifest["actors"] || [],
+      for a <- manifest["workflow_instances"] || [],
           s <- a["subscriptions"],
           s["start"] and s["non_members"] do
         {"Non-members",

@@ -129,7 +129,7 @@ defmodule Bree.ClusterTest do
     # The peer starts the conversation, so the peer owns its front agent.
     conv = :peer.call(ctx.peer, TestCluster, :create_conversation, [ctx.org, ctx.ada], 30_000)
     front = conv.front_agent
-    target = {ctx.org.atespace, front.actor_name}
+    target = {ctx.org.atespace, front.sandbox_name}
     wait_until(fn -> Claims.owner_node("agent", front.id) == ctx.node end)
     {peer_instance, server} = :peer.call(ctx.peer, TestCluster, :state, [front.id])
     assert is_pid(server)
@@ -257,7 +257,7 @@ defmodule Bree.ClusterTest do
     wait_until(fn -> Bree.TestSlack.calls("chat.startStream") != [] end)
     thread = Repo.one!(Bree.Slack.Thread)
     front = Bree.Slack.Threads.front_agent(thread)
-    target = {ctx.org.atespace, front.actor_name}
+    target = {ctx.org.atespace, front.sandbox_name}
     thread_key = "#{connection.id}/C1/100.1"
     assert Claims.owner_node("agent", front.id) == ctx.node
     assert Claims.owner_node("slack_thread", thread_key) == ctx.node
@@ -325,7 +325,7 @@ defmodule Bree.ClusterTest do
     ctx = cluster(ctx, [{Agents.Server, settings}])
     conv = :peer.call(ctx.peer, TestCluster, :create_conversation, [ctx.org, ctx.ada], 30_000)
     front = conv.front_agent
-    name = front.actor_name
+    name = front.sandbox_name
     target = {ctx.org.atespace, name}
     wait_until(fn -> Claims.owner_node("agent", front.id) == ctx.node end)
 
@@ -361,7 +361,7 @@ defmodule Bree.ClusterTest do
   defp peer_at_work(ctx) do
     conv = :peer.call(ctx.peer, TestCluster, :create_conversation, [ctx.org, ctx.ada], 30_000)
     front = conv.front_agent
-    target = {ctx.org.atespace, front.actor_name}
+    target = {ctx.org.atespace, front.sandbox_name}
     wait_until(fn -> Claims.owner_node("agent", front.id) == ctx.node end)
     {:ok, held} = Conversations.say(ctx.scope, conv, "hold on")
     wait_until(fn -> Repo.reload(held).status == "inserted" end)

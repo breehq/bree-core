@@ -11,7 +11,7 @@ defmodule Bree.Tools.Extensions.ListExtensions do
   @impl true
   def description,
     do:
-      "Lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, its recent versions with their workers, and how many of its actors are parked. Also the extensions repository Bree deploys from, and its last deploy."
+      "Lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, its recent versions with their workers, and how many of its workflow instances are parked. Also the extensions repository Bree deploys from, and its last deploy."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
@@ -42,7 +42,7 @@ defmodule Bree.Tools.Extensions.ListExtensions do
              "subscriptions" =>
                v &&
                  for(
-                   a <- v.manifest["actors"],
+                   a <- v.manifest["workflow_instances"],
                    s <- a["subscriptions"],
                    do:
                      "#{a["type"]}: #{s["source"]}/#{s["type"]}#{actions(s["actions"])}#{if s["start"], do: " (starts)", else: ""}"
@@ -53,7 +53,8 @@ defmodule Bree.Tools.Extensions.ListExtensions do
                v &&
                  Enum.map(Manifest.describe(v.permissions, label), fn {a, d} -> "#{a}: #{d}" end),
              "versions" => versions(e),
-             "parked_actors" => length(Extensions.actors(e, %{status: "parked"}))
+             "parked_workflow_instances" =>
+               length(Extensions.workflow_instances(e, %{status: "parked"}))
            }
          end
      }}

@@ -1,14 +1,14 @@
 defmodule Bree.Git.Gateway do
   @moduledoc """
   The core's side of the git gateway (ADR 0017). For each request a sandbox's
-  git makes, the gateway asks here, and the core decides: the actor must be a
+  git makes, the gateway asks here, and the core decides: the sandbox must be a
   task agent whose task works in that repository. A fetch reads with a token for
   that repository alone. A push acts as the person the agent acts for, at the
   branches the repository allows, and never deletes.
   """
   require Logger
   import Ecto.Query
-  alias Bree.{ActorAuth, Agents, Audit, GitIdentity, GitProvider, Repo}
+  alias Bree.{SandboxAuth, Agents, Audit, GitIdentity, GitProvider, Repo}
   alias Bree.Accounts.Principal
   alias Bree.Agents.Lookup
   alias Bree.Git.{Connection, Repository}
@@ -27,9 +27,9 @@ defmodule Bree.Git.Gateway do
 
   @spec authorize(String.t(), String.t(), String.t(), [map] | nil) ::
           {:ok, grant} | {:error, :unauthorized | {:forbidden, String.t()}}
-  def authorize(actor_token, repository, service, updates)
+  def authorize(sandbox_token, repository, service, updates)
       when service in ["git-upload-pack", "git-receive-pack"] do
-    with {:ok, identity} <- verify(actor_token),
+    with {:ok, identity} <- verify(sandbox_token),
          {:ok, agent, org} <- lookup(identity) do
       Repo.with_org(org.id, fn -> decide(agent, org, repository, service, updates) end)
     end
@@ -75,7 +75,7 @@ defmodule Bree.Git.Gateway do
 
         Bree.Activity.publish(org.id, "gateway.git", %{
           agent_id: agent.id,
-          actor: agent.actor_name,
+          sandbox: agent.sandbox_name,
           action: action,
           repository: repository,
           allowed: true,
@@ -98,7 +98,7 @@ defmodule Bree.Git.Gateway do
 
         Bree.Activity.publish(org.id, "gateway.git", %{
           agent_id: agent.id,
-          actor: agent.actor_name,
+          sandbox: agent.sandbox_name,
           action: action,
           repository: repository,
           allowed: false,
@@ -176,7 +176,7 @@ defmodule Bree.Git.Gateway do
   end
 
   defp verify(token) when is_binary(token) do
-    case ActorAuth.verify(token) do
+    case SandboxAuth.verify(token) do
       {:ok, identity} -> {:ok, identity}
       {:error, _} -> {:error, :unauthorized}
     end
@@ -184,8 +184,8 @@ defmodule Bree.Git.Gateway do
 
   defp verify(_), do: {:error, :unauthorized}
 
-  defp lookup(%{atespace: atespace, actor: actor}) do
-    case Lookup.by_actor(atespace, actor) do
+  defp lookup(%{atespace: atespace, sandbox: sandbox}) do
+    case Lookup.by_sandbox(atespace, sandbox) do
       {agent, org} -> {:ok, agent, org}
       nil -> {:error, :unauthorized}
     end

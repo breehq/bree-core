@@ -1,6 +1,6 @@
-defmodule Bree.Extensions.Actor do
+defmodule Bree.Extensions.WorkflowInstance do
   @moduledoc """
-  An entity actor (ADR 0030): an extension's state for one entity, with one
+  A workflow instance (ADR 0030): an extension's state for one entity, with one
   delivery at a time under a lease. `created` is false until its first
   handler accepts it.
   """
@@ -8,7 +8,7 @@ defmodule Bree.Extensions.Actor do
 
   @type t :: %__MODULE__{}
 
-  schema "extension_actors" do
+  schema "extension_workflow_instances" do
     field :org_id, :binary_id
     field :extension_id, :binary_id
     field :type, :string

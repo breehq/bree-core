@@ -146,7 +146,7 @@ defmodule Bree.Events do
         "external" => nil,
         "task_id" => nil,
         "extension" => nil,
-        "actor_id" => nil,
+        "workflow_instance_id" => nil,
         "event_id" => nil,
         "hops" => 0
       },
