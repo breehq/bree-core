@@ -12,7 +12,7 @@ An extension is code your organization installs to program Bree: workflow on eve
 - **Permissions are declared.** Everything an extension may do is in `permissions`; anything else is refused. An owner approves exactly what's new in a version.
 
 ## Developing one
-1. Look at what the organization receives: the `list_event_types` and `event_samples` tools show real event types, payload shapes and redacted samples.
+1. Look at what the organization receives: the `list_event_types` and `event_samples` tools show real event types, payload shapes and redacted samples. Slack permissions and calls name channels by id: `slack_channels` finds a channel's id by its name, and says whether Bree is in it.
 2. Write the extension in `extensions/<name>` of the extensions repository (the directory is named after the extension), with tests: `@breehq/extension/testing` runs handlers against recorded events with every call scripted, no network. `t.assertDeterministic` checks retries are safe.
 3. Run `npm test`, then open a pull request. A person merges it, and Bree builds the repository and runs each extension in a sandbox of its own. A new extension, or one asking for more, waits for an owner's approval; an upgrade asking for nothing new goes live when a member merges it. A merge by you or another agent never puts a version live by itself.
 4. Once it runs, `list_extensions` shows each version, where it came from and whether its worker is up, and `extension_deliveries` shows what it did, and why anything failed. A delivery that fails repeatedly parks its actor until an owner retries or skips it.

@@ -22,12 +22,19 @@ defmodule Bree.Tools.Extensions.ListExtensions do
   @impl true
   def call(ctx, _args) do
     scope = %Bree.Scope{org: ctx.org, principal: ctx.principal}
+    list = Extensions.list(scope)
+
+    label =
+      Bree.Slack.Channels.labeler(
+        ctx.org.id,
+        for(%{version: v} <- list, v != nil, id <- Manifest.channels(v.permissions), do: id)
+      )
 
     {:ok,
      %{
        "hosting" => hosting(scope),
        "extensions" =>
-         for %{extension: e, version: v} <- Extensions.list(scope) do
+         for %{extension: e, version: v} <- list do
            %{
              "name" => e.name,
              "status" => e.status,
@@ -43,7 +50,8 @@ defmodule Bree.Tools.Extensions.ListExtensions do
              "tools" => v && Enum.map(v.manifest["tools"], & &1["name"]),
              "schedules" => v && Enum.map(v.manifest["schedules"], &"#{&1["id"]}: #{&1["cron"]}"),
              "permissions" =>
-               v && Enum.map(Manifest.describe(v.permissions), fn {a, d} -> "#{a}: #{d}" end),
+               v &&
+                 Enum.map(Manifest.describe(v.permissions, label), fn {a, d} -> "#{a}: #{d}" end),
              "versions" => versions(e),
              "parked_actors" => length(Extensions.actors(e, %{status: "parked"}))
            }
@@ -58,7 +66,10 @@ defmodule Bree.Tools.Extensions.ListExtensions do
   end
 
   defp versions(e) do
-    for v <- Enum.take(Extensions.versions(e), 5) do
+    versions = Enum.take(Extensions.versions(e), 5)
+    approvals = Bree.Extensions.Approvals.status(Enum.filter(versions, &(&1.status == "pending")))
+
+    for v <- versions do
       worker = Bree.Repo.get_by(Bree.Extensions.HostedWorker, version_id: v.id)
 
       %{
@@ -66,10 +77,14 @@ defmodule Bree.Tools.Extensions.ListExtensions do
         "status" => v.status,
         "origin" => v.origin,
         "worker" => worker && %{"status" => worker.status, "error" => worker.error},
+        "approval" => approval(approvals[v.id]),
         "at" => v.inserted_at
       }
     end
   end
+
+  defp approval(%{asked: asked, error: error}), do: %{"asked" => asked, "error" => error}
+  defp approval(nil), do: nil
 
   defp actions(nil), do: ""
   defp actions(list), do: "." <> Enum.join(list, "|")

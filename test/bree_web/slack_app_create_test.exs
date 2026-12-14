@@ -73,4 +73,36 @@ defmodule BreeWeb.SlackAppCreateTest do
     assert body["events_url"] == %{"verified" => false, "error" => "invalid_manifest"}
     assert Bree.Slack.app().app_id == "A9"
   end
+
+  test "an admin brings the app's manifest up to date, with its scopes", %{admin: admin} do
+    stub(&Req.Test.json(&1, %{ok: true, app_id: "A9"}))
+    admin |> create() |> json_response(201)
+    assert_received {:updated, _, _}
+
+    body =
+      build_conn()
+      |> put_req_header(
+        "authorization",
+        "Bearer " <> Fixtures.token!(admin, ~w(read write setup))
+      )
+      |> patch("/api/v0/slack/app", %{configuration_token: "xoxe.xoxp-test"})
+      |> json_response(200)
+
+    assert body["app"]["app_id"] == "A9"
+    assert "groups:read" in body["scopes"]
+    assert_received {:updated, manifest, _}
+    assert "channels:read" in manifest["oauth_config"]["scopes"]["bot"]
+    assert "groups:read" in manifest["oauth_config"]["scopes"]["bot"]
+
+    {member, _} =
+      Fixtures.member!(
+        elem(Fixtures.create_organization(%{name: "O", slug: "o", atespace: "o"}), 1),
+        "pat"
+      )
+
+    build_conn()
+    |> put_req_header("authorization", "Bearer " <> Fixtures.token!(member, ~w(read write setup)))
+    |> patch("/api/v0/slack/app", %{configuration_token: "xoxe.xoxp-test"})
+    |> json_response(403)
+  end
 end

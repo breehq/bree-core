@@ -95,8 +95,30 @@ defmodule Bree.ExtensionsTest do
   describe "manifests" do
     test "are validated, and permissions described in the core's own words" do
       assert {:ok, m} = Manifest.parse(manifest())
-      assert {"github", "write pull_requests"} in Manifest.describe(m["permissions"])
-      assert {"repositories", "acme/api"} in Manifest.describe(m["permissions"])
+      assert {"GitHub", "read and change pull requests"} in Manifest.describe(m["permissions"])
+      assert {"GitHub", "read check runs"} in Manifest.describe(m["permissions"])
+      assert {"Repositories", "acme/api"} in Manifest.describe(m["permissions"])
+
+      {:ok, p} =
+        Manifest.permissions(%{
+          "github" => %{"contents" => "read", "merge" => "write", "issues" => "write"},
+          "slack" => %{"post" => ["C0123456"], "listen" => ["C0999999"]}
+        })
+
+      label = fn
+        "C0123456" -> "#pr-reviews (C0123456)"
+        id -> id
+      end
+
+      assert Manifest.describe(p, label) == [
+               {"GitHub", "read code"},
+               {"GitHub", "read and change issues"},
+               {"GitHub", "merge pull requests"},
+               {"Slack", "post in #pr-reviews (C0123456)"},
+               {"Slack", "read every message in C0999999"}
+             ]
+
+      assert Manifest.channels(p) == ["C0123456", "C0999999"]
 
       assert {:error, msg} = Manifest.parse(manifest(%{"name" => "Bad Name"}))
       assert msg =~ "name"
@@ -118,7 +140,7 @@ defmodule Bree.ExtensionsTest do
           "slack" => %{"post" => ["C0123456"]}
         })
 
-      assert Manifest.new_permissions(b, a) == [{"slack", "post in C0123456"}]
+      assert Manifest.new_permissions(b, a) == [{"Slack", "post in C0123456"}]
       assert Manifest.new_permissions(a, b) == []
     end
   end
@@ -139,7 +161,7 @@ defmodule Bree.ExtensionsTest do
         Extensions.register_url(ctx.scope, "http://worker.test", Extensions.new_worker_secret())
 
       assert version.status == "pending"
-      assert {"github", "write pull_requests"} in new
+      assert {"GitHub", "read and change pull requests"} in new
 
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)

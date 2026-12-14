@@ -3,6 +3,7 @@ defmodule Bree.Slack.API do
   Slack's Web API. Every call is form-encoded, with maps and lists sent as JSON
   strings, and every answer's `ok` is checked: a rate limit comes back as an
   HTTP 429 or as `ratelimited` in a 200, and both are `{:rate_limited, seconds}`.
+  A missing scope is `"missing_scope: <scope>"`, naming the scope Slack wants.
   """
   require Logger
 
@@ -34,6 +35,10 @@ defmodule Bree.Slack.API do
       {:ok, %{status: 200, body: %{"error" => e} = body}}
       when e in ["ratelimited", "too_many_requests"] ->
         {:error, {:rate_limited, body["retry_after"] || 1}}
+
+      {:ok, %{status: 200, body: %{"error" => "missing_scope", "needed" => needed}}}
+      when is_binary(needed) ->
+        {:error, "missing_scope: " <> needed}
 
       {:ok, %{status: 200, body: %{"error" => e}}} ->
         {:error, e}

@@ -2,7 +2,8 @@ defmodule Bree.Extensions.Feed do
   @moduledoc """
   Extensions on the activity feed (`Bree.Activity`): events routed to actors,
   deliveries and the calls they make, and each extension's lifecycle (versions
-  registered, approved, live; actors parked and unparked; pauses).
+  registered, owners asked to approve them or why none could be, approved,
+  live; actors parked and unparked; pauses).
   """
 
   import Ecto.Query
@@ -108,9 +109,9 @@ defmodule Bree.Extensions.Feed do
     })
   end
 
-  @lifecycle ~w(registered approved declined merged_live deployed paused resumed actor_parked
-                actor_unparked hosting_configured hosting_disabled worker_failed
-                worker_replaced)
+  @lifecycle ~w(registered approval_requested approval_undelivered approved declined merged_live
+                deployed paused resumed actor_parked actor_unparked hosting_configured
+                hosting_disabled worker_failed worker_replaced)
 
   @doc "An extension's audited change, for the ones worth watching."
   def audited(org_id, "extension." <> action, subject, opts) when action in @lifecycle do
@@ -121,7 +122,8 @@ defmodule Bree.Extensions.Feed do
         action: action,
         outcome: opts[:outcome] || "ok",
         by: principal_name(opts[:principal_id]),
-        reason: reason(opts[:data])
+        reason: reason(opts[:data]),
+        asked: opts[:data][:asked]
       })
     )
   end
@@ -168,7 +170,8 @@ defmodule Bree.Extensions.Feed do
       Repo.all(
         from v in Version,
           where: v.org_id == ^org_id and v.status == "pending",
-          select: {v.extension_id, %{id: v.id, digest: v.digest}}
+          select:
+            {v.extension_id, %{id: v.id, digest: v.digest, approval_error: v.approval_error}}
       )
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
