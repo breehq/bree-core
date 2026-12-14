@@ -726,97 +726,146 @@ defmodule Bree.ExtensionHostingTest do
     end
   end
 
-  describe "the sweep" do
-    test "suspends idle workers, retires those of versions no longer live and deletes their sandboxes",
-         ctx do
+  describe "suspending workers" do
+    setup ctx do
       configure(ctx)
       built(ctx, "v1", %{"review-loop" => manifest()})
       pushed(ctx, "v1", "ada")
       {:ok, v1} = Extensions.approve(ctx.scope, version("review-loop").id)
-      old = worker_of(v1)
+      %{v1: v1, worker: worker_of(v1)}
+    end
 
-      Hosting.sweep(60_000, 60_000)
-      refute_received {:suspended, _}
-
-      Hosting.sweep(0, 60_000)
-      name = old.sandbox_name
+    test "a worker is suspended once it's ready, and again as soon as its last call ends", ctx do
+      name = ctx.worker.sandbox_name
       assert_received {:suspended, ^name}
-      assert Repo.reload!(old).suspended_at
+      assert %{suspended_at: %DateTime{}, in_flight: 0} = Repo.reload!(ctx.worker)
+
+      github(ctx, "pull_request", pull_request("opened", 7))
+      route_and_run(ctx)
+
+      assert_received {:handled, ^name, _}
+      assert_received {:suspended, ^name}
+
+      assert %{suspended_at: %DateTime{}, suspending_at: nil, in_flight: 0} =
+               Repo.reload!(ctx.worker)
+    end
+
+    test "never while a call is in flight", ctx do
+      name = ctx.worker.sandbox_name
+      assert_received {:suspended, ^name}
+      test = self()
+
+      Agent.update(ctx.sandboxes, fn s ->
+        %{
+          s
+          | handler: fn _sandbox, _body ->
+              Hosting.sweep()
+              Hosting.freeze(Repo.reload!(ctx.worker), ctx.v1, "acme")
+              send(test, {:mid_call, Repo.reload!(ctx.worker)})
+              %{}
+            end
+        }
+      end)
+
+      github(ctx, "pull_request", pull_request("opened", 7))
+      route_and_run(ctx)
+
+      assert_received {:mid_call, %{in_flight: 1, suspended_at: nil, suspending_at: nil}}
+      assert_received {:suspended, ^name}
+      refute_received {:suspended, ^name}
+    end
+
+    test "a call waits out a suspend under way, then resumes the sandbox", ctx do
+      name = ctx.worker.sandbox_name
+      assert_received {:suspended, ^name}
+
+      Repo.update_all(from(w in HostedWorker, where: w.id == ^ctx.worker.id),
+        set: [suspending_at: Bree.Clock.now()]
+      )
+
+      github(ctx, "pull_request", pull_request("opened", 7))
+
+      running =
+        Task.async(fn ->
+          Repo.put_org(ctx.org.id)
+          route_and_run(ctx)
+        end)
+
+      refute_receive {:handled, ^name, _}, 200
+
+      Repo.update_all(from(w in HostedWorker, where: w.id == ^ctx.worker.id),
+        set: [suspending_at: nil]
+      )
+
+      Task.await(running)
+      assert_received {:handled, ^name, _}
+    end
+
+    test "the sweep clears a call or a suspend a stopped core node left unfinished", ctx do
+      name = ctx.worker.sandbox_name
+      assert_received {:suspended, ^name}
+      long_ago = DateTime.add(Bree.Clock.now(), -3600)
+
+      Repo.update_all(from(w in HostedWorker, where: w.id == ^ctx.worker.id),
+        set: [in_flight: 2, last_active_at: long_ago, suspended_at: nil]
+      )
+
+      Hosting.sweep()
+      assert_received {:suspended, ^name}
+      assert %{in_flight: 0, suspended_at: %DateTime{}} = Repo.reload!(ctx.worker)
+
+      Repo.update_all(from(w in HostedWorker, where: w.id == ^ctx.worker.id),
+        set: [suspending_at: long_ago, suspended_at: nil]
+      )
+
+      Hosting.sweep()
+      assert_received {:suspended, ^name}
+      assert %{suspending_at: nil, suspended_at: %DateTime{}} = Repo.reload!(ctx.worker)
+
+      Repo.update_all(from(w in HostedWorker, where: w.id == ^ctx.worker.id),
+        set: [in_flight: 1, last_active_at: Bree.Clock.now(), suspended_at: nil]
+      )
+
+      Hosting.sweep()
+      refute_received {:suspended, ^name}
+    end
+
+    test "the sweep retires workers of versions no longer live, and deletes their sandboxes",
+         ctx do
+      name = ctx.worker.sandbox_name
+      assert_received {:suspended, ^name}
 
       built(ctx, "v2", %{
         "review-loop" => manifest(%{"sdk" => %{"name" => "test", "version" => "2"}})
       })
 
       pushed(ctx, "v2", "bob")
-      assert Repo.reload!(v1).status == "superseded"
+      assert Repo.reload!(ctx.v1).status == "superseded"
 
-      Hosting.sweep(60_000, 0)
-      assert Repo.reload!(old).status == "retired"
-      Hosting.sweep(60_000, 0)
+      Hosting.sweep(60_000)
+      assert Repo.reload!(ctx.worker).status == "retired"
+      refute_received {:suspended, ^name}
+      Hosting.sweep(0)
       assert_received {:deleted, ^name}
-      assert Repo.reload!(old).status == "deleted"
+      assert Repo.reload!(ctx.worker).status == "deleted"
       assert worker_of(version("review-loop")).status == "ready"
     end
 
-    test "suspends a retired worker at once when nothing sent to it is in flight", ctx do
-      configure(ctx)
-      built(ctx, "v1", %{"review-loop" => manifest()})
-      pushed(ctx, "v1", "ada")
-      {:ok, v1} = Extensions.approve(ctx.scope, version("review-loop").id)
-      old = worker_of(v1)
-
-      built(ctx, "v2", %{
-        "review-loop" => manifest(%{"sdk" => %{"name" => "test", "version" => "2"}})
-      })
-
-      pushed(ctx, "v2", "bob")
-      v2 = version("review-loop")
-      assert v2.status == "active"
-
-      # A delivery in flight on the live version doesn't keep the retired one awake.
-      lease(ctx, v2, v2.id)
-      tool_call = lease(ctx, v2, nil)
-
-      Hosting.sweep(60_000, 60_000)
-      name = old.sandbox_name
-      assert %{status: "retired", suspended_at: nil} = Repo.reload!(old)
-      refute_received {:suspended, ^name}
-
-      Repo.update_all(from(a in WorkflowInstance, where: a.id == ^tool_call.id),
-        set: [lease_expires_at: nil]
-      )
-
-      Hosting.sweep(60_000, 60_000)
-      assert_received {:suspended, ^name}
-      assert %{status: "retired", suspended_at: %DateTime{}} = Repo.reload!(old)
-      new_name = worker_of(v2).sandbox_name
-      refute_received {:suspended, ^new_name}
-
-      Hosting.sweep(60_000, 60_000)
-      refute_received {:suspended, ^name}
-      Hosting.sweep(60_000, 0)
-      assert_received {:deleted, ^name}
-      assert Repo.reload!(old).status == "deleted"
-    end
-
     test "a retired worker finishes the delivery it was sent, then is suspended", ctx do
-      configure(ctx)
-      built(ctx, "v1", %{"review-loop" => manifest()})
-      pushed(ctx, "v1", "ada")
-      {:ok, v1} = Extensions.approve(ctx.scope, version("review-loop").id)
-      old = worker_of(v1)
+      name = ctx.worker.sandbox_name
+      assert_received {:suspended, ^name}
       test = self()
 
       Agent.update(ctx.sandboxes, fn s ->
         %{
           s
           | handler: fn sandbox, body ->
-              Repo.update_all(from(v in Version, where: v.id == ^v1.id),
+              Repo.update_all(from(v in Version, where: v.id == ^ctx.v1.id),
                 set: [status: "superseded"]
               )
 
-              Hosting.sweep(60_000, 60_000)
-              worker = Repo.reload!(old)
+              Hosting.sweep(60_000)
+              worker = Repo.reload!(ctx.worker)
               call = call_action(body["delivery"]["token"], [{"authorization", jwt(sandbox)}])
               send(test, {:mid_delivery, worker, call})
               %{"state" => %{"seen" => true}}
@@ -827,17 +876,15 @@ defmodule Bree.ExtensionHostingTest do
       github(ctx, "pull_request", pull_request("opened", 7))
       route_and_run(ctx)
 
-      name = old.sandbox_name
       assert_received {:mid_delivery, %{status: "retired", suspended_at: nil}, call}
       assert {200, %{"ok" => true}} = call
-      refute_received {:suspended, ^name}
 
       assert Repo.one!(from a in WorkflowInstance, where: a.key == "pr:555#7").state == %{
                "seen" => true
              }
 
-      Hosting.sweep(60_000, 60_000)
       assert_received {:suspended, ^name}
+      assert %{status: "retired", suspended_at: %DateTime{}} = Repo.reload!(ctx.worker)
     end
   end
 
@@ -873,8 +920,8 @@ defmodule Bree.ExtensionHostingTest do
         {v1, v2} = upgraded(ctx)
         old = worker_of(v1)
         grace = if unquote(gone) == "deleted", do: 0, else: 60_000
-        Hosting.sweep(60_000, grace)
-        Hosting.sweep(60_000, grace)
+        Hosting.sweep(grace)
+        Hosting.sweep(grace)
         assert worker_of(v1).status == unquote(gone)
 
         assert {:ok, %Version{status: "pending"}} = Extensions.approve(ctx.scope, v1.id)
@@ -896,8 +943,8 @@ defmodule Bree.ExtensionHostingTest do
 
     test "by pushing the earlier code again redeploys that version, by the same rules", ctx do
       {v1, v2} = upgraded(ctx)
-      Hosting.sweep(60_000, 0)
-      Hosting.sweep(60_000, 0)
+      Hosting.sweep(0)
+      Hosting.sweep(0)
       assert worker_of(v1).status == "deleted"
 
       pushed(ctx, "v1", "bob")
@@ -906,8 +953,8 @@ defmodule Bree.ExtensionHostingTest do
       assert Repo.reload!(v2).status == "superseded"
       assert worker_of(v1).status == "ready"
 
-      Hosting.sweep(60_000, 0)
-      Hosting.sweep(60_000, 0)
+      Hosting.sweep(0)
+      Hosting.sweep(0)
       pushed(ctx, "v2", "mallory")
       assert %Version{status: "pending", merged_by_id: nil} = Repo.reload!(v2)
       assert Repo.reload!(v1).status == "active"
@@ -917,32 +964,4 @@ defmodule Bree.ExtensionHostingTest do
 
   # A workflow instance of the version's extension holding a live lease for a delivery
   # sent to `version_id`, or with no delivery, as a tool call's.
-  defp lease(ctx, version, version_id) do
-    instance =
-      Repo.insert!(%WorkflowInstance{
-        org_id: ctx.org.id,
-        extension_id: version.extension_id,
-        type: "pr",
-        key: "lease-" <> UUIDv7.generate(),
-        created: true,
-        lease_expires_at: DateTime.add(Bree.Clock.now(), 60)
-      })
-
-    delivery_id =
-      if version_id do
-        Repo.insert!(%Bree.Extensions.Delivery{
-          org_id: ctx.org.id,
-          extension_id: version.extension_id,
-          workflow_instance_id: instance.id,
-          kind: "event",
-          dedupe: UUIDv7.generate(),
-          version_id: version_id,
-          available_at: Bree.Clock.now()
-        }).id
-      else
-        UUIDv7.generate()
-      end
-
-    Repo.update!(Ecto.Changeset.change(instance, lease_delivery_id: delivery_id))
-  end
 end

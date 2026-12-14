@@ -1,8 +1,10 @@
 defmodule Bree.Extensions.HostedWorker do
   @moduledoc """
   The sandbox a version Bree built runs in: one sandbox forked from
-  its build, serving that extension alone. Idle ones are suspended; a request
-  through Substrate's router resumes them.
+  its build, serving that extension alone. It is suspended as soon as
+  nothing sent to it is in flight (`in_flight`); a request through
+  Substrate's router resumes it. `suspending_at` is set while a suspend is
+  under way, and calls wait for it to finish.
   """
   use Bree.Schema
 
@@ -16,6 +18,8 @@ defmodule Bree.Extensions.HostedWorker do
     field :error, :string
     field :last_active_at, :utc_datetime_usec
     field :suspended_at, :utc_datetime_usec
+    field :suspending_at, :utc_datetime_usec
+    field :in_flight, :integer, default: 0
     field :retired_at, :utc_datetime_usec
     timestamps()
   end

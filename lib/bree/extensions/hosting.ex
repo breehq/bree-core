@@ -30,9 +30,7 @@ defmodule Bree.Extensions.Hosting do
   alias Bree.Extensions
 
   alias Bree.Extensions.{
-    WorkflowInstance,
     Approvals,
-    Delivery,
     Extension,
     Host,
     HostedWorker,
@@ -46,7 +44,10 @@ defmodule Bree.Extensions.Hosting do
 
   @service "extension-worker"
   @describe_timeout_ms 30_000
-  @touch_every_s 30
+  @suspend_wait_ms 10_000
+  @suspend_poll_ms 20
+  @stale_suspending_s 60
+  @stale_in_flight_s 600
 
   ## Configuration
 
@@ -703,6 +704,7 @@ defmodule Bree.Extensions.Hosting do
           )
 
           go_live(version)
+          freeze(Repo.reload!(worker), version, org.atespace)
           :ok
 
         {:error, e} ->
@@ -791,22 +793,16 @@ defmodule Bree.Extensions.Hosting do
     case Repo.get_by(HostedWorker, version_id: version.id) do
       %HostedWorker{status: "ready"} = worker ->
         org = Repo.get!(Organization, version.org_id)
-        touch(worker)
 
-        case Runner.proxy(
-               {org.atespace, worker.sandbox_name},
-               :post,
-               port(version),
-               "/#{version.manifest["name"]}#{path}",
-               body,
-               timeout_ms
-             ) do
+        case begin_call(worker) do
+          {:ok, worker} ->
+            send_call(worker, version, org, path, body, timeout_ms)
+
+          :changed ->
+            call(version, path, body, timeout_ms)
+
           {:error, _} = error ->
-            replace_if_lost(worker, version, org)
             error
-
-          answer ->
-            answer
         end
 
       %HostedWorker{status: "failed"} = worker when version.status == "active" ->
@@ -827,6 +823,167 @@ defmodule Bree.Extensions.Hosting do
       nil ->
         {:error, %{message: "the extension's version has no worker"}}
     end
+  end
+
+  defp send_call(worker, version, org, path, body, timeout_ms) do
+    started = System.monotonic_time(:millisecond)
+
+    try do
+      case Runner.proxy(
+             {org.atespace, worker.sandbox_name},
+             :post,
+             port(version),
+             "/#{version.manifest["name"]}#{path}",
+             body,
+             timeout_ms
+           ) do
+        {:error, _} = error ->
+          replace_if_lost(worker, version, org)
+          error
+
+        answer ->
+          if worker.suspended_at do
+            ms = System.monotonic_time(:millisecond) - started
+
+            Logger.info(
+              "extension worker #{worker.sandbox_name} resumed for #{path}, answered in #{ms} ms",
+              org_id: org.id,
+              extension: version.manifest["name"],
+              version: version.digest,
+              duration_ms: ms
+            )
+          end
+
+          answer
+      end
+    after
+      end_call(worker, version, org)
+    end
+  end
+
+  # Counts the call in flight, unless a suspend is under way: then it waits
+  # for the suspend to finish, and the request resumes the sandbox. The
+  # worker returned keeps the `suspended_at` it had before the call.
+  defp begin_call(worker, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + @suspend_wait_ms
+
+    {_, rows} =
+      Repo.update_all(
+        from(w in HostedWorker,
+          where:
+            w.id == ^worker.id and w.status == "ready" and
+              w.sandbox_name == ^worker.sandbox_name and is_nil(w.suspending_at),
+          select: w
+        ),
+        inc: [in_flight: 1],
+        set: [last_active_at: now(), suspended_at: nil, updated_at: now()]
+      )
+
+    case rows do
+      [counted] ->
+        {:ok, %{counted | suspended_at: worker.suspended_at}}
+
+      [] ->
+        case Repo.get(HostedWorker, worker.id) do
+          %HostedWorker{status: "ready", suspending_at: %DateTime{} = at} = current ->
+            if System.monotonic_time(:millisecond) < deadline do
+              Process.sleep(@suspend_poll_ms)
+              begin_call(current, deadline)
+            else
+              {:error,
+               %{
+                 message:
+                   "the extension's worker has been suspending since #{DateTime.to_iso8601(at)}"
+               }}
+            end
+
+          _ ->
+            :changed
+        end
+    end
+  end
+
+  defp end_call(worker, version, org) do
+    {_, rows} =
+      Repo.update_all(
+        from(w in HostedWorker, where: w.id == ^worker.id and w.in_flight > 0, select: w),
+        inc: [in_flight: -1]
+      )
+
+    case rows do
+      [%HostedWorker{in_flight: 0} = idle] -> freeze_later(idle, version, org)
+      _ -> :ok
+    end
+  end
+
+  defp freeze_later(worker, version, org) do
+    if config(:freeze, :async) == :async do
+      Task.Supervisor.start_child(Bree.Background, fn ->
+        Repo.with_org(org.id, fn -> freeze(worker, version, org.atespace) end)
+      end)
+    else
+      freeze(worker, version, org.atespace)
+    end
+
+    :ok
+  end
+
+  @doc """
+  Suspends a worker that has nothing in flight and isn't suspended. Calls
+  that start meanwhile wait for the suspend to finish (`begin_call/2`).
+  """
+  def freeze(%HostedWorker{} = worker, %Version{} = version, atespace) do
+    {n, _} =
+      Repo.update_all(
+        from(w in HostedWorker,
+          where:
+            w.id == ^worker.id and w.sandbox_name == ^worker.sandbox_name and
+              w.status in ["ready", "retired"] and w.in_flight == 0 and
+              is_nil(w.suspending_at) and is_nil(w.suspended_at)
+        ),
+        set: [suspending_at: now()]
+      )
+
+    if n == 1, do: suspend(worker, version, atespace), else: :ok
+  end
+
+  defp suspend(worker, version, atespace) do
+    started = System.monotonic_time(:millisecond)
+    result = Substrate.suspend_actor(atespace, worker.sandbox_name, :async)
+    ms = System.monotonic_time(:millisecond) - started
+    meta = [org_id: worker.org_id, extension: version.manifest["name"], version: version.digest]
+
+    suspended =
+      case result do
+        {:ok, _} -> true
+        {:error, %Substrate.Error{code: :not_found}} -> true
+        {:error, _} -> false
+      end
+
+    Repo.update_all(
+      from(w in HostedWorker,
+        where: w.id == ^worker.id and w.sandbox_name == ^worker.sandbox_name
+      ),
+      set:
+        [suspending_at: nil, updated_at: now()] ++
+          if(suspended, do: [suspended_at: now()], else: [])
+    )
+
+    case result do
+      {:error, %Substrate.Error{code: :not_found} = _} ->
+        :ok
+
+      {:error, e} ->
+        Logger.warning("suspending #{worker.sandbox_name} failed: #{message(e)}", meta)
+
+      {:ok, _} ->
+        Logger.info(
+          "extension worker #{worker.sandbox_name} suspended in #{ms} ms",
+          meta ++ [duration_ms: ms]
+        )
+    end
+
+    :ok
   end
 
   # A worker's sandbox holds nothing of its own: one that crashed or is gone
@@ -908,18 +1065,6 @@ defmodule Bree.Extensions.Hosting do
     end
   end
 
-  # Activity is written at most every few seconds; a suspended worker is resumed by the request itself.
-  defp touch(worker) do
-    stale = DateTime.add(now(), -@touch_every_s)
-
-    if worker.suspended_at || is_nil(worker.last_active_at) ||
-         DateTime.compare(worker.last_active_at, stale) == :lt do
-      Repo.update_all(from(w in HostedWorker, where: w.id == ^worker.id),
-        set: [last_active_at: now(), suspended_at: nil]
-      )
-    end
-  end
-
   @doc """
   Whether `identity`, an actor JWT's, is the worker a call's lease went to:
   the worker of `version_id`, the delivery's version, or for a tool call
@@ -949,12 +1094,13 @@ defmodule Bree.Extensions.Hosting do
   ## Sweep
 
   @doc """
-  Suspends workers idle for longer than `idle_ms` with nothing in flight,
-  retires workers of versions no longer pending or live and suspends them
-  once nothing sent to them is in flight, and deletes the sandboxes of
-  workers retired more than `grace_ms` ago.
+  Suspends workers that have nothing in flight and aren't suspended (one
+  normally is as soon as its last call ends), retires workers of versions no
+  longer pending or live, and deletes the sandboxes of workers retired more
+  than `grace_ms` ago. It also clears what a core node that stopped
+  mid-call or mid-suspend left behind.
   """
-  def sweep(idle_ms \\ config(:idle_ms, 300_000), grace_ms \\ config(:retire_grace_ms, 900_000)) do
+  def sweep(grace_ms \\ config(:retire_grace_ms, 900_000)) do
     rows =
       Repo.system(fn ->
         Repo.all(
@@ -967,15 +1113,16 @@ defmodule Bree.Extensions.Hosting do
       end)
 
     for {worker, version} <- rows do
-      Repo.with_org(worker.org_id, fn -> sweep_one(worker, version, idle_ms, grace_ms) end)
+      Repo.with_org(worker.org_id, fn -> sweep_one(worker, version, grace_ms) end)
     end
 
     :ok
   end
 
-  defp sweep_one(worker, version, idle_ms, grace_ms) do
+  defp sweep_one(worker, version, grace_ms) do
     atespace = Repo.get!(Organization, worker.org_id).atespace
     live? = version.status in ["active", "pending"]
+    worker = clear_stale(worker, version)
 
     cond do
       worker.status == "retired" and
@@ -987,79 +1134,54 @@ defmodule Bree.Extensions.Hosting do
         end
 
       worker.status in ["ready", "failed"] and not live? ->
-        worker
-        |> set(status: "retired", retired_at: now())
-        |> freeze_retired(version, atespace)
+        retired = set(worker, status: "retired", retired_at: now())
+        if retired.status == "retired", do: freeze(retired, version, atespace)
 
-      worker.status == "retired" ->
-        freeze_retired(worker, version, atespace)
-
-      worker.status == "ready" and is_nil(worker.suspended_at) and idle?(worker, idle_ms) and
-          not leased_to?(version) ->
-        suspend(worker, atespace)
+      worker.status in ["ready", "retired"] ->
+        freeze(worker, version, atespace)
 
       true ->
         :ok
     end
   end
 
-  # A retired worker is sent nothing new: it's suspended once what it was sent is done.
-  defp freeze_retired(%HostedWorker{suspended_at: nil} = worker, version, atespace) do
-    if leased_to?(version) do
-      :ok
-    else
-      Logger.info("suspending #{worker.sandbox_name}, a retired extension worker",
-        org_id: worker.org_id,
-        extension: version.manifest["name"],
-        version: version.digest
-      )
+  # A suspend or a call whose core node stopped before it finished.
+  defp clear_stale(worker, version) do
+    meta = [org_id: worker.org_id, extension: version.manifest["name"], version: version.digest]
 
-      suspend(worker, atespace)
-    end
-  end
+    cond do
+      worker.suspending_at &&
+          DateTime.diff(now(), worker.suspending_at, :second) > @stale_suspending_s ->
+        Logger.warning("clearing #{worker.sandbox_name}'s unfinished suspend", meta)
+        set(worker, suspending_at: nil)
 
-  defp freeze_retired(_worker, _version, _atespace), do: :ok
+      worker.in_flight > 0 && worker.last_active_at &&
+          DateTime.diff(now(), worker.last_active_at, :second) > @stale_in_flight_s ->
+        Logger.warning(
+          "clearing #{worker.in_flight} call(s) #{worker.sandbox_name} never finished",
+          meta
+        )
 
-  defp suspend(worker, atespace) do
-    case Substrate.suspend_actor(atespace, worker.sandbox_name, :async) do
-      {:ok, _} -> set(worker, suspended_at: now())
-      {:error, %Substrate.Error{code: :not_found}} -> set(worker, suspended_at: now())
-      {:error, e} -> Logger.warning("suspending #{worker.sandbox_name} failed: #{message(e)}")
+        set(worker, in_flight: 0)
+
+      true ->
+        worker
     end
   end
 
   # Only if the worker is still as the sweep read it: a restart may have given it a new sandbox since.
   defp set(worker, changes) do
-    Repo.update_all(
-      from(w in HostedWorker,
-        where:
-          w.id == ^worker.id and w.sandbox_name == ^worker.sandbox_name and
-            w.status == ^worker.status
-      ),
-      set: Keyword.put(changes, :updated_at, now())
-    )
+    {n, _} =
+      Repo.update_all(
+        from(w in HostedWorker,
+          where:
+            w.id == ^worker.id and w.sandbox_name == ^worker.sandbox_name and
+              w.status == ^worker.status
+        ),
+        set: Keyword.put(changes, :updated_at, now())
+      )
 
-    struct(worker, changes)
-  end
-
-  defp idle?(%{last_active_at: nil}, _idle_ms), do: true
-
-  defp idle?(%{last_active_at: at}, idle_ms),
-    do: DateTime.diff(now(), at, :millisecond) > idle_ms
-
-  # Whether a delivery sent to the version is in flight. A lease with no
-  # delivery, a tool call's, could be any version's, so it counts.
-  defp leased_to?(version) do
-    now = Bree.Clock.now()
-
-    Repo.exists?(
-      from a in WorkflowInstance,
-        left_join: d in Delivery,
-        on: d.id == a.lease_delivery_id,
-        where:
-          a.extension_id == ^version.extension_id and a.lease_expires_at > ^now and
-            (is_nil(d.id) or d.version_id == ^version.id)
-    )
+    if n == 1, do: struct(worker, changes), else: worker
   end
 
   ## Helpers
