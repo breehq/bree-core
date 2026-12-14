@@ -307,7 +307,13 @@ defmodule Bree.Builds.Run do
          :ok <- golden(build, atespace, template) do
       case warm_stage_of(build.runtime) do
         nil ->
-          Builds.mark_ready(build, template: template, warm_tag: nil)
+          with {:ok, build} <- warm_sandbox(build, atespace, key) do
+            try do
+              check_only(build, atespace, template, build.warm_sandbox)
+            after
+              discard_warm(atespace, build)
+            end
+          end
 
         warm ->
           with {:ok, build} <- warm_sandbox(build, atespace, key) do
@@ -426,12 +432,50 @@ defmodule Bree.Builds.Run do
              end)
            )
            |> crashed(build, atespace, sandbox),
+         :ok <- git_check(build, target),
          {:ok, result} <- warm_run(build, target, warm["run"]),
          :ok <- warm_result(build, result),
          {:ok, _} <- substrate(build, Substrate.suspend_actor(atespace, sandbox, :sync)),
          {:ok, :ok} <- substrate(build, Substrate.create_tag(atespace, tag, sandbox)),
          :ok <- tag_ready(build, atespace, tag, now_ms() + @golden_deadline_ms) do
       Builds.mark_ready(build, template: template, warm_tag: tag)
+    end
+  end
+
+  # A build with no warm stage still boots its image once, for the checks every workspace needs.
+  defp check_only(build, atespace, template, sandbox) do
+    with {:ok, _} <- create_sandbox(build, atespace, sandbox, template),
+         :ok <- git_check(build, {atespace, sandbox}) |> crashed(build, atespace, sandbox) do
+      Builds.mark_ready(build, template: template, warm_tag: nil)
+    end
+  end
+
+  # Tasks check out their repository with the image's own git; the agent layer at /opt/bree ships none.
+  @git_check ~S"""
+  IFS=:
+  for dir in $PATH; do
+    case "$dir" in /opt/bree|/opt/bree/*) continue ;; esac
+    if [ -f "$dir/git" ] && [ -x "$dir/git" ]; then exit 0; fi
+  done
+  exit 1
+  """
+
+  @no_git "the environment's image has no git: tasks check out the repository with it; " <>
+            "use a base image that includes git or install it in a step"
+
+  defp git_check(build, target) do
+    case wake(fn -> Runner.exec(target, %{command: @git_check, timeout_s: 60}) end) do
+      {:ok, %{"exit_code" => 0}} ->
+        :ok
+
+      {:ok, %{"interrupted" => true}} ->
+        {:error, build, "the warm sandbox restarted; build again"}
+
+      {:ok, _} ->
+        {:error, build, @no_git}
+
+      {:error, %{message: m}} ->
+        {:error, build, "checking for git in the warm sandbox: #{m}"}
     end
   end
 
