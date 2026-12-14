@@ -84,6 +84,15 @@ defmodule Bree.BuildsTest do
     stub(Bree.SubstrateMock, :delete_actor, fn _, _ -> {:ok, %{}} end)
     stub(Bree.SubstrateMock, :get_actor, fn _, name -> {:ok, %{name: name, state: :running}} end)
     stub(Bree.RunnerMock, :info, fn _ -> {:ok, %{"features" => []}} end)
+
+    stub(Bree.RunnerMock, :exec, fn _, %{command: "IFS=:" <> _} ->
+      {:ok, %{"exit_code" => 0}}
+    end)
+  end
+
+  # The image has git: the warm stage checks for it before anything else runs.
+  defp git_found(answer \\ %{"exit_code" => 0}) do
+    expect(Bree.RunnerMock, :exec, fn _, %{command: "IFS=:" <> _} -> {:ok, answer} end)
   end
 
   defp await(build) do
@@ -109,6 +118,8 @@ defmodule Bree.BuildsTest do
       assert Map.keys(services) == ["db"]
       {:ok, %{}}
     end)
+
+    git_found()
 
     expect(Bree.RunnerMock, :exec, fn _, %{command: "set -e\npsql -f seed.sql"} ->
       {:ok, %{"exit_code" => 0, "output" => "INSERT 50000", "seconds" => 1.2}}
@@ -602,6 +613,8 @@ defmodule Bree.BuildsTest do
       expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
       expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
 
+      git_found()
+
       expect(Bree.RunnerMock, :exec, fn {_, sandbox}, body ->
         send(test, {:warming, sandbox, Bree.Runner.epoch(), body})
         {:ok, %{"exit_code" => 0}}
@@ -639,6 +652,8 @@ defmodule Bree.BuildsTest do
         {:ok, %{}}
       end)
 
+      git_found()
+
       expect(Bree.RunnerMock, :exec, fn {_, sandbox}, body ->
         send(test, {:warming, sandbox, body})
         {:ok, %{"exit_code" => 0}}
@@ -669,6 +684,8 @@ defmodule Bree.BuildsTest do
         send(test, {:deleted, name})
         {:ok, %{}}
       end)
+
+      git_found()
 
       expect(Bree.RunnerMock, :exec, fn {_, sandbox}, _ ->
         send(test, {:warming, sandbox})
@@ -769,6 +786,7 @@ defmodule Bree.BuildsTest do
     substrate_ok()
     expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
     expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
+    git_found()
     expect(Bree.RunnerMock, :exec, fn _, _ -> {:ok, %{"exit_code" => 0}} end)
     {:ok, first} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
     first = await(first)
@@ -789,6 +807,8 @@ defmodule Bree.BuildsTest do
     substrate_ok()
     expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
     expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
+
+    git_found()
 
     expect(Bree.RunnerMock, :exec, fn _, _ ->
       send(test, {:warming, self()})
@@ -819,6 +839,8 @@ defmodule Bree.BuildsTest do
     expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
     expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
 
+    git_found()
+
     expect(Bree.RunnerMock, :exec, fn _, _ ->
       {:ok, %{"exit_code" => 3, "output" => "ERROR: relation widgets"}}
     end)
@@ -832,6 +854,55 @@ defmodule Bree.BuildsTest do
 
     assert {:error, "the demo environment failed to build: warm exited with 3" <> _} =
              Builds.template(build)
+  end
+
+  test "an image without git fails the build before its warm command runs", ctx do
+    built("img@sha256:3")
+    substrate_ok()
+    expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+    expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
+    git_found(%{"exit_code" => 1, "output" => ""})
+    expect(Bree.SubstrateMock, :delete_actor, fn "bree-acme", "warm-" <> _ -> {:ok, %{}} end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert %Build{status: "failed", error: error} = await(build)
+
+    assert error ==
+             "the environment's image has no git: tasks check out the repository with it; " <>
+               "use a base image that includes git or install it in a step"
+  end
+
+  test "a build with no warm stage still checks its image for git, in a sandbox it then deletes",
+       ctx do
+    runtime = Map.put(@runtime, "warm", nil) |> Map.put("services", %{})
+    built("img@sha256:4", runtime)
+    substrate_ok()
+    test = self()
+    expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+
+    stub(Bree.SubstrateMock, :create_actor, fn "bree-acme", "warm-" <> _ = name, _ ->
+      {:ok, %{name: name}}
+    end)
+
+    git_found(%{"exit_code" => 1, "output" => ""})
+
+    stub(Bree.SubstrateMock, :delete_actor, fn "bree-acme", "warm-" <> _ = name ->
+      send(test, {:deleted, name})
+      {:ok, %{}}
+    end)
+
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+
+    assert %Build{status: "failed", error: "the environment's image has no git" <> _} =
+             await(build)
+
+    assert_received {:deleted, "warm-" <> _}
+
+    built("img@sha256:5", runtime)
+    git_found()
+    stub(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
+    {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
+    assert %Build{status: "ready", warm_tag: nil, warm_sandbox: nil} = await(build)
   end
 
   test "a builder failure fails the build", ctx do
