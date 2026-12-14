@@ -1,5 +1,5 @@
 defmodule Bree.Jobs.RouteEvents do
-  @moduledoc "Routes an organization's new events to its extensions' actors (ADR 0030)."
+  @moduledoc "Routes an organization's new events to its extensions' workflow instances (ADR 0030)."
   use Oban.Worker,
     queue: :extension_routing,
     max_attempts: 20,

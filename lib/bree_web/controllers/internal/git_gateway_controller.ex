@@ -21,7 +21,7 @@ defmodule BreeWeb.Internal.GitGatewayController do
         conn |> put_resp_header("cache-control", "no-store") |> json(grant)
 
       {:error, :unauthorized} ->
-        Errors.send_error(conn, 401, "unauthenticated", "the actor's token didn't verify")
+        Errors.send_error(conn, 401, "unauthenticated", "the sandbox's token didn't verify")
 
       {:error, {:forbidden, message}} ->
         Errors.send_error(conn, 403, "forbidden", message)

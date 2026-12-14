@@ -59,7 +59,7 @@ defmodule Bree.Events.GitHub do
           },
           "external" => external,
           "extension" => origin.extension,
-          "actor_id" => origin.actor_id,
+          "workflow_instance_id" => origin.workflow_instance_id,
           "task_id" => task_of(origin),
           "event_id" => origin.event_id,
           "hops" => origin.hops

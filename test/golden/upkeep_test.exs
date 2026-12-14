@@ -19,9 +19,13 @@ defmodule Bree.Golden.UpkeepTest do
 
     # Nothing happens before the tick.
     upkeep =
-      eventually(fn -> Repo.one(from a in Bree.Extensions.Actor, where: a.type == "upkeep") end)
+      eventually(fn ->
+        Repo.one(from a in Bree.Extensions.WorkflowInstance, where: a.type == "upkeep")
+      end)
 
-    [timer] = Repo.all(from t in Bree.Extensions.Timer, where: t.actor_id == ^upkeep.id)
+    [timer] =
+      Repo.all(from t in Bree.Extensions.Timer, where: t.workflow_instance_id == ^upkeep.id)
+
     assert timer.kind == "schedule"
     assert Date.day_of_week(DateTime.to_date(timer.fire_at)) == 1 and timer.fire_at.hour == 9
     assert Repo.all(Task) == []
@@ -35,7 +39,7 @@ defmodule Bree.Golden.UpkeepTest do
     other_path = if first_path == "acme/api", do: "acme/web", else: "acme/api"
 
     eventually(fn ->
-      actor("repo:" <> other_path) && actor("repo:" <> other_path).state != nil
+      instance("repo:" <> other_path) && instance("repo:" <> other_path).state != nil
     end)
 
     Process.sleep(500)
@@ -57,7 +61,7 @@ defmodule Bree.Golden.UpkeepTest do
 
     eventually(fn ->
       Repo.one(
-        from k in "extension_actor_keys",
+        from k in "extension_workflow_instance_keys",
           where: k.key == ^"pr:#{repo_id}##{number}",
           select: k.key
       )
@@ -76,7 +80,8 @@ defmodule Bree.Golden.UpkeepTest do
     # The next week's tick is already set.
     [next] =
       Repo.all(
-        from t in Bree.Extensions.Timer, where: t.actor_id == ^upkeep.id and t.kind == "schedule"
+        from t in Bree.Extensions.Timer,
+          where: t.workflow_instance_id == ^upkeep.id and t.kind == "schedule"
       )
 
     assert DateTime.diff(next.fire_at, timer.fire_at, :day) == 7

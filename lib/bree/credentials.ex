@@ -1,7 +1,7 @@
 defmodule Bree.Credentials do
   @moduledoc """
-  Resolves a credential for an actor's outbound request, for bree-egress
-  (ADR 0006, 0012, 0025). The URI names the organization; the actor must be a
+  Resolves a credential for a sandbox's outbound request, for bree-egress
+  (ADR 0006, 0012, 0025). The URI names the organization; the sandbox must be a
   live agent of that organization, allowed that secret: a model credential, or
   a secret whose grant gives it to agents working where this one does. Every
   answer is audited against the person the agent acts for.
@@ -10,7 +10,7 @@ defmodule Bree.Credentials do
   alias Bree.{Agents, Audit, Repo, Secrets}
   alias Bree.Agents.Lookup
 
-  @actor ~r|^spiffe://substrate-actor\.local/actor/([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9.-]*)$|
+  @sandbox ~r|^spiffe://substrate-actor\.local/actor/([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9.-]*)$|
   @uri ~r|^ate-secret://bree\.bot/([0-9a-f-]{36})/([a-z0-9][a-z0-9._-]*)$|
 
   @kinds ~w(front task)
@@ -18,9 +18,9 @@ defmodule Bree.Credentials do
   @spec resolve(String.t(), String.t()) ::
           {:ok, binary} | {:error, :invalid | :forbidden | :not_found}
   def resolve(uri, actor_spiffe_id) when is_binary(uri) and is_binary(actor_spiffe_id) do
-    with [_, atespace, actor] <- Regex.run(@actor, actor_spiffe_id) || {:error, :invalid},
+    with [_, atespace, sandbox] <- Regex.run(@sandbox, actor_spiffe_id) || {:error, :invalid},
          [_, org_id, name] <- Regex.run(@uri, uri) || {:error, :invalid} do
-      case Lookup.by_actor(atespace, actor) do
+      case Lookup.by_sandbox(atespace, sandbox) do
         nil -> {:error, :forbidden}
         {agent, org} -> Repo.with_org(org.id, fn -> decide(agent, org, org_id, name) end)
       end

@@ -5,7 +5,7 @@ defmodule Bree.Extensions.AgentRuns do
   read-only clone of a repository at a commit when asked, gets its
   instructions and context as its first message, and answers once by
   calling `respond` with JSON matching the run's schema. The answer, or the
-  run's failure, comes back to the actor that asked as an `agent_run`
+  run's failure, comes back to the workflow instance that asked as an `agent_run`
   delivery. A run counts against its extension's budget.
   """
 
@@ -166,7 +166,7 @@ defmodule Bree.Extensions.AgentRuns do
 
     Bree.Activity.publish(ctx.org_id, "extension.agent_run", %{
       extension: ctx.extension.name,
-      actor: ctx.actor.key,
+      workflow_instance_key: ctx.instance.key,
       name: name,
       run_id: id,
       agent_id: agent.id
@@ -189,7 +189,7 @@ defmodule Bree.Extensions.AgentRuns do
         id: Ecto.UUID.dump!(id),
         org_id: Ecto.UUID.dump!(ctx.org_id),
         extension_id: Ecto.UUID.dump!(ctx.extension.id),
-        actor_id: Ecto.UUID.dump!(ctx.actor.id),
+        workflow_instance_id: Ecto.UUID.dump!(ctx.instance.id),
         name: name,
         agent_id: Ecto.UUID.dump!(agent.id),
         status: "running",
@@ -219,7 +219,7 @@ defmodule Bree.Extensions.AgentRuns do
     Audit.record!(ctx.org_id, "extension.agent_run",
       principal_id: ctx.principal.id,
       agent_id: agent.id,
-      subject: ctx.actor,
+      subject: ctx.instance,
       data: %{extension: ctx.extension.name, name: name, run_id: id}
     )
 
@@ -240,13 +240,13 @@ defmodule Bree.Extensions.AgentRuns do
       Jason.encode!(args["answer_schema"], pretty: true) <> "\n```"
   end
 
-  # Earlier runs of the same name for the same actor stop; their answers would be stale.
+  # Earlier runs of the same name for the same workflow instance stop; their answers would be stale.
   defp supersede(ctx, name) do
     for {id, agent_id} <-
           Repo.all(
             from r in "extension_agent_runs",
               where:
-                r.actor_id == type(^ctx.actor.id, :binary_id) and r.name == ^name and
+                r.workflow_instance_id == type(^ctx.instance.id, :binary_id) and r.name == ^name and
                   r.status == "running",
               select: {type(r.id, :binary_id), type(r.agent_id, :binary_id)}
           ) do
@@ -264,7 +264,7 @@ defmodule Bree.Extensions.AgentRuns do
           id: type(r.id, :binary_id),
           org_id: type(r.org_id, :binary_id),
           extension_id: type(r.extension_id, :binary_id),
-          actor_id: type(r.actor_id, :binary_id),
+          workflow_instance_id: type(r.workflow_instance_id, :binary_id),
           name: r.name,
           status: r.status,
           request: r.request
@@ -272,7 +272,7 @@ defmodule Bree.Extensions.AgentRuns do
     )
   end
 
-  @doc "Records a run's answer and delivers it to the actor that asked. Once."
+  @doc "Records a run's answer and delivers it to the workflow instance that asked. Once."
   def answer(%Agent{} = agent, answer) do
     with %{} = run <- for_agent(agent.id) || {:error, "this agent isn't answering a run"},
          :ok <-
@@ -289,7 +289,7 @@ defmodule Bree.Extensions.AgentRuns do
             "answer" => answer
           })
 
-          Deliveries.wake_id(run.org_id, run.actor_id)
+          Deliveries.wake_id(run.org_id, run.workflow_instance_id)
         end
 
         {:ok, :ok}
@@ -318,7 +318,7 @@ defmodule Bree.Extensions.AgentRuns do
 
   def run_ended(_agent, _run), do: :ok
 
-  @doc "A run that can't go on: the actor hears why."
+  @doc "A run that can't go on: the workflow instance hears why."
   def fail(run, reason) do
     Repo.with_org(run.org_id, fn ->
       Repo.transact(fn ->
@@ -329,7 +329,7 @@ defmodule Bree.Extensions.AgentRuns do
             "error" => reason
           })
 
-          Deliveries.wake_id(run.org_id, run.actor_id)
+          Deliveries.wake_id(run.org_id, run.workflow_instance_id)
         end
 
         {:ok, :ok}
@@ -343,7 +343,7 @@ defmodule Bree.Extensions.AgentRuns do
 
   @doc """
   Fails runs that can't answer any more: their agent failed to set up, or
-  they've run longer than two hours. Their actors hear why.
+  they've run longer than two hours. Their workflow instances hear why.
   """
   def reap do
     cutoff = DateTime.add(DateTime.utc_now(), -@stale_after_s, :second)
@@ -358,7 +358,7 @@ defmodule Bree.Extensions.AgentRuns do
             id: type(r.id, :binary_id),
             org_id: type(r.org_id, :binary_id),
             extension_id: type(r.extension_id, :binary_id),
-            actor_id: type(r.actor_id, :binary_id),
+            workflow_instance_id: type(r.workflow_instance_id, :binary_id),
             name: r.name,
             agent_failed: a.status == "failed",
             error: a.last_error
@@ -390,7 +390,7 @@ defmodule Bree.Extensions.AgentRuns do
 
   defp deliver(run, type, payload) do
     Router.insert_delivery(
-      %{id: run.actor_id, org_id: run.org_id, extension_id: run.extension_id},
+      %{id: run.workflow_instance_id, org_id: run.org_id, extension_id: run.extension_id},
       %{
         kind: "agent_run",
         dedupe: "run:#{run.id}",

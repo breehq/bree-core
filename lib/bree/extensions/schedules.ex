@@ -1,7 +1,7 @@
 defmodule Bree.Extensions.Schedules do
   @moduledoc """
   Extensions' schedules (ADR 0030). Each schedule's next tick is a timer on
-  the actor it names. A tick is delivered as an event with source `schedule`,
+  the workflow instance it names. A tick is delivered as an event with source `schedule`,
   once, at the tick's time; ticks missed while nothing ran are delivered as
   one, and the next is computed from now.
   """
@@ -22,18 +22,18 @@ defmodule Bree.Extensions.Schedules do
     )
 
     for s <- schedules do
-      actor =
-        Router.actor_for(ext.id, s["actor_type"], s["key"]) ||
-          Router.create_actor(ext, s["actor_type"], s["key"])
+      instance =
+        Router.instance_for(ext.id, s["workflow_instance_type"], s["key"]) ||
+          Router.create_instance(ext, s["workflow_instance_type"], s["key"])
 
-      Deliveries.put_timer(actor, "schedule", s["id"], next_at(s, now), now)
+      Deliveries.put_timer(instance, "schedule", s["id"], next_at(s, now), now)
     end
 
     :ok
   end
 
   @doc """
-  Delivers a tick to the schedule's live actor, starting one when the last
+  Delivers a tick to the schedule's live workflow instance, starting one when the last
   is done, and sets the next tick on it. Called with the timer already
   deleted, in its transaction.
   """
@@ -44,11 +44,11 @@ defmodule Bree.Extensions.Schedules do
          %{} = s <- Enum.find(manifest["schedules"] || [], &(&1["id"] == timer.name)) do
       at = DateTime.to_iso8601(timer.fire_at)
 
-      actor =
-        Router.actor_for(ext.id, s["actor_type"], s["key"]) ||
-          Router.create_actor(ext, s["actor_type"], s["key"])
+      instance =
+        Router.instance_for(ext.id, s["workflow_instance_type"], s["key"]) ||
+          Router.create_instance(ext, s["workflow_instance_type"], s["key"])
 
-      Router.insert_delivery(actor, %{
+      Router.insert_delivery(instance, %{
         kind: "schedule",
         dedupe: "schedule:#{timer.name}:#{at}",
         subscription: "schedule:" <> timer.name,
@@ -60,9 +60,9 @@ defmodule Bree.Extensions.Schedules do
         }
       })
 
-      Deliveries.wake(actor)
+      Deliveries.wake(instance)
       now = Bree.Clock.now()
-      Deliveries.put_timer(actor, "schedule", s["id"], next_at(s, now), now)
+      Deliveries.put_timer(instance, "schedule", s["id"], next_at(s, now), now)
     end
 
     :ok

@@ -185,13 +185,13 @@ defmodule Bree.TaskExpiryTest do
     assert audit.subject_id == task.id
     assert audit.data["reason"] == "pull_request_closed"
 
-    actor = agent.actor_name
-    assert_receive {:deleted, ^actor}, 2_000
+    sandbox = agent.sandbox_name
+    assert_receive {:deleted, ^sandbox}, 2_000
     wait_until(fn -> Repo.reload(agent).status == "deleted" end)
     [deleted] = audits("agent.sandbox_deleted")
     assert deleted.principal_id == ctx.bree.id
     assert deleted.agent_id == agent.id
-    assert deleted.data["actors"] == [actor]
+    assert deleted.data["sandboxes"] == [sandbox]
 
     assert [%{"status" => "idle"}, %{"status" => "expired", "reason" => "pull_request_closed"}] =
              ended_events(task)
@@ -389,8 +389,8 @@ defmodule Bree.TaskExpiryTest do
     )
 
     :ok = Expiry.sweep()
-    actor = agent.actor_name
-    assert_receive {:deleted, ^actor}, 2_000
+    sandbox = agent.sandbox_name
+    assert_receive {:deleted, ^sandbox}, 2_000
     wait_until(fn -> Repo.reload(agent).status == "deleted" end)
 
     # A message that reaches the deleted agent anyway fails with why.
@@ -407,8 +407,8 @@ defmodule Bree.TaskExpiryTest do
     # Cancelling asked its coordinator to stop the work; it's busy until it stops again.
     wait_until(fn -> Server.whereis(task.agent_id) == nil end)
     :ok = Expiry.sweep()
-    actor = agent.actor_name
-    assert_receive {:deleted, ^actor}, 2_000
+    sandbox = agent.sandbox_name
+    assert_receive {:deleted, ^sandbox}, 2_000
     wait_until(fn -> Repo.reload(agent).status == "deleted" end)
     assert [%{data: %{"reason" => "task cancelled"}}] = audits("agent.sandbox_deleted")
     assert Repo.reload(task).status == "cancelled"

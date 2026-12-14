@@ -498,13 +498,13 @@ defmodule Bree.Builds do
   end
 
   @doc false
-  # Forgets the build's warm sandbox, if it's still `actor`. The caller deletes
+  # Forgets the build's warm sandbox, if it's still `sandbox`. The caller deletes
   # the sandbox only after this: a run that has lost its build can't write, so
   # it never deletes a sandbox its successor took on.
-  def forget_warm_actor(%Build{id: id, org_id: org_id}, actor) do
+  def forget_warm_sandbox(%Build{id: id, org_id: org_id}, sandbox) do
     Repo.with_org(org_id, fn ->
-      Repo.update_all(from(b in Build, where: b.id == ^id and b.warm_actor == ^actor),
-        set: [warm_actor: nil]
+      Repo.update_all(from(b in Build, where: b.id == ^id and b.warm_sandbox == ^sandbox),
+        set: [warm_sandbox: nil]
       )
     end)
 

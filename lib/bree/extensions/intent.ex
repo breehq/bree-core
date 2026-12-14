@@ -12,7 +12,7 @@ defmodule Bree.Extensions.Intent do
   schema "extension_intents" do
     field :org_id, :binary_id
     field :extension_id, :binary_id
-    field :actor_id, :binary_id
+    field :workflow_instance_id, :binary_id
     field :button, :string
     field :action, :string
     field :arguments, :map, default: %{}

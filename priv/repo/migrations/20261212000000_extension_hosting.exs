@@ -5,7 +5,7 @@ defmodule Bree.Repo.Migrations.ExtensionHosting do
 
   # ADR 0030: an organization's extensions repository, built by Bree and
   # deployed on merges to its default branch; each version Bree built runs in
-  # a worker sandbox of its own.
+  # a worker of its own, in its own sandbox.
 
   def up do
     create table(:extension_hosts, primary_key: false) do

@@ -20,9 +20,9 @@ defmodule Bree.Workspaces do
   The sandbox an agent runs in. The caller's requests to it carry the epoch of
   the agent's owner, which its runner asks of everyone once it has seen one.
   """
-  def target(%{id: agent_id, actor_name: actor, org_id: org_id}) do
+  def target(%{id: agent_id, sandbox_name: sandbox, org_id: org_id}) do
     Runner.put_epoch(Bree.Claims.epoch("agent", agent_id))
-    {Repo.get!(Organization, org_id).atespace, actor}
+    {Repo.get!(Organization, org_id).atespace, sandbox}
   end
 
   @doc "What the workspace's `.bree/environments/` holds: `%{name => text}`."
@@ -179,24 +179,24 @@ defmodule Bree.Workspaces do
 
   @doc """
   Moves the agent into a new sandbox of its pending move's build. Called for
-  its server when a run ends. Returns the new actor once the new sandbox has
+  its server when a run ends. Returns the new sandbox once it has
   resumed the session, or why it couldn't. The sandbox it's making is the
-  agent's `next_actor` until its server settles the move, and every step can
+  agent's `next_sandbox` until its server settles the move, and every step can
   be made again, so a move that was interrupted is made from the start.
   """
   def move(agent, org, %{"build_id" => build_id, "carry" => carry}, session) do
     task = Repo.get_by!(Task, agent_id: agent.id)
-    old = {org.atespace, agent.actor_name}
+    old = {org.atespace, agent.sandbox_name}
     # A move begun before goes on into the sandbox it made.
-    actor = agent.next_actor || Agents.actor_name("task", Runner.epoch())
-    new = {org.atespace, actor}
-    Agents.update_agent!(agent, next_actor: actor)
+    sandbox = agent.next_sandbox || Agents.sandbox_name("task", Runner.epoch())
+    new = {org.atespace, sandbox}
+    Agents.update_agent!(agent, next_sandbox: sandbox)
 
     result =
       with {:ok, build, source} <- ready_build(task, build_id),
            {:ok, rules, config} <- session.(build),
-           :ok <- create_actor(org.atespace, actor, source),
-           {:ok, _} <- substrate(Substrate.put_egress_policy(org.atespace, actor, rules)),
+           :ok <- create_sandbox(org.atespace, sandbox, source),
+           {:ok, _} <- substrate(Substrate.put_egress_policy(org.atespace, sandbox, rules)),
            {:ok, repository} <- copy_repository(old, new, carry),
            :ok <- clean(new, carry, build),
            {:ok, _} <-
@@ -208,10 +208,10 @@ defmodule Bree.Workspaces do
            true <-
              info["acp_session_id"] == agent.acp_session_id ||
                {:error, "the new sandbox opened another session"} do
-        {:ok, build, actor, services(build), repository}
+        {:ok, build, sandbox, services(build), repository}
       end
 
-    with {:error, _} <- result, do: Substrate.delete_actor(org.atespace, actor)
+    with {:error, _} <- result, do: Substrate.delete_actor(org.atespace, sandbox)
     result
   end
 
@@ -268,10 +268,10 @@ defmodule Bree.Workspaces do
     """
   end
 
-  defp create_actor(atespace, name, {template, tag}),
+  defp create_sandbox(atespace, name, {template, tag}),
     do: created(Substrate.fork_actor(atespace, name, template, tag))
 
-  defp create_actor(atespace, name, template),
+  defp create_sandbox(atespace, name, template),
     do: created(Substrate.create_actor(atespace, name, template))
 
   defp created({:ok, _}), do: :ok

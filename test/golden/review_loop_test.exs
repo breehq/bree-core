@@ -27,7 +27,7 @@ defmodule Bree.Golden.ReviewLoopTest do
 
     # Every delivery and tool call reached the worker through its sandbox's runner.
     worker = Repo.get_by!(Bree.Extensions.HostedWorker, version_id: version.id)
-    proxied = Bree.FakeRunner.proxied({ctx.org.atespace, worker.actor_name})
+    proxied = Bree.FakeRunner.proxied({ctx.org.atespace, worker.sandbox_name})
     assert Enum.count(proxied, &match?({:post, 8080, "/review-loop/handle"}, &1)) >= 5
     assert {:post, 8080, "/review-loop/tool"} in proxied
   end
@@ -35,10 +35,10 @@ defmodule Bree.Golden.ReviewLoopTest do
   defp review_loop(ctx) do
     Bree.FakeRunner.hold_all()
 
-    # A member opens a pull request: an actor starts and asks a reviewer.
+    # A member opens a pull request: a workflow instance starts and asks a reviewer.
     FakeGitHub.open_pull(42)
     github(ctx, "pull_request", FakeGitHub.pull_event("opened", 42))
-    eventually(fn -> actor("pr:555#42") end)
+    eventually(fn -> instance("pr:555#42") end)
     [review1] = eventually(fn -> match?([_], run_agents()) && run_agents() end)
     [prompt] = eventually(fn -> prompts(ctx, review1) |> then(&(&1 != [] && &1)) end)
     assert prompt =~ "review-loop extension"
@@ -101,9 +101,9 @@ defmodule Bree.Golden.ReviewLoopTest do
       })
     )
 
-    # The task's work ends; the actor waits for CI on the new head.
+    # The task's work ends; the workflow instance waits for CI on the new head.
     {:ok, _} = Bree.Tasks.message(Repo.reload(task), ctx.ada, "That's all, thanks.", "human")
-    eventually(fn -> actor("pr:555#42").state["phase"] == "awaiting_ci" end)
+    eventually(fn -> instance("pr:555#42").state["phase"] == "awaiting_ci" end)
 
     github(ctx, "check_suite", FakeGitHub.check_suite(42, "success"))
     [_, review2] = eventually(fn -> match?([_, _], run_agents()) && run_agents() end)
@@ -119,8 +119,8 @@ defmodule Bree.Golden.ReviewLoopTest do
       eventually(fn -> match?([_, _], FakeGitHub.reviews(42)) && FakeGitHub.reviews(42) end)
 
     assert r2["event"] == "COMMENT"
-    eventually(fn -> actor("pr:555#42").state["phase"] == "green" end)
-    assert actor("pr:555#42").state["round"] == 2
+    eventually(fn -> instance("pr:555#42").state["phase"] == "green" end)
+    assert instance("pr:555#42").state["round"] == 2
 
     # Two quiet days later, the author hears in Slack that it's ready to merge.
     advance(ctx, 2 * 86_400_000 + 60_000)
@@ -132,13 +132,13 @@ defmodule Bree.Golden.ReviewLoopTest do
 
     assert dm["text"] =~ "approved and green"
 
-    # Merged: the actor is done.
+    # Merged: the workflow instance is done.
     FakeGitHub.update_pull(42, &Map.merge(&1, %{"merged" => true, "state" => "closed"}))
     github(ctx, "pull_request", FakeGitHub.pull_event("closed", 42))
-    eventually(fn -> actor("pr:555#42") == nil end)
+    eventually(fn -> instance("pr:555#42") == nil end)
 
     # Nothing failed, and the work happened on both nodes.
-    assert Repo.all(from a in Bree.Extensions.Actor, where: a.status == "parked") == []
+    assert Repo.all(from a in Bree.Extensions.WorkflowInstance, where: a.status == "parked") == []
 
     nodes =
       Repo.all(
@@ -156,7 +156,7 @@ defmodule Bree.Golden.ReviewLoopTest do
     FakeGitHub.open_pull(7)
     github(ctx, "pull_request", FakeGitHub.pull_event("opened", 7))
 
-    # The reviewer finished without answering: the actor is told, and asks a person.
+    # The reviewer finished without answering: the workflow instance is told, and asks a person.
     {text, [{"Take a look", action_id, "take-a-look"}]} =
       eventually(fn ->
         Enum.find(slack_buttons("C0123456789"), fn {_t, buttons} -> buttons != [] end)

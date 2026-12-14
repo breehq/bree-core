@@ -602,8 +602,8 @@ defmodule Bree.BuildsTest do
       expect(Bree.SubstrateMock, :create_actor_template, fn _, _, _ -> {:ok, :ok} end)
       expect(Bree.RunnerMock, :start_services, fn _, _ -> {:ok, %{}} end)
 
-      expect(Bree.RunnerMock, :exec, fn {_, actor}, body ->
-        send(test, {:warming, actor, Bree.Runner.epoch(), body})
+      expect(Bree.RunnerMock, :exec, fn {_, sandbox}, body ->
+        send(test, {:warming, sandbox, Bree.Runner.epoch(), body})
         {:ok, %{"exit_code" => 0}}
       end)
 
@@ -613,11 +613,11 @@ defmodule Bree.BuildsTest do
       end)
 
       {:ok, build} = Builds.start(ctx.owner, "acme/api", nil, "demo", follow: true)
-      assert %Build{status: "ready", warm_actor: nil} = await(build)
-      assert_received {:warming, actor, epoch, body}
-      assert actor =~ ~r/^warm-[0-9a-f]{12}-#{epoch}$/
+      assert %Build{status: "ready", warm_sandbox: nil} = await(build)
+      assert_received {:warming, sandbox, epoch, body}
+      assert sandbox =~ ~r/^warm-[0-9a-f]{12}-#{epoch}$/
       refute Map.has_key?(body, :id)
-      assert_received {:deleted, ^actor}
+      assert_received {:deleted, ^sandbox}
     end
 
     test "a resumed build carries on in its warm sandbox when the runner keeps keyed execs",
@@ -639,12 +639,12 @@ defmodule Bree.BuildsTest do
         {:ok, %{}}
       end)
 
-      expect(Bree.RunnerMock, :exec, fn {_, actor}, body ->
-        send(test, {:warming, actor, body})
+      expect(Bree.RunnerMock, :exec, fn {_, sandbox}, body ->
+        send(test, {:warming, sandbox, body})
         {:ok, %{"exit_code" => 0}}
       end)
 
-      build = running(ctx, status: "warming", warm_actor: "warm-000000000000-7")
+      build = running(ctx, status: "warming", warm_sandbox: "warm-000000000000-7")
       Builds.subscribe(build.id)
       :ok = Builds.sweep(0)
       assert %Build{status: "ready"} = await(build)
@@ -670,18 +670,18 @@ defmodule Bree.BuildsTest do
         {:ok, %{}}
       end)
 
-      expect(Bree.RunnerMock, :exec, fn {_, actor}, _ ->
-        send(test, {:warming, actor})
+      expect(Bree.RunnerMock, :exec, fn {_, sandbox}, _ ->
+        send(test, {:warming, sandbox})
         {:ok, %{"exit_code" => 0}}
       end)
 
-      build = running(ctx, status: "warming", warm_actor: "warm-000000000000-7")
+      build = running(ctx, status: "warming", warm_sandbox: "warm-000000000000-7")
       Builds.subscribe(build.id)
       :ok = Builds.sweep(0)
       assert %Build{status: "ready"} = await(build)
       assert_received {:deleted, "warm-000000000000-7"}
-      assert_received {:warming, actor}
-      refute actor == "warm-000000000000-7"
+      assert_received {:warming, sandbox}
+      refute sandbox == "warm-000000000000-7"
     end
   end
 

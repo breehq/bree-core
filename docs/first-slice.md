@@ -5,11 +5,11 @@ Goal: a person talks to a **front agent** through the core's API. The front agen
 ## Pieces
 
 1. **App.** Phoenix, API only (`Bree` / `BreeWeb`). Postgres. UUIDv7 keys, `org_id` on every tenant table, enforced by Postgres ([ADR 0009](https://github.com/breehq/bree/blob/main/docs/decisions/0009-organizations-are-tenants.md)): composite foreign keys, and forced row-level security keyed to the scope each `Bree.Repo` call declares.
-2. **Domain.** Organizations, principals, conversations, messages, agents (`front` or `task`, one actor each), tasks, runs, agent events, audit events.
-3. **Substrate client.** `ateapi` over gRPC, stubs generated from the pinned proto. Creates, suspends and deletes actors, and writes each actor's egress policy.
+2. **Domain.** Organizations, principals, conversations, messages, agents (`front` or `task`, one sandbox each), tasks, runs, agent events, audit events.
+3. **Substrate client.** `ateapi` over gRPC, stubs generated from the pinned proto. Creates, suspends and deletes sandboxes (Substrate's actors), and writes each sandbox's egress policy.
 4. **Runner client.** HTTP to each runner through Substrate's router, with mTLS and the `ate-target-actor` header. Mints the short-lived EdDSA tokens the runner checks. A follower per agent long-polls the runner's log (`/v1/log`), stores each entry and broadcasts it.
-5. **Agent coordinator.** One process per agent: sends each message as it arrives, steering work in progress (ACP v2), tracks runs from the agent's state, stops work on request, suspends the actor after a grace period. Every message carries its principal (ADR 0020).
-6. **Tool gateway (MCP).** Served by the core at `/mcp`. Callers authenticate with the actor JWT that Substrate's egress gateway injects; the core verifies it against Substrate's key set and maps the actor to its agent. Front-agent tools: `list_repositories`, `list_tasks`, `start_task`, `message_task`, `task_status`, `task_events`, `stop_task`, `cancel_task`; task agents get `open_pull_request`. Each call is checked and audited.
+5. **Agent coordinator.** One process per agent: sends each message as it arrives, steering work in progress (ACP v2), tracks runs from the agent's state, stops work on request, suspends the sandbox after a grace period. Every message carries its principal (ADR 0020).
+6. **Tool gateway (MCP).** Served by the core at `/mcp`. Callers authenticate with the actor JWT that Substrate's egress gateway injects; the core verifies it against Substrate's key set and maps the sandbox to its agent. Front-agent tools: `list_repositories`, `list_tasks`, `start_task`, `message_task`, `task_status`, `task_events`, `stop_task`, `cancel_task`; task agents get `open_pull_request`. Each call is checked and audited.
 7. **Relay.** When a task's run ends, the core tells each conversation with a message in it, or the task's origin conversation, attributed to who sent it.
 8. **API and CLI.** Conversations, messages, tasks and their event streams under `/api/v0`, used by the `bree` CLI (`bree-cli`) with a signed-in user's token.
 
@@ -53,5 +53,5 @@ Open:
 - **Harness permissions never reach the core.** Claude Code starts in its `auto` mode and approves its own tool use, so `Bree.Policy.permission/2` isn't consulted. Front agents run without built-in tools (`builtin_tools: false`), which is enforced. For task agents, decide whether the core should see these requests (a fixed permission mode) or the sandbox and gateways are enough.
 - **Codex** can't run without built-in tools yet, so it can't be a front agent.
 - **The router's Ed25519 gap** (see Dev topology) needs an upstream fix or a sidecar before production.
-- **No lifecycle for old conversations and tasks:** their actors are never deleted.
+- **No lifecycle for old conversations and tasks:** their sandboxes are never deleted.
 - **No retention** for the runner's event log or the core's copy of it.

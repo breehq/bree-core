@@ -421,7 +421,9 @@ defmodule Bree.GoldenCase do
   @doc "Calls an MCP tool as `agent`, through the proxy, as its sandbox would. Returns `{:ok, text}` or `{:error, text}`."
   def as_agent(ctx, agent, tool, args) do
     token =
-      Bree.ActorJWT.sign(Bree.ActorJWT.claims(ctx.org.atespace, Repo.reload(agent).actor_name))
+      Bree.SandboxJWT.sign(
+        Bree.SandboxJWT.claims(ctx.org.atespace, Repo.reload(agent).sandbox_name)
+      )
 
     resp =
       Req.post!(ctx.proxy <> "/mcp",
@@ -449,7 +451,9 @@ defmodule Bree.GoldenCase do
   @doc "The names of the tools `agent` is offered."
   def tools(ctx, agent) do
     token =
-      Bree.ActorJWT.sign(Bree.ActorJWT.claims(ctx.org.atespace, Repo.reload(agent).actor_name))
+      Bree.SandboxJWT.sign(
+        Bree.SandboxJWT.claims(ctx.org.atespace, Repo.reload(agent).sandbox_name)
+      )
 
     Req.post!(ctx.proxy <> "/mcp",
       json: %{jsonrpc: "2.0", id: 1, method: "tools/list", params: %{}},
@@ -472,7 +476,7 @@ defmodule Bree.GoldenCase do
 
   @doc "The prompts an agent got from the fake runner."
   def prompts(ctx, agent),
-    do: Bree.FakeRunner.prompts({ctx.org.atespace, Repo.reload(agent).actor_name})
+    do: Bree.FakeRunner.prompts({ctx.org.atespace, Repo.reload(agent).sandbox_name})
 
   @doc "Waits until `fun` returns truthy, and returns that."
   def eventually(fun, tries \\ 600) do
@@ -503,8 +507,8 @@ defmodule Bree.GoldenCase do
         &"  #{&1.seq} #{&1.source}/#{&1.type}.#{&1.action} #{inspect(&1.causation["principal"])}"
       )
 
-    actors =
-      Repo.system(fn -> Repo.all(Bree.Extensions.Actor) end)
+    instances =
+      Repo.system(fn -> Repo.all(Bree.Extensions.WorkflowInstance) end)
       |> Enum.map(&"  #{&1.type} #{&1.key} #{&1.status} #{inspect(&1.state)} #{&1.parked_reason}")
 
     jobs =
@@ -517,12 +521,15 @@ defmodule Bree.GoldenCase do
         )
       end)
 
-    "events:\n#{Enum.join(events, "\n")}\nactors:\n#{Enum.join(actors, "\n")}\ndeliveries:\n#{Enum.join(deliveries, "\n")}\nfailing jobs: #{inspect(jobs, limit: 5, printable_limit: 2000)}"
+    "events:\n#{Enum.join(events, "\n")}\nworkflow instances:\n#{Enum.join(instances, "\n")}\ndeliveries:\n#{Enum.join(deliveries, "\n")}\nfailing jobs: #{inspect(jobs, limit: 5, printable_limit: 2000)}"
   end
 
-  @doc "An extension's actor by key."
-  def actor(key),
-    do: Repo.one(from(a in Bree.Extensions.Actor, where: a.key == ^key and a.status != "done"))
+  @doc "An extension's workflow instance by key."
+  def instance(key),
+    do:
+      Repo.one(
+        from(a in Bree.Extensions.WorkflowInstance, where: a.key == ^key and a.status != "done")
+      )
 
   @doc "Slack posts (`chat.postMessage`) so far, with their text."
   def slack_posts, do: Bree.TestSlack.calls("chat.postMessage")

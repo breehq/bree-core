@@ -5,8 +5,8 @@ defmodule Bree.Extensions.SlackRouting do
     * A channel an owner granted an extension to **route**: every message in
       it is an event for that extension, and Bree's default front agent
       stays out, unless the extension hands a thread back (`slack.handoff`).
-    * A thread an extension's actor **owns** (it posted with `own_thread`):
-      every reply in it goes to that actor the same way.
+    * A thread an extension's workflow instance **owns** (it posted with `own_thread`):
+      every reply in it goes to that workflow instance the same way.
     * A channel an extension may **listen** to: every message is an event
       for it too, and Bree answers mentions as usual.
 

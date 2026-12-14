@@ -1,6 +1,6 @@
 defmodule Bree.Extensions.Router do
   @moduledoc """
-  Routes an organization's events to its extensions' actors (ADR 0030), in
+  Routes an organization's events to its extensions' workflow instances (ADR 0030), in
   `seq` order. One router runs per organization at a time: each batch takes a
   transaction-scoped advisory lock, reads past the stream's routed cursor,
   writes deliveries, consumes waits and moves the cursor, all in one
@@ -15,7 +15,7 @@ defmodule Bree.Extensions.Router do
   alias Bree.Events.Event
 
   alias Bree.Extensions.{
-    Actor,
+    WorkflowInstance,
     Conditions,
     Deliveries,
     Delivery,
@@ -129,9 +129,9 @@ defmodule Bree.Extensions.Router do
     if action?(sub.actions, event.action) and connector?(sub.connector, ext, event) and
          visible?(perms, event, ext) and Conditions.met?(sub.where, map, ext.name) do
       for key <- Conditions.keys(sub.key, map),
-          actor = target(ext, sub, key, event),
-          actor != nil do
-        insert_delivery(actor, %{
+          instance = target(ext, sub, key, event),
+          instance != nil do
+        insert_delivery(instance, %{
           kind: "event",
           dedupe: "event:#{event.id}:#{sub.subscription}",
           event_id: event.id,
@@ -139,7 +139,7 @@ defmodule Bree.Extensions.Router do
           subscription: sub.subscription
         })
 
-        actor.id
+        instance.id
       end
     else
       []
@@ -176,27 +176,27 @@ defmodule Bree.Extensions.Router do
     end
   end
 
-  # The actor the key names, or a new one for a starter the event may start.
+  # The workflow instance the key names, or a new one for a starter the event may start.
   defp target(ext, sub, key, event) do
-    case actor_for(ext.id, sub.actor_type, key) do
-      %Actor{} = actor ->
-        actor
+    case instance_for(ext.id, sub.workflow_instance_type, key) do
+      %WorkflowInstance{} = instance ->
+        instance
 
       nil ->
         if sub.start and starter_allowed?(sub, event),
-          do: create_actor(ext, sub.actor_type, key),
+          do: create_instance(ext, sub.workflow_instance_type, key),
           else: nil
     end
   end
 
-  @doc "The live actor holding `key` for the extension and actor type."
-  def actor_for(extension_id, type, key) do
+  @doc "The live workflow instance holding `key` for the extension and workflow instance type."
+  def instance_for(extension_id, type, key) do
     Repo.one(
-      from k in "extension_actor_keys",
-        join: a in Actor,
-        on: a.id == k.actor_id,
+      from k in "extension_workflow_instance_keys",
+        join: a in WorkflowInstance,
+        on: a.id == k.workflow_instance_id,
         where:
-          k.extension_id == type(^extension_id, :binary_id) and k.actor_type == ^type and
+          k.extension_id == type(^extension_id, :binary_id) and k.workflow_instance_type == ^type and
             k.key == ^key and a.status != "done",
         select: a
     )
@@ -213,12 +213,12 @@ defmodule Bree.Extensions.Router do
   end
 
   @doc """
-  Creates an actor holding `key`, not yet accepted by its first handler. When
-  another transaction claimed the key first, its actor is returned instead.
+  Creates a workflow instance holding `key`, not yet accepted by its first handler. When
+  another transaction claimed the key first, its workflow instance is returned instead.
   """
-  def create_actor(%Extension{} = ext, type, key) do
-    actor =
-      Repo.insert!(%Actor{
+  def create_instance(%Extension{} = ext, type, key) do
+    instance =
+      Repo.insert!(%WorkflowInstance{
         org_id: ext.org_id,
         extension_id: ext.id,
         type: type,
@@ -229,24 +229,24 @@ defmodule Bree.Extensions.Router do
 
     {n, _} =
       Repo.insert_all(
-        "extension_actor_keys",
+        "extension_workflow_instance_keys",
         [
           %{
             org_id: Ecto.UUID.dump!(ext.org_id),
             extension_id: Ecto.UUID.dump!(ext.id),
-            actor_type: type,
+            workflow_instance_type: type,
             key: key,
-            actor_id: Ecto.UUID.dump!(actor.id)
+            workflow_instance_id: Ecto.UUID.dump!(instance.id)
           }
         ],
         on_conflict: :nothing
       )
 
     if n == 1 do
-      actor
+      instance
     else
-      Repo.delete!(actor)
-      actor_for(ext.id, type, key)
+      Repo.delete!(instance)
+      instance_for(ext.id, type, key)
     end
   end
 
@@ -297,8 +297,8 @@ defmodule Bree.Extensions.Router do
   end
 
   @doc """
-  Consumes a wait for the event: the wait and its deadline go, and the actor
-  gets a delivery. Returns the actor's id in a list, or `[]` when another
+  Consumes a wait for the event: the wait and its deadline go, and the workflow instance
+  gets a delivery. Returns the workflow instance's id in a list, or `[]` when another
   transaction consumed or expired the wait first.
   """
   def consume_wait(%Wait{} = wait, %Event{} = event) do
@@ -307,11 +307,13 @@ defmodule Bree.Extensions.Router do
     if n == 1 do
       Repo.delete_all(
         from t in Bree.Extensions.Timer,
-          where: t.actor_id == ^wait.actor_id and t.kind == "deadline" and t.name == ^wait.name
+          where:
+            t.workflow_instance_id == ^wait.workflow_instance_id and t.kind == "deadline" and
+              t.name == ^wait.name
       )
 
       insert_delivery(
-        %{id: wait.actor_id, org_id: wait.org_id, extension_id: wait.extension_id},
+        %{id: wait.workflow_instance_id, org_id: wait.org_id, extension_id: wait.extension_id},
         %{
           kind: "wait",
           dedupe: "wait:#{wait.id}",
@@ -321,7 +323,7 @@ defmodule Bree.Extensions.Router do
         }
       )
 
-      [wait.actor_id]
+      [wait.workflow_instance_id]
     else
       []
     end
@@ -333,30 +335,32 @@ defmodule Bree.Extensions.Router do
 
   @parked_queue 1000
 
-  @doc "Inserts a pending delivery for an actor, once per `dedupe`. A parked actor's queue is bounded."
-  def insert_delivery(%Actor{status: "parked"} = actor, attrs) do
+  @doc "Inserts a pending delivery for a workflow instance, once per `dedupe`. A parked workflow instance's queue is bounded."
+  def insert_delivery(%WorkflowInstance{status: "parked"} = instance, attrs) do
     queued =
       Repo.aggregate(
-        from(d in Delivery, where: d.actor_id == ^actor.id and d.status == "pending"),
+        from(d in Delivery,
+          where: d.workflow_instance_id == ^instance.id and d.status == "pending"
+        ),
         :count
       )
 
     if queued >= @parked_queue do
       Logger.error(
-        "extension actor is parked with #{queued} deliveries waiting; this one is dropped",
-        org_id: actor.org_id,
-        actor: actor.id
+        "extension workflow instance is parked with #{queued} deliveries waiting; this one is dropped",
+        org_id: instance.org_id,
+        workflow_instance: instance.id
       )
 
       :ok
     else
-      insert(actor, attrs)
+      insert(instance, attrs)
     end
   end
 
-  def insert_delivery(actor, attrs), do: insert(actor, attrs)
+  def insert_delivery(instance, attrs), do: insert(instance, attrs)
 
-  defp insert(actor, attrs) do
+  defp insert(instance, attrs) do
     now = Bree.Clock.now()
 
     {inserted, _} =
@@ -366,9 +370,9 @@ defmodule Bree.Extensions.Router do
           Map.merge(
             %{
               id: UUIDv7.generate(),
-              org_id: actor.org_id,
-              extension_id: actor.extension_id,
-              actor_id: actor.id,
+              org_id: instance.org_id,
+              extension_id: instance.extension_id,
+              workflow_instance_id: instance.id,
               status: "pending",
               attempts: 0,
               available_at: now,
@@ -379,10 +383,10 @@ defmodule Bree.Extensions.Router do
           )
         ],
         on_conflict: :nothing,
-        conflict_target: [:actor_id, :dedupe]
+        conflict_target: [:workflow_instance_id, :dedupe]
       )
 
-    if inserted > 0, do: Bree.Extensions.Feed.queued(actor, attrs)
+    if inserted > 0, do: Bree.Extensions.Feed.queued(instance, attrs)
     :ok
   end
 
@@ -453,18 +457,18 @@ defmodule Bree.Extensions.Router do
   end
 
   @doc """
-  Deliveries for events after `from_seq`, already routed, that the actor
+  Deliveries for events after `from_seq`, already routed, that the workflow instance
   would have received had it held `key` then: for a key being claimed. Call
   under the router lock.
   """
-  def catch_up_key(%Actor{} = actor, %Extension{} = ext, perms, key, from_seq) do
-    routed = routed_seq(actor.org_id)
+  def catch_up_key(%WorkflowInstance{} = instance, %Extension{} = ext, perms, key, from_seq) do
+    routed = routed_seq(instance.org_id)
 
     subs =
       Repo.all(
         from s in Subscription,
           where:
-            s.extension_id == ^ext.id and s.actor_type == ^actor.type and
+            s.extension_id == ^ext.id and s.workflow_instance_type == ^instance.type and
               s.version_id == ^ext.active_version_id
       )
 
@@ -472,7 +476,7 @@ defmodule Bree.Extensions.Router do
       sources = subs |> Enum.map(& &1.source) |> Enum.uniq()
       types = subs |> Enum.map(& &1.type) |> Enum.uniq()
 
-      each_routed(actor.org_id, from_seq, routed, sources, types, fn event ->
+      each_routed(instance.org_id, from_seq, routed, sources, types, fn event ->
         map = Events.to_protocol(event)
 
         for sub <- subs,
@@ -482,7 +486,7 @@ defmodule Bree.Extensions.Router do
             visible?(perms, event, ext),
             Conditions.met?(sub.where, map, ext.name),
             key in Conditions.keys(sub.key, map) do
-          insert_delivery(actor, %{
+          insert_delivery(instance, %{
             kind: "event",
             dedupe: "event:#{event.id}:#{sub.subscription}",
             event_id: event.id,

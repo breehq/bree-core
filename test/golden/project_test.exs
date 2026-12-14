@@ -156,7 +156,7 @@ defmodule Bree.Golden.ProjectTest do
       end)
 
     assert comment["body"] =~ "Plus addresses work."
-    eventually(fn -> actor("project:555#5") == nil end)
+    eventually(fn -> instance("project:555#5") == nil end)
 
     # Each decision was published to the activity feed, and audited.
     assert Repo.aggregate(

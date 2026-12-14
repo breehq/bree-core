@@ -119,7 +119,7 @@ defmodule Bree.Golden.IncidentTest do
     {"Ignore", ignore, "ignore"} = Enum.find(ctx.buttons, &(elem(&1, 2) == "ignore"))
     200 = click(ctx, "UGRACE", ignore, "ignore", channel: "C0INCIDENT")
     eventually(fn -> Enum.any?(slack_posts(), &(&1["text"] =~ "chose not to roll back")) end)
-    eventually(fn -> actor("incident:INC1") == nil end)
+    eventually(fn -> instance("incident:INC1") == nil end)
     assert FakeAPI.calls(:golden_deploy) == []
   end
 end

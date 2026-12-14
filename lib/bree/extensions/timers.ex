@@ -1,6 +1,6 @@
 defmodule Bree.Extensions.Timers do
   @moduledoc """
-  Fires actors' timers and waits' deadlines when their time comes, on
+  Fires workflow instances' timers and waits' deadlines when their time comes, on
   `Bree.Clock`. Each firing deletes the timer first, so whichever of a
   wait's match and its deadline comes first wins, and a timer fires once.
   """
@@ -44,7 +44,9 @@ defmodule Bree.Extensions.Timers do
       Repo.transact(fn ->
         {w, _} =
           Repo.delete_all(
-            from w in Wait, where: w.actor_id == ^timer.actor_id and w.name == ^timer.name
+            from w in Wait,
+              where:
+                w.workflow_instance_id == ^timer.workflow_instance_id and w.name == ^timer.name
           )
 
         {n, _} =
@@ -54,7 +56,7 @@ defmodule Bree.Extensions.Timers do
 
         if w == 1 and n == 1 do
           deliver(timer, "wait_expired", %{wait: timer.name})
-          Deliveries.wake_id(timer.org_id, timer.actor_id)
+          Deliveries.wake_id(timer.org_id, timer.workflow_instance_id)
         end
 
         {:ok, w == 1 and n == 1}
@@ -81,7 +83,7 @@ defmodule Bree.Extensions.Timers do
 
           true ->
             deliver(timer, "timer", %{timer: timer.name})
-            Deliveries.wake_id(timer.org_id, timer.actor_id)
+            Deliveries.wake_id(timer.org_id, timer.workflow_instance_id)
             {:ok, true}
         end
       end)
@@ -91,7 +93,7 @@ defmodule Bree.Extensions.Timers do
 
   defp deliver(timer, kind, attrs) do
     Router.insert_delivery(
-      %{id: timer.actor_id, org_id: timer.org_id, extension_id: timer.extension_id},
+      %{id: timer.workflow_instance_id, org_id: timer.org_id, extension_id: timer.extension_id},
       Map.merge(
         %{
           kind: kind,

@@ -21,7 +21,7 @@ defmodule BreeWeb.CredentialEndpointTest do
 
     body = %{
       uri: Models.credential_uri(org.id, "anthropic"),
-      actor_spiffe_id: "spiffe://substrate-actor.local/actor/bree-acme/#{agent.actor_name}"
+      actor_spiffe_id: "spiffe://substrate-actor.local/actor/bree-acme/#{agent.sandbox_name}"
     }
 
     %{body: body}

@@ -1,5 +1,5 @@
 defmodule Bree.Extensions.Wait do
-  @moduledoc "A temporary subscription an actor registered: consumed by its first match, or expired at its deadline."
+  @moduledoc "A temporary subscription a workflow instance registered: consumed by its first match, or expired at its deadline."
   use Bree.Schema
 
   @type t :: %__MODULE__{}
@@ -7,7 +7,7 @@ defmodule Bree.Extensions.Wait do
   schema "extension_waits" do
     field :org_id, :binary_id
     field :extension_id, :binary_id
-    field :actor_id, :binary_id
+    field :workflow_instance_id, :binary_id
     field :name, :string
     field :source, :string
     field :type, :string

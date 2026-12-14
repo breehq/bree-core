@@ -107,7 +107,7 @@ defmodule Bree.Agents.Provisioner do
   @doc """
   The script that checks out a task's repository into its workspace, once:
   `/workspace` becomes a clone whose origin is the git gateway. The gateway's
-  placeholder header is replaced by the egress gateway with the actor's JWT.
+  placeholder header is replaced by the egress gateway with the sandbox's JWT.
   """
   # The snapshot may hold an older commit's files: the checkout replaces them, and files that commit has since deleted go.
   def checkout_script(%Repository{} = repo, %{ref: ref, commit: commit}) do
@@ -193,7 +193,7 @@ defmodule Bree.Agents.Provisioner do
     }
   end
 
-  # The placeholder header is replaced by the egress gateway with the actor's JWT.
+  # The placeholder header is replaced by the egress gateway with the sandbox's JWT.
   defp mcp_servers(%Agent{}) do
     [
       %{

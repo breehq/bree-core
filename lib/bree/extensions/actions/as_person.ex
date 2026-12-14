@@ -29,9 +29,10 @@ defmodule Bree.Extensions.Actions.AsPerson do
            Repo.get(Intent, intent_id) || {:error, "not_found", "no intent #{intent_id}"},
          :ok <-
            check(
-             intent.extension_id == ctx.extension.id and intent.actor_id == ctx.actor.id,
+             intent.extension_id == ctx.extension.id and
+               intent.workflow_instance_id == ctx.instance.id,
              "denied",
-             "the intent isn't this actor's"
+             "the intent isn't this workflow instance's"
            ),
          :ok <-
            check(

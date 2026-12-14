@@ -9,18 +9,18 @@ defmodule BreeWeb.Internal.CredentialController do
 
   plug :authenticate
 
-  def fetch(conn, %{"uri" => uri, "actor_spiffe_id" => actor}) do
-    case Bree.Credentials.resolve(uri, actor) do
+  def fetch(conn, %{"uri" => uri, "actor_spiffe_id" => sandbox}) do
+    case Bree.Credentials.resolve(uri, sandbox) do
       {:ok, value} ->
         conn
         |> put_resp_header("cache-control", "no-store")
         |> json(%{secret: Base.encode64(value)})
 
       {:error, :invalid} ->
-        Errors.send_error(conn, 400, "invalid", "unrecognized credential URI or actor")
+        Errors.send_error(conn, 400, "invalid", "unrecognized credential URI or sandbox")
 
       {:error, :forbidden} ->
-        Errors.send_error(conn, 403, "forbidden", "this actor may not have that credential")
+        Errors.send_error(conn, 403, "forbidden", "this sandbox may not have that credential")
 
       {:error, :not_found} ->
         Errors.send_error(conn, 404, "not_found", "no such credential")

@@ -1,6 +1,6 @@
 defmodule Bree.Runner.HTTP do
   @moduledoc """
-  Reaches runners through Substrate's router over mTLS, addressing the actor with
+  Reaches runners through Substrate's router over mTLS, addressing the sandbox with
   `ate-target-actor`. Config (`:bree, Bree.Runner`): `router_url`, `router_server_name`,
   `ca_file`, `client_cert_file` (certificate chain and key), `signing_key_file`.
   """
@@ -234,7 +234,7 @@ defmodule Bree.Runner.HTTP do
   end
 
   defp new_request(target, method, path) do
-    {atespace, actor} = target
+    {atespace, sandbox} = target
     config = config()
 
     Req.new(
@@ -244,8 +244,8 @@ defmodule Bree.Runner.HTTP do
       retry: false,
       receive_timeout: 60_000,
       headers: [
-        {"ate-target-actor", "#{atespace}/#{actor}"},
-        {"authorization", "Bearer " <> token("#{atespace}/#{actor}", config)}
+        {"ate-target-actor", "#{atespace}/#{sandbox}"},
+        {"authorization", "Bearer " <> token("#{atespace}/#{sandbox}", config)}
       ],
       connect_options: connect_options(config)
     )

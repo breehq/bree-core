@@ -8,7 +8,7 @@ defmodule Bree.Activity do
 
   Events are published where they happen and reach every node. A sandbox's
   state comes from Substrate, which has no change feed, so a watcher per
-  organization lists its actors a few times a second, but only while someone
+  organization lists its sandboxes a few times a second, but only while someone
   on that node is following.
   """
 
@@ -103,7 +103,7 @@ defmodule Bree.Activity do
               steps: b.steps,
               repository: r.path,
               task_id: b.task_id,
-              warm_actor: b.warm_actor,
+              warm_sandbox: b.warm_sandbox,
               error: b.error,
               started_at: b.inserted_at,
               finished_at: b.finished_at
@@ -119,13 +119,15 @@ defmodule Bree.Activity do
             select: %{id: c.id, title: c.title}
         )
 
-      actors = Watcher.actors(org) || %{}
-      live = for {name, %{state: s}} <- actors, s in [:running, :resuming, :suspending], do: name
+      sandboxes = Watcher.sandboxes(org) || %{}
+
+      live =
+        for {name, %{state: s}} <- sandboxes, s in [:running, :resuming, :suspending], do: name
 
       agents =
         Repo.all(
           from a in Agent,
-            where: a.updated_at > ^naive or a.actor_name in ^live,
+            where: a.updated_at > ^naive or a.sandbox_name in ^live,
             order_by: [desc: a.updated_at],
             limit: 40
         )
@@ -140,7 +142,7 @@ defmodule Bree.Activity do
         node: node_name(node()),
         at: DateTime.utc_now() |> DateTime.truncate(:millisecond),
         workers: Watcher.workers(org),
-        actors: for({name, a} <- actors, do: Map.put(a, :name, name)),
+        sandboxes: for({name, a} <- sandboxes, do: Map.put(a, :name, name)),
         agents:
           Enum.map(agents, fn a ->
             task = task_by_agent[a.id]
@@ -149,7 +151,7 @@ defmodule Bree.Activity do
             %{
               id: a.id,
               kind: a.kind,
-              actor: a.actor_name,
+              sandbox: a.sandbox_name,
               status: a.status,
               conversation_id: a.conversation_id,
               conversation: titles[a.conversation_id],
@@ -193,7 +195,7 @@ defmodule Bree.Activity do
         once({agent.id, :tool, id, title}, fn ->
           publish(agent.org_id, "agent.tool", %{
             agent_id: agent.id,
-            actor: agent.actor_name,
+            sandbox: agent.sandbox_name,
             run_id: run_id,
             title: String.slice(title, 0, 160),
             tool: tool_name(title)
@@ -202,12 +204,18 @@ defmodule Bree.Activity do
 
       %{"sessionUpdate" => "agent_thought_chunk"} ->
         once({agent.id, :thinking, run_id}, fn ->
-          publish(agent.org_id, "agent.thinking", %{agent_id: agent.id, actor: agent.actor_name})
+          publish(agent.org_id, "agent.thinking", %{
+            agent_id: agent.id,
+            sandbox: agent.sandbox_name
+          })
         end)
 
       %{"sessionUpdate" => "agent_message_chunk"} ->
         once({agent.id, :writing, run_id}, fn ->
-          publish(agent.org_id, "agent.writing", %{agent_id: agent.id, actor: agent.actor_name})
+          publish(agent.org_id, "agent.writing", %{
+            agent_id: agent.id,
+            sandbox: agent.sandbox_name
+          })
         end)
 
       _ ->

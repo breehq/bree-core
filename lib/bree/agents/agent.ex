@@ -1,6 +1,6 @@
 defmodule Bree.Agents.Agent do
   @moduledoc """
-  One agent session: a harness in one Substrate actor. A conversation has one
+  One agent session: a harness in one sandbox. A conversation has one
   `front` agent; each task has one `task` agent, which has no conversation.
   """
   use Bree.Schema
@@ -13,7 +13,7 @@ defmodule Bree.Agents.Agent do
     field :kind, :string
     field :harness, :string
     field :model, :string
-    field :actor_name, :string
+    field :sandbox_name, :string
     field :status, :string
     field :last_error, :string
     field :last_error_code, :string
@@ -21,8 +21,8 @@ defmodule Bree.Agents.Agent do
     field :acp_session_id, :string
     # The runner's log restarts in a new sandbox; its events are stored after the old one's.
     field :seq_offset, :integer, default: 0
-    field :previous_actor, :string
-    field :next_actor, :string
+    field :previous_sandbox, :string
+    field :next_sandbox, :string
     field :pending_move, :map
     # When Substrate said it's taking the sandbox's worker away; nil once it's suspended.
     field :evicted_at, :utc_datetime_usec

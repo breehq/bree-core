@@ -14,7 +14,14 @@ defmodule Bree.Extensions.Worker do
   @doc "Asks a worker at `url` to describe itself."
   @spec describe(String.t(), binary) :: {:ok, map} | {:error, String.t()}
   def describe(url, secret),
-    do: post(url, secret, "/describe", %{"protocol" => 1}, @describe_timeout)
+    do:
+      post(
+        url,
+        secret,
+        "/describe",
+        %{"protocol" => Bree.Extensions.Manifest.protocol()},
+        @describe_timeout
+      )
 
   @doc "Sends a delivery to the version's worker."
   @spec handle(Version.t(), map, pos_integer) :: {:ok, map} | {:error, String.t()}

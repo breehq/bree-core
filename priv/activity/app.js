@@ -9,12 +9,12 @@
   const clearKey = "bree-activity-cleared:" + org;
 
   const S = {
-    agents: new Map(), // agent id -> {id, kind, actor, conversation, task, run, seenAt}
-    actors: new Map(), // actor name -> {state, worker, since, wakeMs, freezeMs, seenAt}
+    agents: new Map(), // agent id -> {id, kind, sandbox, conversation, task, run, seenAt}
+    sandboxes: new Map(), // sandbox name -> {state, worker, since, wakeMs, freezeMs, seenAt}
     tasks: new Map(),
     builds: new Map(),
     convs: new Map(),
-    warm: new Set(), // actors that build environments
+    warm: new Set(), // sandboxes that build environments
     workers: [],
     nodes: [],
     chat: [],
@@ -24,7 +24,7 @@
     cat: "",
     filter: "",
     view: location.hash === "#extensions" ? "extensions" : "overview",
-    x: { exts: new Map(), actors: new Map(), deliv: new Map(), calls: new Map(), events: new Map(), focus: null, open: new Set() },
+    x: { exts: new Map(), instances: new Map(), deliv: new Map(), calls: new Map(), events: new Map(), focus: null, open: new Set() },
     clearedAt: Number(localStorage.getItem(clearKey) || 0),
   };
 
@@ -93,11 +93,11 @@
     S.builds = new Map(
       (s.builds || []).map((b) => [b.id, { ...b, order: Object.keys(b.steps || {}), at: parseAt(b.started_at) }]),
     );
-    S.warm = new Set((s.builds || []).map((b) => b.warm_actor).filter(Boolean));
+    S.warm = new Set((s.builds || []).map((b) => b.warm_sandbox).filter(Boolean));
     const now = Date.now();
-    const known = new Map(S.actors);
-    S.actors = new Map(
-      (s.actors || []).map((a) => [a.name, { ...(known.get(a.name) || {}), state: a.state, worker: a.worker, since: a.since || known.get(a.name)?.since || now }]),
+    const known = new Map(S.sandboxes);
+    S.sandboxes = new Map(
+      (s.sandboxes || []).map((a) => [a.name, { ...(known.get(a.name) || {}), state: a.state, worker: a.worker, since: a.since || known.get(a.name)?.since || now }]),
     );
     S.agents = new Map(
       (s.agents || []).map((a) => [a.id, { ...a, seenAt: a.run ? parseAt(a.run.started_at) : 0 }]),
@@ -110,16 +110,16 @@
     if (!id) return null;
     let a = S.agents.get(id);
     if (!a) {
-      a = { id, kind: hint.agent_kind || kindOf(hint.actor), actor: hint.actor, seenAt: Date.now() };
+      a = { id, kind: hint.agent_kind || kindOf(hint.sandbox), sandbox: hint.sandbox, seenAt: Date.now() };
       S.agents.set(id, a);
     }
-    if (hint.actor && !a.actor) a.actor = hint.actor;
+    if (hint.sandbox && !a.sandbox) a.sandbox = hint.sandbox;
     a.seenAt = Date.now();
     return a;
   }
 
-  const kindOf = (actor) => (actor?.startsWith("f-") ? "front" : actor?.startsWith("t-") ? "task" : "agent");
-  const agentByActor = (name) => [...S.agents.values()].find((a) => a.actor === name);
+  const kindOf = (sandbox) => (sandbox?.startsWith("f-") ? "front" : sandbox?.startsWith("t-") ? "task" : "agent");
+  const agentBySandbox = (name) => [...S.agents.values()].find((a) => a.sandbox === name);
 
   function role(a) {
     return a?.kind === "front" ? "Front agent" : a?.kind === "task" ? "Task agent" : "Agent";
@@ -136,8 +136,8 @@
     return a.kind === "task" ? `the task agent for “${trim(title(a), 44)}”` : "the front agent";
   }
 
-  function actorLabel(name) {
-    const a = agentByActor(name);
+  function sandboxLabel(name) {
+    const a = agentBySandbox(name);
     if (a) return label(a);
     if (S.warm.has(name)) return "the environment builder";
     if (name?.startsWith("xw-")) return "an extension worker";
@@ -146,7 +146,7 @@
   }
 
   const short = (name) => {
-    const a = agentByActor(name);
+    const a = agentBySandbox(name);
     if (a) return a.kind === "task" ? "Task · " + trim(title(a), 22) : "Front agent";
     if (S.warm.has(name)) return "Environment builder";
     if (name?.startsWith("xw-")) return "Extension worker";
@@ -214,35 +214,35 @@
       feed("✨", `${esc(cap(label(a)))} has its own sandbox`, "an isolated machine, started from a snapshot");
     },
 
-    actor(e) {
-      const prev = S.actors.get(e.actor) || {};
+    sandbox(e) {
+      const prev = S.sandboxes.get(e.sandbox) || {};
       const a = { ...prev, state: e.state, worker: e.worker, since: Date.now(), changed: Date.now() };
-      const who = actorLabel(e.actor);
+      const who = sandboxLabel(e.sandbox);
       if (e.state === "deleted") {
-        S.actors.delete(e.actor);
+        S.sandboxes.delete(e.sandbox);
         return;
       }
-      S.actors.set(e.actor, a);
+      S.sandboxes.set(e.sandbox, a);
 
       if (e.state === "resuming") {
-        feed("☀️", `Waking ${esc(who)} from its snapshot`, "", "k-actor");
+        feed("☀️", `Waking ${esc(who)} from its snapshot`, "", "k-sandbox");
         caption("☀️", `Waking ${who}`, "While it waited it was frozen: no CPU, no memory. Agent Substrate restores it onto a free worker.");
         pulse("wire-2"); duty("agents"); lit("zone-floor");
       } else if (e.state === "running" && e.previous === "resuming") {
         a.wakeMs = e.previous_ms;
         S.lastWake = e.previous_ms;
         bump("stat-wake");
-        feed("🟢", `${esc(cap(who))} is awake in <b>${ms(e.previous_ms)}</b>`, "same memory, files and processes as when it froze", "k-actor");
+        feed("🟢", `${esc(cap(who))} is awake in <b>${ms(e.previous_ms)}</b>`, "same memory, files and processes as when it froze", "k-sandbox");
         caption("🟢", `${cap(who)} is awake in ${ms(e.previous_ms)}`, "It picks up exactly where it left off: same memory, same files, same running processes.");
       } else if (e.state === "running") {
-        feed("🟢", `${esc(cap(who))} is running`, "", "k-actor");
+        feed("🟢", `${esc(cap(who))} is running`, "", "k-sandbox");
       } else if (e.state === "suspending") {
-        feed("❄️", `Freezing ${esc(who)} into a snapshot`, "", "k-actor");
+        feed("❄️", `Freezing ${esc(who)} into a snapshot`, "", "k-sandbox");
         caption("❄️", `Its turn is done, so Bree freezes ${who}`, "Front agents freeze after every reply; task agents after a short pause. The snapshot keeps everything.");
         pulse("wire-2", true); duty("agents");
       } else if (e.state === "suspended" && e.previous === "suspending") {
         a.freezeMs = e.previous_ms;
-        feed("🧊", `${esc(cap(who))} frozen in <b>${ms(e.previous_ms)}</b>`, "the worker is free for someone else", "k-actor");
+        feed("🧊", `${esc(cap(who))} frozen in <b>${ms(e.previous_ms)}</b>`, "the worker is free for someone else", "k-sandbox");
         caption("🧊", `Frozen in ${ms(e.previous_ms)}: it costs nothing while it waits`, "The snapshot sits in storage; the worker it used is free for the next agent.");
       }
     },
@@ -487,15 +487,15 @@
 
   // After "Clear stage", only what has happened since counts; before, recent work does.
   function relevant(name) {
-    const a = agentByActor(name);
-    const act = S.actors.get(name);
+    const a = agentBySandbox(name);
+    const act = S.sandboxes.get(name);
     if (S.clearedAt) return Math.max(act?.changed || 0, act?.since || 0, a?.seenAt || 0) > S.clearedAt;
     if (act && ["running", "resuming", "suspending"].includes(act.state)) return true;
     return !!(act?.changed || (a && a.seenAt)) || S.warm.has(name);
   }
 
   function renderFloor() {
-    const live = [...S.actors.entries()].filter(([name, a]) => ["running", "resuming", "suspending"].includes(a.state) && relevant(name));
+    const live = [...S.sandboxes.entries()].filter(([name, a]) => ["running", "resuming", "suspending"].includes(a.state) && relevant(name));
     const workers = S.workers.length ? S.workers.map((w) => w.name) : [];
     const deskCount = Math.max(workers.length, live.length, 1);
     const placed = new Map();
@@ -518,8 +518,8 @@
       .join("");
     $("floor-sub").textContent = `${deskCount} worker${deskCount === 1 ? "" : "s"} · ${live.length} in use`;
 
-    const frozen = [...S.actors.entries()].filter(([name, a]) => a.state === "suspended" && relevant(name));
-    const hidden = S.clearedAt ? 0 : [...S.actors.values()].filter((a) => a.state === "suspended").length - frozen.length;
+    const frozen = [...S.sandboxes.entries()].filter(([name, a]) => a.state === "suspended" && relevant(name));
+    const hidden = S.clearedAt ? 0 : [...S.sandboxes.values()].filter((a) => a.state === "suspended").length - frozen.length;
     $("vault").innerHTML =
       (frozen.length
         ? frozen
@@ -531,13 +531,13 @@
 
   function renderAgents() {
     const list = [...S.agents.values()]
-      .filter((a) => (a.actor && relevant(a.actor)) || (S.clearedAt && (a.seenAt || 0) > S.clearedAt))
+      .filter((a) => (a.sandbox && relevant(a.sandbox)) || (S.clearedAt && (a.seenAt || 0) > S.clearedAt))
       .sort((x, y) => rank(y) - rank(x) || (y.seenAt || 0) - (x.seenAt || 0))
       .slice(0, 9);
     $("agents").innerHTML = list.length
       ? list
           .map((a) => {
-            const act = S.actors.get(a.actor);
+            const act = S.sandboxes.get(a.sandbox);
             const st = act?.state || (S.doing.get(a.id) ? "creating" : "unknown");
             const word = { running: "awake", suspended: "frozen", resuming: "waking", suspending: "freezing", creating: "starting", unknown: "–" }[st] || st;
             const since = act?.since ? (st === "suspended" ? `frozen <b>${ago(act.since)}</b>` : st === "running" ? `awake <b>${ago(act.since)}</b>` : "") : "";
@@ -553,7 +553,7 @@
       : `<div class="empty">No agents yet.</div>`;
   }
 
-  const rank = (a) => ({ running: 3, resuming: 2, suspending: 2 })[S.actors.get(a.actor)?.state] || 0;
+  const rank = (a) => ({ running: 3, resuming: 2, suspending: 2 })[S.sandboxes.get(a.sandbox)?.state] || 0;
 
   function renderBuilds() {
     const list = [...S.builds.values()]
@@ -581,7 +581,7 @@
   }
 
   function renderStats() {
-    const states = [...S.actors.entries()].filter(([name]) => !S.clearedAt || relevant(name));
+    const states = [...S.sandboxes.entries()].filter(([name]) => !S.clearedAt || relevant(name));
     $("stat-awake").textContent = states.filter(([, a]) => a.state === "running").length;
     $("stat-frozen").textContent = states.filter(([, a]) => a.state === "suspended").length;
     $("stat-wake").textContent = S.lastWake == null ? "–" : ms(S.lastWake);
@@ -594,14 +594,14 @@
 
   function applyExtSnapshot(s) {
     X.exts = new Map((s.extensions || []).map((e) => [e.id, { ...e, pending: e.pending || [] }]));
-    X.actors = new Map(
-      (s.actors || []).map((a) => [a.id, { ...a, at: parseAt(a.updated_at), timers: (a.timers || []).filter((t) => t.kind !== "schedule") }]),
+    X.instances = new Map(
+      (s.workflow_instances || []).map((a) => [a.id, { ...a, at: parseAt(a.updated_at), timers: (a.timers || []).filter((t) => t.kind !== "schedule") }]),
     );
     X.deliv = new Map();
     for (const d of [...(s.deliveries || [])].reverse()) {
       const sum = d.summary || {};
       X.deliv.set(d.id, {
-        id: d.id, extension_id: d.extension_id, actor_id: d.actor_id, actor: d.actor, kind: d.kind, name: d.name, seq: d.seq,
+        id: d.id, extension_id: d.extension_id, instance_id: d.workflow_instance_id, instance: d.workflow_instance_key, kind: d.kind, name: d.name, seq: d.seq,
         event: d.source ? `${d.source} ${d.type}${d.action ? "." + d.action : ""}` : null,
         status: d.status === "pending" && d.started_at && d.error ? "retry" : d.status, attempt: d.attempts, error: d.error, nextAt: d.next_at,
         calls: sum.calls, waits: sum.waits, timers: sum.timers, done: sum.done,
@@ -611,12 +611,12 @@
     }
   }
 
-  function xactor(e) {
-    if (!e.actor_id) return null;
-    let a = X.actors.get(e.actor_id);
+  function xinstance(e) {
+    if (!e.workflow_instance_id) return null;
+    let a = X.instances.get(e.workflow_instance_id);
     if (!a) {
-      a = { id: e.actor_id, extension_id: e.extension_id, type: e.actor_type, key: e.actor, status: "active", waits: [], timers: [] };
-      X.actors.set(e.actor_id, a);
+      a = { id: e.workflow_instance_id, extension_id: e.extension_id, type: e.workflow_instance_type, key: e.workflow_instance_key, status: "active", waits: [], timers: [] };
+      X.instances.set(e.workflow_instance_id, a);
     }
     a.at = Date.now();
     return a;
@@ -632,7 +632,7 @@
         task: "a task update",
         agent_run: "an agent's answer",
         interaction: "a button click",
-        emit: "an event from another actor",
+        emit: "an event from another workflow instance",
         schedule: `schedule “${d.name}”`,
       }[d.kind] || d.kind || "an event"
     );
@@ -649,22 +649,22 @@
     "extension.event"(e) {
       X.events.set(e.seq, e);
       const t = `${e.source} ${e.type}${e.action ? "." + e.action : ""}`;
-      feed("📨", `<b>${esc(t)}</b> went to ${e.actors} extension actor${e.actors === 1 ? "" : "s"}`, `event #${e.seq}`);
+      feed("📨", `<b>${esc(t)}</b> went to ${e.workflow_instances} workflow instance${e.workflow_instances === 1 ? "" : "s"}`, `event #${e.seq}`);
       duty("ext"); lit("zone-core");
     },
 
     "extension.queued"(e) {
-      const a = xactor(e);
+      const a = xinstance(e);
       if (a && a.status === "done") a.status = "active";
       const k = KIND_FEED[e.kind];
-      if (k) feed(k[0], k[1](e), `${esc(extName(e.extension_id))} · ${esc(e.actor)}`);
+      if (k) feed(k[0], k[1](e), `${esc(extName(e.extension_id))} · ${esc(e.workflow_instance_key)}`);
     },
 
     "extension.delivery"(e) {
-      const a = xactor(e);
+      const a = xinstance(e);
       let d = X.deliv.get(e.delivery_id);
       if (!d) {
-        d = { id: e.delivery_id, extension_id: e.extension_id, actor_id: e.actor_id, actor: e.actor, kind: e.kind };
+        d = { id: e.delivery_id, extension_id: e.extension_id, instance_id: e.workflow_instance_id, instance: e.workflow_instance_key, kind: e.kind };
         X.deliv.set(e.delivery_id, d);
       }
       Object.assign(d, { attempt: e.attempt, at: Date.now() });
@@ -677,7 +677,7 @@
       if (e.phase === "started") {
         d.status = "running"; d.startedAt = Date.now(); d.error = null;
         if (a) a.busy = true;
-        feed("⚙️", `<b>${esc(ext)}</b> is handling ${esc(what(d))}`, `actor ${esc(e.actor)}${e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}`);
+        feed("⚙️", `<b>${esc(ext)}</b> is handling ${esc(what(d))}`, `workflow instance ${esc(e.workflow_instance_key)}${e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}`);
         caption("⚙️", `${ext} is handling ${what(d)}`, "The extension's worker runs in its own sandbox. Everything it does goes through the core, which journals each effect so a retry can't repeat it.");
         lit("zone-core");
         return;
@@ -690,7 +690,7 @@
         const bits = [`${e.calls || 0} call${e.calls === 1 ? "" : "s"}`];
         if (e.waits?.length) bits.push("waiting for " + e.waits.join(", "));
         if (e.timers?.length) bits.push("timer " + e.timers.join(", "));
-        if (e.done) bits.push("actor finished");
+        if (e.done) bits.push("workflow instance finished");
         feed("✅", `<b>${esc(ext)}</b> handled it in <b>${ms(e.ms)}</b>`, esc(bits.join(" · ")));
       } else if (e.phase === "retry") {
         Object.assign(d, { status: "retry", error: e.error, nextAt: e.next_at });
@@ -700,8 +700,8 @@
         Object.assign(d, { status: "parked", error: e.error });
         const seen = a && Date.now() - (a.parkedAt || 0) < 3000;
         if (a) { a.status = "parked"; a.parked_reason = e.error; a.parkedAt = Date.now(); }
-        if (!seen) feed("🅿️", `<b>${esc(ext)}</b> parked actor <code>${esc(e.actor)}</code>`, esc(trim(e.error, 160)));
-        caption("🅿️", `${ext} stopped on ${e.actor}`, "After its retries, the actor parks. Later events queue behind it until an owner retries or skips the event. Bree never skips one silently.");
+        if (!seen) feed("🅿️", `<b>${esc(ext)}</b> parked workflow instance <code>${esc(e.workflow_instance_key)}</code>`, esc(trim(e.error, 160)));
+        caption("🅿️", `${ext} stopped on ${e.workflow_instance_key}`, "After its retries, the workflow instance parks. Later events queue behind it until an owner retries or skips the event. Bree never skips one silently.");
       } else if (e.phase === "stale") {
         d.status = "stale";
         feed("⌛", `<b>${esc(ext)}</b> answered after its lease moved on`, "the answer was discarded");
@@ -762,22 +762,22 @@
           if (x) { x.status = "active"; x.paused_reason = null; }
           feed("▶️", `<b>${name}</b> resumed${by}`);
           break;
-        case "actor_parked": {
-          const a = xactor(e);
+        case "workflow_instance_parked": {
+          const a = xinstance(e);
           if (a && Date.now() - (a.parkedAt || 0) > 3000) {
             a.status = "parked"; a.parked_reason = e.reason; a.parkedAt = Date.now();
-            feed("🅿️", `<b>${name}</b> parked actor <code>${esc(e.actor)}</code>`, esc(trim(e.reason, 160)));
+            feed("🅿️", `<b>${name}</b> parked workflow instance <code>${esc(e.workflow_instance_key)}</code>`, esc(trim(e.reason, 160)));
           }
           break;
         }
-        case "actor_unparked": {
-          const a = xactor(e);
+        case "workflow_instance_unparked": {
+          const a = xinstance(e);
           if (a) {
             a.status = "active"; a.parked_reason = null;
             const last = lastDeliv(a);
             if (last && ["retry", "parked"].includes(last.status)) last.status = "pending";
           }
-          feed("🔓", `<b>${name}</b> actor <code>${esc(e.actor)}</code> unparked${by}`);
+          feed("🔓", `<b>${name}</b> workflow instance <code>${esc(e.workflow_instance_key)}</code> unparked${by}`);
           break;
         }
         case "hosting_configured":
@@ -803,15 +803,15 @@
       Object.assign(x, { status: "active", paused_reason: null, digest: e.digest, origin: e.origin });
       x.pending = x.pending.filter((p) => p.id !== e.version_id);
       feed("🟢", `<b>${esc(e.extension)}</b> <code>${esc(e.digest)}</code> is live`);
-      caption("🟢", `${e.extension} ${e.digest} is live`, "Each actor moves to the new version at its next delivery.");
+      caption("🟢", `${e.extension} ${e.digest} is live`, "Each workflow instance moves to the new version at its next delivery.");
     },
 
     "extension.activity"(e) {
-      feed("📣", `<b>${esc(e.extension)}</b>: ${esc(trim(e.text, 200))}`, `actor ${esc(e.actor)}`);
+      feed("📣", `<b>${esc(e.extension)}</b>: ${esc(trim(e.text, 200))}`, `workflow instance ${esc(e.workflow_instance_key)}`);
     },
 
     "extension.agent_run"(e) {
-      feed("🤖", `<b>${esc(e.extension)}</b> asked an agent for a judgment: <b>${esc(e.name)}</b>`, `actor ${esc(e.actor)}`);
+      feed("🤖", `<b>${esc(e.extension)}</b> asked an agent for a judgment: <b>${esc(e.name)}</b>`, `workflow instance ${esc(e.workflow_instance_key)}`);
       caption("🤖", `${e.extension} asked a short-lived agent: ${e.name}`, "It runs in its own sandbox with only the tools the extension chose, and answers in a fixed shape.");
     },
   });
@@ -842,7 +842,7 @@
     },
 
     "network.refused"(e) {
-      const a = agentByActor(e.actor) || agent(e.agent_id, e);
+      const a = agentBySandbox(e.sandbox) || agent(e.agent_id, e);
       feed("⛔", `${esc(cap(label(a)))} lost ${hostList(e.hosts)}`, `the ${esc(e.environment || "")} environment requests them, and the ceiling no longer covers them`);
     },
   });
@@ -851,11 +851,11 @@
 
   function lastDeliv(a) {
     let last = null;
-    for (const d of X.deliv.values()) if (d.actor_id === a.id && (!last || d.at > last.at)) last = d;
+    for (const d of X.deliv.values()) if (d.instance_id === a.id && (!last || d.at > last.at)) last = d;
     return last;
   }
 
-  function actorState(a, last = lastDeliv(a)) {
+  function instanceState(a, last = lastDeliv(a)) {
     if (a.status === "parked") return ["parked", "parked"];
     if (a.status === "done") return ["done", "finished"];
     if (a.busy) return ["running", "handling"];
@@ -873,16 +873,16 @@
   function renderExtSummary() {
     const exts = [...X.exts.values()];
     if (!exts.length) { $("xsum").innerHTML = `<div class="empty">No extensions yet.</div>`; return; }
-    const actors = [...X.actors.values()];
+    const instances = [...X.instances.values()];
     const recent = [...X.deliv.values()].filter((d) => xvisible(d.at)).sort((a, b) => b.at - a.at).slice(0, 4);
     $("xsum").innerHTML =
       exts.map((x) => {
-        const mine = actors.filter((a) => a.extension_id === x.id);
-        const n = (s) => mine.filter((a) => actorState(a)[1] === s).length;
+        const mine = instances.filter((a) => a.extension_id === x.id);
+        const n = (s) => mine.filter((a) => instanceState(a)[1] === s).length;
         const st = x.status === "paused" ? `<span class="pill parked">paused</span>` : x.pending?.length ? `<span class="pill resuming">needs approval</span>` : `<span class="pill running">live</span>`;
         return `<div class="xrow"><span class="xname">${esc(x.name)}</span>${st}<span class="xcounts">${n("handling")} handling · ${n("waiting")} waiting${n("retrying") ? ` · ${n("retrying")} retrying` : ""}${n("parked") ? ` · <b class="bad">${n("parked")} parked</b>` : ""}</span></div>`;
       }).join("") +
-      (recent.length ? `<div class="xrecent">${recent.map((d) => `<div>${statusDot(d.status)} ${esc(trim(what(d), 30))} <span class="dim">· ${esc(trim(d.actor || extName(d.extension_id), 22))}${d.ms != null ? " · " + ms(d.ms) : ""}</span></div>`).join("")}</div>` : "");
+      (recent.length ? `<div class="xrecent">${recent.map((d) => `<div>${statusDot(d.status)} ${esc(trim(what(d), 30))} <span class="dim">· ${esc(trim(d.instance || extName(d.extension_id), 22))}${d.ms != null ? " · " + ms(d.ms) : ""}</span></div>`).join("")}</div>` : "");
   }
 
   const statusDot = (s) => `<span class="sd ${esc(s)}"></span>`;
@@ -899,19 +899,19 @@
         }).join("")
       : `<div class="empty">No extensions yet.</div>`;
 
-    const rank = (a) => ({ parked: 5, handling: 4, retrying: 3, waiting: 2, idle: 1, finished: 0 })[actorState(a)[1]];
-    const actors = [...X.actors.values()].filter((a) => xvisible(a.at) || ["parked", "handling", "retrying"].includes(actorState(a)[1]))
+    const rank = (a) => ({ parked: 5, handling: 4, retrying: 3, waiting: 2, idle: 1, finished: 0 })[instanceState(a)[1]];
+    const instances = [...X.instances.values()].filter((a) => xvisible(a.at) || ["parked", "handling", "retrying"].includes(instanceState(a)[1]))
       .sort((a, b) => rank(b) - rank(a) || (b.at || 0) - (a.at || 0)).slice(0, 40);
-    $("xactors").innerHTML = actors.length
-      ? actors.map((a) => {
+    $("xinstances").innerHTML = instances.length
+      ? instances.map((a) => {
           const last = lastDeliv(a);
-          const [cls, word] = actorState(a, last);
+          const [cls, word] = instanceState(a, last);
           const retry = word === "retrying"
             ? `<div class="a-doing">${statusDot("retry")} ${esc(trim(what(last), 30))} failed (attempt ${last.attempt || 1}) · next attempt ${last.nextAt ? until(last.nextAt) : "soon"}</div>${last.error ? `<div class="xerr">${esc(trim(last.error, 200))}</div>` : ""}`
             : "";
           const waits = (a.waits || []).map((w) => `<span class="tag">wait ${esc(w.name)}${w.deadline_at ? ` · ${until(w.deadline_at)}` : ""}</span>`);
           const timers = (a.timers || []).map((t) => `<span class="tag">timer ${esc(t.name)} · ${until(t.fire_at)}</span>`);
-          return `<div class="xcard actor ${X.focus === a.id ? "focus" : ""}" data-actor="${esc(a.id)}">
+          return `<div class="xcard instance ${X.focus === a.id ? "focus" : ""}" data-instance="${esc(a.id)}">
             <div class="a-top"><span class="a-role">${esc(extName(a.extension_id))} · ${esc(a.type || "")}</span><span class="pill ${cls}">${word}</span></div>
             <div class="a-name"><code>${esc(a.key)}</code></div>
             ${waits.length || timers.length ? `<div class="tags">${waits.join("")}${timers.join("")}</div>` : ""}
@@ -919,9 +919,9 @@
             ${retry || (last ? `<div class="a-doing">${statusDot(last.status)} last: ${esc(trim(what(last), 40))} · ${ago(last.at)} ago</div>` : "")}
           </div>`;
         }).join("")
-      : `<div class="empty">No actors yet.</div>`;
+      : `<div class="empty">No workflow instances yet.</div>`;
 
-    const focus = X.focus && X.actors.get(X.focus);
+    const focus = X.focus && X.instances.get(X.focus);
     const det = focus && X.detail?.id === focus.id ? X.detail : null;
     $("xstate").hidden = !focus;
     if (focus) {
@@ -931,8 +931,8 @@
     }
     $("xdeliv-note").innerHTML = focus
       ? `for <code>${esc(focus.key)}</code> · <button class="link" id="xunfocus">show all</button>`
-      : "each event an actor handled; click one for its calls";
-    const list = [...X.deliv.values()].filter((d) => (!X.focus || d.actor_id === X.focus) && xvisible(d.at))
+      : "each event a workflow instance handled; click one for its calls";
+    const list = [...X.deliv.values()].filter((d) => (!X.focus || d.instance_id === X.focus) && xvisible(d.at))
       .sort((a, b) => b.at - a.at).slice(0, 60);
     $("xdeliv").innerHTML = list.length
       ? list.map((d) => {
@@ -952,30 +952,30 @@
           const detail = open
             ? `<div class="xdetail">${attemptNote}${calls.length ? calls.map((c) => `<div>${c.ok ? "↗" : "⛔"} <code>${esc(c.action)}</code> ${esc(c.detail || "")}${c.ok ? "" : ` <b class="bad">${esc(c.code)}</b>`}</div>`).join("") : `<div class="dim">${none}</div>`}
                 ${d.waits?.length ? `<div>waits: ${esc(d.waits.join(", "))}</div>` : ""}${d.timers?.length ? `<div>timers: ${esc(d.timers.join(", "))}</div>` : ""}
-                ${d.done ? `<div>the actor finished</div>` : ""}${d.error ? `<div class="xerr">${esc(trim(d.error, 400))}</div>` : ""}</div>`
+                ${d.done ? `<div>the workflow instance finished</div>` : ""}${d.error ? `<div class="xerr">${esc(trim(d.error, 400))}</div>` : ""}</div>`
             : "";
           return `<div class="xd ${open ? "open" : ""}" data-deliv="${esc(d.id)}">
             <div class="xd-row">${statusDot(d.status)}<span class="xd-t">${new Date(d.at).toLocaleTimeString([], { hour12: false })}</span>
-            <span class="xd-what"><b>${esc(extName(d.extension_id))}</b> · ${esc(what(d))}<small>${esc(d.actor || "")}${d.attempt > 1 ? ` · attempt ${d.attempt}` : ""}</small></span>
+            <span class="xd-what"><b>${esc(extName(d.extension_id))}</b> · ${esc(what(d))}<small>${esc(d.instance || "")}${d.attempt > 1 ? ` · attempt ${d.attempt}` : ""}</small></span>
             <span class="xd-ms">${run}</span><span class="xd-calls">${calls.length || d.calls || 0} calls</span></div>${detail}</div>`;
         }).join("")
       : `<div class="empty">No deliveries yet.</div>`;
   }
 
-  async function loadActor(id) {
+  async function loadInstance(id) {
     try {
-      const r = await fetch("/api/v0/extension-actors/" + encodeURIComponent(id), {
+      const r = await fetch("/api/v0/workflow-instances/" + encodeURIComponent(id), {
         headers: { authorization: "Bearer " + S.token, "bree-org": org, accept: "application/json" },
       });
       if (!r.ok) throw new Error("HTTP " + r.status);
-      const { actor, deliveries } = await r.json();
-      X.detail = { id, state: actor.state, status: actor.status };
+      const { workflow_instance: instance, deliveries } = await r.json();
+      X.detail = { id, state: instance.state, status: instance.status };
       for (const d of deliveries || []) {
         if (!X.calls.has(d.id) && d.calls?.length)
           X.calls.set(d.id, d.calls.map((c) => ({ action: c.action, ok: c.status === "done", detail: c.request?.path || c.request?.url?.split("?")[0] || c.request?.title || c.request?.name || "" })));
       }
     } catch (e) {
-      X.detail = { id, state: "couldn't load the actor: " + e.message };
+      X.detail = { id, state: "couldn't load the workflow instance: " + e.message };
     }
     renderXStage();
   }
@@ -999,10 +999,10 @@
       return;
     }
     if (ev.target.id === "xunfocus") { X.focus = null; return renderXStage(); }
-    const card = ev.target.closest("[data-actor]");
+    const card = ev.target.closest("[data-instance]");
     if (card) {
-      X.focus = X.focus === card.dataset.actor ? null : card.dataset.actor;
-      if (X.focus) loadActor(X.focus);
+      X.focus = X.focus === card.dataset.instance ? null : card.dataset.instance;
+      if (X.focus) loadInstance(X.focus);
       return renderXStage();
     }
     const row = ev.target.closest("[data-deliv]");

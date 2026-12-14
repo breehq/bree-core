@@ -1,8 +1,8 @@
 defmodule Bree.Extensions do
   @moduledoc """
   Organizations' extensions (ADR 0030): registering a version, approving what
-  it needs, activating it, pausing, and what owners inspect: actors,
-  deliveries and parked actors.
+  it needs, activating it, pausing, and what owners inspect: workflow instances,
+  deliveries and parked workflow instances.
 
   Approval is by an owner, of an exact version. Nothing here is reachable by
   an agent's identity: the API routes that call these require a person's
@@ -15,7 +15,7 @@ defmodule Bree.Extensions do
   alias Bree.Accounts.Principal
 
   alias Bree.Extensions.{
-    Actor,
+    WorkflowInstance,
     Delivery,
     Extension,
     Manifest,
@@ -261,14 +261,14 @@ defmodule Bree.Extensions do
     Repo.delete_all(from s in Subscription, where: s.extension_id == ^v.extension_id)
 
     rows =
-      for actor <- v.manifest["actors"], s <- actor["subscriptions"] do
+      for instance <- v.manifest["workflow_instances"], s <- instance["subscriptions"] do
         %{
           id: UUIDv7.generate(),
           org_id: v.org_id,
           extension_id: v.extension_id,
           version_id: v.id,
           subscription: s["id"],
-          actor_type: actor["type"],
+          workflow_instance_type: instance["type"],
           source: s["source"],
           type: s["type"],
           actions: s["actions"],
@@ -325,7 +325,7 @@ defmodule Bree.Extensions do
     end
   end
 
-  @doc "Resumes a paused extension, and its actors' queued deliveries."
+  @doc "Resumes a paused extension, and its workflow instances' queued deliveries."
   def resume(%Scope{principal: %{role: "owner"} = owner, org: org}, name) do
     with %Extension{} = e <- Repo.get_by(Extension, org_id: org.id, name: name) do
       e = Repo.update!(Ecto.Changeset.change(e, status: "active", paused_reason: nil))
@@ -354,9 +354,9 @@ defmodule Bree.Extensions do
   def active_version(%Extension{active_version_id: nil}), do: nil
   def active_version(%Extension{active_version_id: id}), do: Repo.get(Version, id)
 
-  @doc "The extension's actors, filtered by `status` and `type`."
-  def actors(%Extension{id: id}, filters \\ %{}) do
-    from(a in Actor,
+  @doc "The extension's workflow instances, filtered by `status` and `type`."
+  def workflow_instances(%Extension{id: id}, filters \\ %{}) do
+    from(a in WorkflowInstance,
       where: a.extension_id == ^id and a.created == true,
       order_by: [desc: a.updated_at],
       limit: 200
@@ -366,27 +366,30 @@ defmodule Bree.Extensions do
     |> Repo.all()
   end
 
-  @doc "An actor's recent deliveries, newest first."
-  def deliveries(%Actor{id: id}, limit \\ 50),
+  @doc "A workflow instance's recent deliveries, newest first."
+  def deliveries(%WorkflowInstance{id: id}, limit \\ 50),
     do:
       Repo.all(
-        from d in Delivery, where: d.actor_id == ^id, order_by: [desc: d.position], limit: ^limit
+        from d in Delivery,
+          where: d.workflow_instance_id == ^id,
+          order_by: [desc: d.position],
+          limit: ^limit
       )
 
   @doc """
-  For an owner: a parked actor goes on. With `skip: true`, the delivery it
+  For an owner: a parked workflow instance goes on. With `skip: true`, the delivery it
   stopped at is skipped; otherwise it's tried again.
   """
-  def unpark(scope, actor_id, opts \\ [])
+  def unpark(scope, workflow_instance_id, opts \\ [])
 
-  def unpark(%Scope{principal: %{role: "owner"} = owner, org: org}, actor_id, opts) do
+  def unpark(%Scope{principal: %{role: "owner"} = owner, org: org}, workflow_instance_id, opts) do
     Repo.transact(fn ->
-      case uuid(actor_id) && Repo.get(Actor, actor_id) do
-        %Actor{status: "parked"} = actor ->
+      case uuid(workflow_instance_id) && Repo.get(WorkflowInstance, workflow_instance_id) do
+        %WorkflowInstance{status: "parked"} = instance ->
           head =
             Repo.one(
               from d in Delivery,
-                where: d.actor_id == ^actor.id and d.status == "pending",
+                where: d.workflow_instance_id == ^instance.id and d.status == "pending",
                 order_by: d.position,
                 limit: 1
             )
@@ -399,21 +402,25 @@ defmodule Bree.Extensions do
             Repo.update!(Ecto.Changeset.change(head, attempts: 0, available_at: Bree.Clock.now()))
           end
 
-          actor =
+          instance =
             Repo.update!(
-              Ecto.Changeset.change(actor, status: "active", parked_reason: nil, parked_at: nil)
+              Ecto.Changeset.change(instance,
+                status: "active",
+                parked_reason: nil,
+                parked_at: nil
+              )
             )
 
-          Audit.record!(org.id, "extension.actor_unparked",
+          Audit.record!(org.id, "extension.workflow_instance_unparked",
             principal_id: owner.id,
-            subject: actor,
+            subject: instance,
             data: %{skipped: opts[:skip] == true, delivery: head && head.id}
           )
 
-          Bree.Extensions.Deliveries.wake(actor)
-          {:ok, actor}
+          Bree.Extensions.Deliveries.wake(instance)
+          {:ok, instance}
 
-        %Actor{} ->
+        %WorkflowInstance{} ->
           {:error, :not_parked}
 
         _ ->
@@ -422,7 +429,7 @@ defmodule Bree.Extensions do
     end)
   end
 
-  def unpark(_scope, _actor_id, _opts), do: {:error, :not_an_owner}
+  def unpark(_scope, _instance_id, _opts), do: {:error, :not_an_owner}
 
   defp filter(q, _field, nil), do: q
   defp filter(q, field, value), do: where(q, [a], field(a, ^field) == ^value)

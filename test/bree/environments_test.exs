@@ -101,7 +101,7 @@ defmodule Bree.EnvironmentsTest do
   end
 
   defp tool(ctx, agent), do: %Context{agent: agent, org: ctx.org, principal: ctx.ada}
-  defp target(ctx, actor), do: {ctx.org.atespace, actor}
+  defp target(ctx, sandbox), do: {ctx.org.atespace, sandbox}
 
   test "a ready build tells the agent to move into it, and what a cached step means" do
     ready = %Build{
@@ -144,15 +144,15 @@ defmodule Bree.EnvironmentsTest do
   test "a task starts from the build of its digest", ctx do
     {task, agent} = start_task(ctx)
     assert task.build_id == ctx.current.id
-    actor = agent.actor_name
-    assert_receive {:forked, ^actor, "env-demo", "warm-env-demo"}, 1_000
+    sandbox = agent.sandbox_name
+    assert_receive {:forked, ^sandbox, "env-demo", "warm-env-demo"}, 1_000
     stop_servers()
   end
 
   test "the agent moves into a new sandbox when its run ends, with its session and chosen files",
        ctx do
     {task, agent} = start_task(ctx)
-    old = agent.actor_name
+    old = agent.sandbox_name
     FakeRunner.put_workspace(target(ctx, old), %{"app.rb" => "x", "notes.md" => "n"})
 
     assert {:ok, text} =
@@ -170,23 +170,23 @@ defmodule Bree.EnvironmentsTest do
              })
 
     {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
-    # The agent's actor and the task's build are written one after the other.
+    # The agent's sandbox and the task's build are written one after the other.
     wait_until(fn ->
-      Repo.reload(agent).actor_name != old and Repo.reload(task).build_id == ctx.next.id
+      Repo.reload(agent).sandbox_name != old and Repo.reload(task).build_id == ctx.next.id
     end)
 
     agent = Repo.reload(agent)
-    new = agent.actor_name
+    new = agent.sandbox_name
     # The sandbox is named after the epoch of the server that made it.
     assert new == String.replace(new, ~r/-e\d+$/, "") <> "-e#{FakeRunner.epoch(target(ctx, new))}"
     assert_receive {:forked, ^new, "env-next", "warm-env-next"}, 1_000
-    assert agent.previous_actor == old
+    assert agent.previous_sandbox == old
     assert agent.pending_move == nil
 
     assert FakeRunner.imported(target(ctx, new))
     assert FakeRunner.files(target(ctx, new))
     assert [{^old, ^new, %{repository: "local", paths: ["notes.md"]}}] = FakeRunner.copies()
-    assert agent.next_actor == nil
+    assert agent.next_sandbox == nil
     assert FakeRunner.sessions()[new].acp_session_id == agent.acp_session_id
     assert_receive {:suspended, ^old}, 1_000
 
@@ -198,7 +198,7 @@ defmodule Bree.EnvironmentsTest do
 
     # The first run in the new sandbox went well, so the old one goes.
     assert_receive {:deleted, ^old}, 2_000
-    wait_until(fn -> Repo.reload(agent).previous_actor == nil end)
+    wait_until(fn -> Repo.reload(agent).previous_sandbox == nil end)
 
     seqs = for e <- Agents.list_events(agent.id, 0, 1_000), do: e.seq
     assert seqs == Enum.to_list(1..length(seqs))
@@ -212,7 +212,7 @@ defmodule Bree.EnvironmentsTest do
   @tag :capture_log
   test "a move its server stopped in the middle of is made by the next", ctx do
     {task, agent} = start_task(ctx)
-    old = agent.actor_name
+    old = agent.sandbox_name
 
     {:ok, _} =
       MoveToEnvironment.call(tool(ctx, agent), %{"build_id" => ctx.next.id, "carry" => []})
@@ -221,7 +221,7 @@ defmodule Bree.EnvironmentsTest do
     {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
     wait_until(fn -> FakeRunner.copying() != nil end)
     making = FakeRunner.copying()
-    assert %{next_actor: ^making, actor_name: ^old, pending_move: %{}} = Repo.reload(agent)
+    assert %{next_sandbox: ^making, sandbox_name: ^old, pending_move: %{}} = Repo.reload(agent)
 
     server = Bree.Agents.Server.whereis(agent.id)
     # The server answers while the move is under way.
@@ -231,8 +231,8 @@ defmodule Bree.EnvironmentsTest do
     assert_receive {:DOWN, ^ref, :process, ^server, :killed}
 
     FakeRunner.release_copies()
-    wait_until(fn -> Repo.reload(agent).actor_name == making end)
-    assert %{next_actor: nil, pending_move: nil, previous_actor: ^old} = Repo.reload(agent)
+    wait_until(fn -> Repo.reload(agent).sandbox_name == making end)
+    assert %{next_sandbox: nil, pending_move: nil, previous_sandbox: ^old} = Repo.reload(agent)
 
     wait_until(fn ->
       Enum.any?(FakeRunner.prompts(target(ctx, making)), &(&1 =~ "You've moved"))
@@ -244,13 +244,13 @@ defmodule Bree.EnvironmentsTest do
 
   test "a move carries the whole repository when its own work can't be restored", ctx do
     {task, agent} = start_task(ctx)
-    old = agent.actor_name
+    old = agent.sandbox_name
     {:ok, _} = MoveToEnvironment.call(tool(ctx, agent), %{"build_id" => ctx.next.id})
     FakeRunner.fail_restore()
     {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
 
-    wait_until(fn -> Repo.reload(agent).actor_name != old end)
-    new = Repo.reload(agent).actor_name
+    wait_until(fn -> Repo.reload(agent).sandbox_name != old end)
+    new = Repo.reload(agent).sandbox_name
 
     assert [{^old, ^new, %{repository: "local"}}, {^old, ^new, %{repository: "whole"}}] =
              FakeRunner.copies()
@@ -260,16 +260,16 @@ defmodule Bree.EnvironmentsTest do
 
   test "the git gateway knows the sandbox an agent is moving into", ctx do
     {_task, agent} = start_task(ctx)
-    Agents.update_agent!(Repo.reload(agent), next_actor: "t-next")
-    assert {%{id: id}, _org} = Bree.Agents.Lookup.by_actor(ctx.org.atespace, "t-next")
+    Agents.update_agent!(Repo.reload(agent), next_sandbox: "t-next")
+    assert {%{id: id}, _org} = Bree.Agents.Lookup.by_sandbox(ctx.org.atespace, "t-next")
     assert id == agent.id
-    assert Bree.Agents.Lookup.by_actor(ctx.org.atespace, "t-other") == nil
+    assert Bree.Agents.Lookup.by_sandbox(ctx.org.atespace, "t-other") == nil
     stop_servers()
   end
 
   test "a failed move leaves the agent where it was, and tells it", ctx do
     {task, agent} = start_task(ctx)
-    old = agent.actor_name
+    old = agent.sandbox_name
     {:ok, _} = MoveToEnvironment.call(tool(ctx, agent), %{"build_id" => ctx.next.id})
     FakeRunner.fail_archives("disk full")
     {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
@@ -282,7 +282,7 @@ defmodule Bree.EnvironmentsTest do
     assert prompt =~ "disk full"
     assert prompt =~ "You're still in the same sandbox"
     agent = Repo.reload(agent)
-    assert agent.actor_name == old
+    assert agent.sandbox_name == old
     assert agent.pending_move == nil
     assert Repo.reload(task).build_id == ctx.current.id
     stop_servers()
@@ -290,15 +290,15 @@ defmodule Bree.EnvironmentsTest do
 
   test "when the first run in the new sandbox fails, the agent moves back", ctx do
     {task, agent} = start_task(ctx)
-    old = agent.actor_name
+    old = agent.sandbox_name
     {:ok, _} = MoveToEnvironment.call(tool(ctx, agent), %{"build_id" => ctx.next.id})
     FakeRunner.fail_runs(1)
     {:ok, _} = Tasks.message(task, ctx.ada, "that's all", "human")
 
     wait_until(fn -> Enum.any?(FakeRunner.prompts(target(ctx, old)), &(&1 =~ "you're back")) end)
     agent = Repo.reload(agent)
-    assert agent.actor_name == old
-    assert agent.previous_actor == nil
+    assert agent.sandbox_name == old
+    assert agent.previous_sandbox == nil
     assert_receive {:deleted, new} when new != old, 1_000
 
     seqs = for e <- Agents.list_events(agent.id, 0, 1_000), do: e.seq
@@ -310,7 +310,7 @@ defmodule Bree.EnvironmentsTest do
     {_task, agent} = start_task(ctx)
     text = "version: 1\n"
 
-    FakeRunner.put_workspace(target(ctx, agent.actor_name), %{
+    FakeRunner.put_workspace(target(ctx, agent.sandbox_name), %{
       ".bree/environments/demo.yml" => text,
       "app.rb" => "x"
     })
@@ -335,13 +335,13 @@ defmodule Bree.EnvironmentsTest do
 
   test "a checkout runs once per task where the runner keeps keyed execs", ctx do
     {_task, plain} = start_task(ctx)
-    assert [checkout] = FakeRunner.execs(target(ctx, plain.actor_name))
+    assert [checkout] = FakeRunner.execs(target(ctx, plain.sandbox_name))
     refute Map.has_key?(checkout, :id)
 
     FakeRunner.features(["epoch", "exec_id"])
     {task, keyed} = start_task(ctx, "hold for the second task")
     id = "checkout-" <> task.id
-    assert [%{id: ^id}] = FakeRunner.execs(target(ctx, keyed.actor_name))
+    assert [%{id: ^id}] = FakeRunner.execs(target(ctx, keyed.sandbox_name))
     stop_servers()
   end
 
@@ -368,7 +368,7 @@ defmodule Bree.EnvironmentsTest do
 
     wait_until(fn ->
       Enum.any?(
-        FakeRunner.prompts(target(ctx, agent.actor_name)),
+        FakeRunner.prompts(target(ctx, agent.sandbox_name)),
         &(&1 =~ "you built from your workspace failed")
       )
     end)
@@ -442,7 +442,7 @@ defmodule Bree.EnvironmentsTest do
 
     wait_until(fn ->
       Enum.any?(
-        FakeRunner.prompts(target(ctx, agent.actor_name)),
+        FakeRunner.prompts(target(ctx, agent.sandbox_name)),
         &(&1 =~ "you built from your workspace failed")
       )
     end)

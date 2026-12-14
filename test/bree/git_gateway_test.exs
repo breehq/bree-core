@@ -4,7 +4,7 @@ defmodule Bree.GitGatewayTest do
   @moduletag :capture_log
 
   import Mox
-  alias Bree.{ActorJWT, Audit, Fixtures, Git, GitApp, InstanceSecrets, Repo, Scope}
+  alias Bree.{SandboxJWT, Audit, Fixtures, Git, GitApp, InstanceSecrets, Repo, Scope}
   alias Bree.Accounts.{Organization, Principal}
   alias Bree.Agents.Agent
   alias Bree.Conversations.{Conversation, Message}
@@ -83,13 +83,13 @@ defmodule Bree.GitGatewayTest do
 
         conv = Repo.insert!(%Conversation{org_id: org.id, created_by_id: owner.id})
 
-        agent = fn kind, actor ->
+        agent = fn kind, sandbox ->
           Repo.insert!(%Agent{
             org_id: org.id,
             conversation_id: conv.id,
             kind: kind,
             harness: "claude-code",
-            actor_name: actor,
+            sandbox_name: sandbox,
             status: "ready"
           })
         end
@@ -135,7 +135,7 @@ defmodule Bree.GitGatewayTest do
     Map.merge(ctx, %{org: org, owner: owner, ada: ada})
   end
 
-  defp token(ctx, actor \\ "task-1"), do: ActorJWT.token(ctx.org.atespace, actor)
+  defp token(ctx, sandbox \\ "task-1"), do: SandboxJWT.token(ctx.org.atespace, sandbox)
 
   # The agent acts for whoever sent it the latest message.
   defp acting_for(ctx, principal \\ nil) do
@@ -228,7 +228,7 @@ defmodule Bree.GitGatewayTest do
                      %{"repository_ids" => [555], "permissions" => %{"contents" => "write"}}}
   end
 
-  test "only the task's repository, only task agents, only verified actors", ctx do
+  test "only the task's repository, only task agents, only verified sandboxes", ctx do
     assert {:error, {:forbidden, _}} =
              Gateway.authorize(token(ctx), "github.com/acme/other", "git-upload-pack", nil)
 

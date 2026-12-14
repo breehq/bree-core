@@ -83,7 +83,7 @@ answers with a token for the person the agent acts for, limited to the
 repository and the branches its rules allow.
 
 **Tools (MCP).** The core serves Bree's tools at `/mcp`. Agents authenticate
-with the actor token Substrate's egress gateway adds to their requests, so the
+with the sandbox's identity token (Substrate's actor JWT), which the egress gateway adds to their requests, so the
 core knows which sandbox is calling, and every call is checked against policy
 and audited ([ADR 0018](https://github.com/breehq/bree/blob/main/docs/decisions/0018-mcp.md)).
 
@@ -98,7 +98,7 @@ a conversation. Only a mention reaches Bree
 ([ADR 0024](https://github.com/breehq/bree/blob/main/docs/decisions/0024-slack.md)).
 
 **Observability.** Logs are structured JSON with their correlation keys
-(organization, agent, run, actor, build), never secrets, so people and agents
+(organization, agent, run, sandbox, build), never secrets, so people and agents
 can debug Bree by querying them
 ([ADR 0015](https://github.com/breehq/bree/blob/main/docs/decisions/0015-observability.md)).
 

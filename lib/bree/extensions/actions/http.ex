@@ -226,7 +226,7 @@ defmodule Bree.Extensions.Actions.HTTP do
   defp audit(ctx, method, uri, status, secret) do
     Bree.Audit.record!(ctx.org_id, "extension.http",
       principal_id: Bree.Extensions.Actions.attributed(ctx),
-      subject: ctx.actor,
+      subject: ctx.instance,
       outcome: if(status in 200..299, do: "ok", else: "error"),
       data: %{
         extension: ctx.extension.name,

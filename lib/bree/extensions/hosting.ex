@@ -28,7 +28,7 @@ defmodule Bree.Extensions.Hosting do
   alias Bree.Extensions
 
   alias Bree.Extensions.{
-    Actor,
+    WorkflowInstance,
     Approvals,
     Delivery,
     Extension,
@@ -140,7 +140,7 @@ defmodule Bree.Extensions.Hosting do
                 extension: e.name,
                 version: v.digest,
                 version_status: v.status,
-                actor: w.actor_name,
+                sandbox: w.sandbox_name,
                 status: w.status,
                 error: w.error,
                 suspended: not is_nil(w.suspended_at),
@@ -356,7 +356,7 @@ defmodule Bree.Extensions.Hosting do
   # A throwaway sandbox of the build, with no egress, lists the extensions
   # and describes each.
   defp describe_build(org, build, spec) do
-    name = actor_name("xd")
+    name = sandbox_name("xd")
     target = {org.atespace, name}
 
     try do
@@ -366,7 +366,9 @@ defmodule Bree.Extensions.Hosting do
            names when is_list(names) <- index["extensions"] || {:error, "no extensions listed"} do
         Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
           with {:ok, raw} <-
-                 proxy_json(target, spec, :post, "/#{name}/describe", %{"protocol" => 1}),
+                 proxy_json(target, spec, :post, "/#{name}/describe", %{
+                   "protocol" => Bree.Extensions.Manifest.protocol()
+                 }),
                {:ok, manifest} <- Manifest.parse(raw),
                true <-
                  manifest["name"] == name ||
@@ -499,7 +501,7 @@ defmodule Bree.Extensions.Hosting do
             id: UUIDv7.generate(),
             org_id: org.id,
             version_id: version.id,
-            actor_name: actor_name("xw"),
+            sandbox_name: sandbox_name("xw"),
             status: "starting"
           })
 
@@ -620,17 +622,19 @@ defmodule Bree.Extensions.Hosting do
       org = Repo.get!(Organization, org_id)
       version = Repo.get!(Version, worker.version_id)
       build = version.build_id && Repo.get(Build, version.build_id)
-      target = {org.atespace, worker.actor_name}
+      target = {org.atespace, worker.sandbox_name}
       name = version.manifest["name"]
 
       result =
         with %Build{} <- build || {:error, "its build is gone"},
              {:ok, spec} <- worker_service(build),
              spec = put_in(spec, [Access.key("env", %{}), "BREE_EXTENSION"], name),
-             :ok <- create_sandbox(org, worker.actor_name, build, [Provisioner.core_rule()]),
+             :ok <- create_sandbox(org, worker.sandbox_name, build, [Provisioner.core_rule()]),
              {:ok, _} <- Runner.start_services(target, %{@service => spec}),
              {:ok, raw} <-
-               proxy_json(target, spec, :post, "/#{name}/describe", %{"protocol" => 1}),
+               proxy_json(target, spec, :post, "/#{name}/describe", %{
+                 "protocol" => Bree.Extensions.Manifest.protocol()
+               }),
              {:ok, manifest} <- Manifest.parse(raw),
              true <-
                Extensions.canonical(manifest) == Extensions.canonical(version.manifest) ||
@@ -644,7 +648,7 @@ defmodule Bree.Extensions.Hosting do
             Ecto.Changeset.change(worker, status: "ready", error: nil, last_active_at: now())
           )
 
-          Logger.info("extension worker #{worker.actor_name} is ready",
+          Logger.info("extension worker #{worker.sandbox_name} is ready",
             org_id: org_id,
             extension: name,
             version: version.digest
@@ -657,15 +661,15 @@ defmodule Bree.Extensions.Hosting do
           message = message(e)
 
           Repo.update!(Ecto.Changeset.change(worker, status: "failed", error: message))
-          discard(org.atespace, worker.actor_name)
+          discard(org.atespace, worker.sandbox_name)
 
           Audit.record!(org_id, "extension.worker_failed",
             subject: version,
             outcome: "error",
-            data: %{actor: worker.actor_name, error: message}
+            data: %{sandbox: worker.sandbox_name, error: message}
           )
 
-          Logger.error("extension worker #{worker.actor_name} failed: #{message}",
+          Logger.error("extension worker #{worker.sandbox_name} failed: #{message}",
             org_id: org_id,
             extension: name
           )
@@ -698,7 +702,7 @@ defmodule Bree.Extensions.Hosting do
         touch(worker)
 
         case Runner.proxy(
-               {org.atespace, worker.actor_name},
+               {org.atespace, worker.sandbox_name},
                :post,
                port(version),
                "/#{version.manifest["name"]}#{path}",
@@ -736,7 +740,7 @@ defmodule Bree.Extensions.Hosting do
   # A worker's sandbox holds nothing of its own: one that crashed or is gone
   # is replaced by a fresh one from the same build, under a new name.
   defp replace_if_lost(worker, version, org) do
-    case Substrate.get_actor(org.atespace, worker.actor_name) do
+    case Substrate.get_actor(org.atespace, worker.sandbox_name) do
       {:ok, %{state: :crashed} = a} ->
         replace(
           worker,
@@ -758,10 +762,11 @@ defmodule Bree.Extensions.Hosting do
     {n, _} =
       Repo.update_all(
         from(w in HostedWorker,
-          where: w.id == ^worker.id and w.actor_name == ^worker.actor_name and w.status == ^from
+          where:
+            w.id == ^worker.id and w.sandbox_name == ^worker.sandbox_name and w.status == ^from
         ),
         set: [
-          actor_name: actor_name("xw"),
+          sandbox_name: sandbox_name("xw"),
           status: "starting",
           error: reason,
           suspended_at: nil,
@@ -776,16 +781,16 @@ defmodule Bree.Extensions.Hosting do
       Audit.record!(org.id, "extension.worker_replaced",
         subject: version,
         outcome: "error",
-        data: %{actor: worker.actor_name, replacement: fresh.actor_name, reason: reason}
+        data: %{sandbox: worker.sandbox_name, replacement: fresh.sandbox_name, reason: reason}
       )
 
       Logger.warning(
-        "extension worker #{worker.actor_name} replaced by #{fresh.actor_name}: #{reason}",
+        "extension worker #{worker.sandbox_name} replaced by #{fresh.sandbox_name}: #{reason}",
         org_id: org.id,
         extension: version.manifest["name"]
       )
 
-      discard(org.atespace, worker.actor_name)
+      discard(org.atespace, worker.sandbox_name)
     end
 
     :ok
@@ -828,14 +833,14 @@ defmodule Bree.Extensions.Hosting do
   """
   def worker_of?(%Extension{} = ext, version_id, %Organization{atespace: atespace}, %{
         atespace: atespace,
-        actor: actor
+        sandbox: sandbox
       }) do
     query =
       from w in HostedWorker,
         join: v in Version,
         on: v.id == w.version_id,
         where:
-          v.extension_id == ^ext.id and w.actor_name == ^actor and
+          v.extension_id == ^ext.id and w.sandbox_name == ^sandbox and
             w.status in ["ready", "retired"]
 
     query = if version_id, do: where(query, [w], w.version_id == ^version_id), else: query
@@ -881,10 +886,10 @@ defmodule Bree.Extensions.Hosting do
     cond do
       worker.status == "retired" and
           DateTime.diff(now(), worker.retired_at, :millisecond) > grace_ms ->
-        case Substrate.delete_actor(atespace, worker.actor_name) do
+        case Substrate.delete_actor(atespace, worker.sandbox_name) do
           {:ok, _} -> set(worker, status: "deleted")
           {:error, %Substrate.Error{code: :not_found}} -> set(worker, status: "deleted")
-          {:error, e} -> Logger.warning("deleting #{worker.actor_name} failed: #{message(e)}")
+          {:error, e} -> Logger.warning("deleting #{worker.sandbox_name} failed: #{message(e)}")
         end
 
       worker.status in ["ready", "failed"] and not live? ->
@@ -909,7 +914,7 @@ defmodule Bree.Extensions.Hosting do
     if leased_to?(version) do
       :ok
     else
-      Logger.info("suspending #{worker.actor_name}, a retired extension worker",
+      Logger.info("suspending #{worker.sandbox_name}, a retired extension worker",
         org_id: worker.org_id,
         extension: version.manifest["name"],
         version: version.digest
@@ -922,10 +927,10 @@ defmodule Bree.Extensions.Hosting do
   defp freeze_retired(_worker, _version, _atespace), do: :ok
 
   defp suspend(worker, atespace) do
-    case Substrate.suspend_actor(atespace, worker.actor_name, :async) do
+    case Substrate.suspend_actor(atespace, worker.sandbox_name, :async) do
       {:ok, _} -> set(worker, suspended_at: now())
       {:error, %Substrate.Error{code: :not_found}} -> set(worker, suspended_at: now())
-      {:error, e} -> Logger.warning("suspending #{worker.actor_name} failed: #{message(e)}")
+      {:error, e} -> Logger.warning("suspending #{worker.sandbox_name} failed: #{message(e)}")
     end
   end
 
@@ -942,7 +947,7 @@ defmodule Bree.Extensions.Hosting do
     now = Bree.Clock.now()
 
     Repo.exists?(
-      from a in Actor,
+      from a in WorkflowInstance,
         left_join: d in Delivery,
         on: d.id == a.lease_delivery_id,
         where:
@@ -953,7 +958,7 @@ defmodule Bree.Extensions.Hosting do
 
   ## Helpers
 
-  defp actor_name(prefix) do
+  defp sandbox_name(prefix) do
     prefix <> "-" <> (:crypto.strong_rand_bytes(8) |> Base.encode32(case: :lower, padding: false))
   end
 

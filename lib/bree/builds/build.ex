@@ -39,7 +39,7 @@ defmodule Bree.Builds.Build do
     field :template, :string
     field :warm_tag, :string
     # The sandbox its warm stage runs in, while it does.
-    field :warm_actor, :string
+    field :warm_sandbox, :string
     field :error, :string
     field :finished_at, :utc_datetime_usec
     timestamps()

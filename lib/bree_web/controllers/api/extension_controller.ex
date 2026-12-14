@@ -2,8 +2,8 @@ defmodule BreeWeb.Api.ExtensionController do
   @moduledoc """
   An organization's extensions (ADR 0030), for people: what's installed and
   what it may do, registering a worker, approving or declining what a
-  version needs, pausing, the actors and their deliveries, and parked
-  actors. Approving needs a person's token with the setup scope: agents
+  version needs, pausing, the workflow instances and their deliveries, and parked
+  workflow instances. Approving needs a person's token with the setup scope: agents
   have none.
   """
   use BreeWeb, :controller
@@ -11,7 +11,17 @@ defmodule BreeWeb.Api.ExtensionController do
   import BreeWeb.Api.Auth
   import Ecto.Query
   alias Bree.{Extensions, Repo}
-  alias Bree.Extensions.{Actor, Approvals, Catalog, Delivery, Journal, Manifest, Version}
+
+  alias Bree.Extensions.{
+    WorkflowInstance,
+    Approvals,
+    Catalog,
+    Delivery,
+    Journal,
+    Manifest,
+    Version
+  }
+
   alias BreeWeb.Api.Errors
 
   plug :require_scope,
@@ -70,7 +80,7 @@ defmodule BreeWeb.Api.ExtensionController do
                   end
                 end),
               manifest: v && v.manifest,
-              parked: Enum.map(Extensions.actors(e, %{status: "parked"}), &actor/1)
+              parked: Enum.map(Extensions.workflow_instances(e, %{status: "parked"}), &instance/1)
             })
         })
     end
@@ -212,37 +222,43 @@ defmodule BreeWeb.Api.ExtensionController do
   defp toggle(conn, {:error, :not_found}),
     do: Errors.send_error(conn, 404, "not_found", "no such extension")
 
-  def actors(conn, %{"name" => name} = params) do
+  def workflow_instances(conn, %{"name" => name} = params) do
     case Extensions.get(conn.assigns.scope, name) do
       nil ->
         Errors.send_error(conn, 404, "not_found", "no extension #{name}")
 
       e ->
         json(conn, %{
-          actors:
+          workflow_instances:
             Enum.map(
-              Extensions.actors(e, %{status: params["status"], type: params["type"]}),
-              &actor/1
+              Extensions.workflow_instances(e, %{status: params["status"], type: params["type"]}),
+              &instance/1
             )
         })
     end
   end
 
-  def actor_show(conn, %{"id" => _}) when conn.assigns.scope.principal.role != "owner",
-    do: Errors.send_error(conn, 403, "forbidden", "an actor's state and calls are for owners")
+  def workflow_instance(conn, %{"id" => _}) when conn.assigns.scope.principal.role != "owner",
+    do:
+      Errors.send_error(
+        conn,
+        403,
+        "forbidden",
+        "a workflow instance's state and calls are for owners"
+      )
 
-  def actor_show(conn, %{"id" => id}) do
+  def workflow_instance(conn, %{"id" => id}) do
     case Ecto.UUID.cast(id)
          |> then(fn
-           {:ok, id} -> Repo.get(Actor, id)
+           {:ok, id} -> Repo.get(WorkflowInstance, id)
            _ -> nil
          end) do
       nil ->
-        Errors.send_error(conn, 404, "not_found", "no actor #{id}")
+        Errors.send_error(conn, 404, "not_found", "no workflow instance #{id}")
 
       a ->
         json(conn, %{
-          actor: Map.put(actor(a), :state, a.state),
+          workflow_instance: Map.put(instance(a), :state, a.state),
           deliveries: Enum.map(Extensions.deliveries(a), &delivery/1)
         })
     end
@@ -251,13 +267,13 @@ defmodule BreeWeb.Api.ExtensionController do
   def unpark(conn, %{"id" => id} = params) do
     case Extensions.unpark(conn.assigns.scope, id, skip: params["skip"] in [true, "true"]) do
       {:ok, a} ->
-        json(conn, %{actor: actor(a)})
+        json(conn, %{workflow_instance: instance(a)})
 
       {:error, :not_parked} ->
-        Errors.send_error(conn, 409, "conflict", "the actor isn't parked")
+        Errors.send_error(conn, 409, "conflict", "the workflow instance isn't parked")
 
       {:error, :not_found} ->
-        Errors.send_error(conn, 404, "not_found", "no actor #{id}")
+        Errors.send_error(conn, 404, "not_found", "no workflow instance #{id}")
 
       {:error, :not_an_owner} ->
         Errors.send_error(conn, 403, "forbidden", "only an owner can unpark")
@@ -314,10 +330,10 @@ defmodule BreeWeb.Api.ExtensionController do
       subscriptions:
         v &&
           for(
-            a <- v.manifest["actors"],
+            a <- v.manifest["workflow_instances"],
             s <- a["subscriptions"],
             do: %{
-              actor: a["type"],
+              workflow_instance_type: a["type"],
               id: s["id"],
               source: s["source"],
               type: s["type"],
@@ -346,7 +362,7 @@ defmodule BreeWeb.Api.ExtensionController do
 
   defp lines(pairs), do: Enum.map(pairs, fn {area, detail} -> %{area: area, detail: detail} end)
 
-  defp actor(a),
+  defp instance(a),
     do: %{
       id: a.id,
       type: a.type,

@@ -36,15 +36,19 @@ defmodule Bree.Events.Tasks do
         payload: Map.merge(Bree.Extensions.Actions.Tasks.view(task), extra)
       })
 
-    # The actor that started the task hears how it goes directly.
+    # The workflow instance that started the task hears how it goes directly.
     if origin do
       Repo.transact(fn ->
         Bree.Extensions.Router.insert_delivery(
-          %{id: origin.actor_id, org_id: task.org_id, extension_id: origin.extension_id},
+          %{
+            id: origin.workflow_instance_id,
+            org_id: task.org_id,
+            extension_id: origin.extension_id
+          },
           %{kind: "task", dedupe: "task:#{event.id}", event_id: event.id, event_seq: event.seq}
         )
 
-        Bree.Extensions.Deliveries.wake_id(task.org_id, origin.actor_id)
+        Bree.Extensions.Deliveries.wake_id(task.org_id, origin.workflow_instance_id)
         {:ok, :ok}
       end)
     end
@@ -62,7 +66,7 @@ defmodule Bree.Events.Tasks do
             "member" => true
           },
           "extension" => origin.extension,
-          "actor_id" => origin.actor_id,
+          "workflow_instance_id" => origin.workflow_instance_id,
           "task_id" => task.id,
           "event_id" => origin.event_id,
           "hops" => origin.hops

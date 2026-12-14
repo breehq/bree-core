@@ -5,7 +5,7 @@ defmodule Bree.ExtensionsTest do
   alias Bree.{Events, Extensions, Repo, Scope}
 
   alias Bree.Extensions.{
-    Actor,
+    WorkflowInstance,
     Conditions,
     Deliveries,
     Delivery,
@@ -48,12 +48,14 @@ defmodule Bree.ExtensionsTest do
   defp route_and_run(ctx) do
     Router.route(ctx.org.id)
 
-    for a <- Repo.all(Actor), a.status == "active", do: Deliveries.run(ctx.org.id, a.id)
+    for a <- Repo.all(WorkflowInstance),
+        a.status == "active",
+        do: Deliveries.run(ctx.org.id, a.id)
 
     :ok
   end
 
-  defp actor(key), do: Repo.one(from a in Actor, where: a.key == ^key)
+  defp instance(key), do: Repo.one(from a in WorkflowInstance, where: a.key == ^key)
 
   describe "conditions and keys" do
     test "match payload and envelope paths, arrays and every operator" do
@@ -175,10 +177,10 @@ defmodule Bree.ExtensionsTest do
   end
 
   describe "delivery" do
-    test "a starter creates an actor, which keeps its state and gets continuations in order",
+    test "a starter creates a workflow instance, which keeps its state and gets continuations in order",
          ctx do
       install(ctx, manifest(), fn body ->
-        state = body["actor"]["state"] || %{"seen" => []}
+        state = body["workflow_instance"]["state"] || %{"seen" => []}
         %{"state" => %{"seen" => state["seen"] ++ [body["delivery"]["subscription"]]}}
       end)
 
@@ -187,22 +189,25 @@ defmodule Bree.ExtensionsTest do
       github(ctx, "pull_request_review", pull_request("submitted", 8))
       route_and_run(ctx)
 
-      a = actor("pr:555#7")
+      a = instance("pr:555#7")
       assert a.created
       assert a.state == %{"seen" => ["opened", "review"]}
-      assert actor("pr:555#8") == nil
+      assert instance("pr:555#8") == nil
 
       assert_received {:handled,
-                       %{"actor" => %{"new" => true}, "event" => %{"seq" => _, "payload" => _}}}
+                       %{
+                         "workflow_instance" => %{"new" => true},
+                         "event" => %{"seq" => _, "payload" => _}
+                       }}
     end
 
-    test "events from non-members don't start actors; members' and Bree's do", ctx do
+    test "events from non-members don't start workflow instances; members' and Bree's do", ctx do
       install(ctx)
       github(ctx, "pull_request", pull_request("opened", 1, sender: "stranger"))
       github(ctx, "pull_request", pull_request("opened", 2, sender: "ada"))
       route_and_run(ctx)
-      assert actor("pr:555#1") == nil
-      assert actor("pr:555#2")
+      assert instance("pr:555#1") == nil
+      assert instance("pr:555#2")
     end
 
     test "events about repositories an extension wasn't granted don't reach it", ctx do
@@ -212,28 +217,30 @@ defmodule Bree.ExtensionsTest do
       assert Repo.all(Delivery) == []
     end
 
-    test "a declined new actor isn't created", ctx do
+    test "a declined new workflow instance isn't created", ctx do
       install(ctx, manifest(), fn _ -> %{"decline" => true} end)
       github(ctx, "pull_request", pull_request("opened", 1))
       route_and_run(ctx)
-      assert Repo.all(Actor) == []
+      assert Repo.all(WorkflowInstance) == []
     end
 
-    test "done frees the actor's keys: a later starter makes a new actor", ctx do
+    test "done frees the workflow instance's keys: a later starter makes a new workflow instance",
+         ctx do
       install(ctx, manifest(), fn _ -> %{"done" => true} end)
       github(ctx, "pull_request", pull_request("opened", 1))
       route_and_run(ctx)
-      first = Repo.one!(Actor)
+      first = Repo.one!(WorkflowInstance)
       assert first.status == "done"
 
       github(ctx, "pull_request", pull_request("opened", 1))
       route_and_run(ctx)
-      assert [_, _] = Repo.all(Actor)
+      assert [_, _] = Repo.all(WorkflowInstance)
     end
 
     test "a result arriving after the lease moved on is discarded", ctx do
       install(ctx, manifest(), fn body ->
-        Repo.update_all(from(a in Actor, where: a.id == ^body["actor"]["id"]),
+        Repo.update_all(
+          from(a in WorkflowInstance, where: a.id == ^body["workflow_instance"]["id"]),
           inc: [lease_attempt: 1]
         )
 
@@ -242,12 +249,13 @@ defmodule Bree.ExtensionsTest do
 
       github(ctx, "pull_request", pull_request("opened", 1))
       route_and_run(ctx)
-      a = actor("pr:555#1")
+      a = instance("pr:555#1")
       refute a.state
       assert Repo.one!(Delivery).status == "pending"
     end
 
-    test "failing deliveries are retried, then park the actor until an owner acts", ctx do
+    test "failing deliveries are retried, then park the workflow instance until an owner acts",
+         ctx do
       Application.put_env(
         :bree,
         Bree.Extensions.Deliveries,
@@ -270,9 +278,9 @@ defmodule Bree.ExtensionsTest do
 
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)
-      a = Repo.one!(Actor)
+      a = Repo.one!(WorkflowInstance)
       for _ <- 1..3, do: Deliveries.run(ctx.org.id, a.id)
-      a = Repo.get!(Actor, a.id)
+      a = Repo.get!(WorkflowInstance, a.id)
       assert a.status == "parked"
       assert a.parked_reason =~ "boom"
 
@@ -283,7 +291,7 @@ defmodule Bree.ExtensionsTest do
 
       {:ok, _} = Extensions.unpark(ctx.scope, a.id, skip: true)
       Deliveries.run(ctx.org.id, a.id)
-      a = Repo.get!(Actor, a.id)
+      a = Repo.get!(WorkflowInstance, a.id)
       assert a.status == "active"
       assert a.state == %{"reviewed" => true}
     end
@@ -307,16 +315,16 @@ defmodule Bree.ExtensionsTest do
                          kind: "extension.event",
                          type: "pull_request",
                          action: "opened",
-                         actors: 1
+                         workflow_instances: 1
                        }}
 
-      assert_received {:activity, %{kind: "extension.queued", actor: "pr:555#7"}}
+      assert_received {:activity, %{kind: "extension.queued", workflow_instance_key: "pr:555#7"}}
 
       assert_received {:activity,
                        %{
                          kind: "extension.delivery",
                          phase: "started",
-                         actor: "pr:555#7",
+                         workflow_instance_key: "pr:555#7",
                          event: "github pull_request.opened"
                        }}
 
@@ -325,7 +333,7 @@ defmodule Bree.ExtensionsTest do
 
       snap = Bree.Extensions.Feed.snapshot(ctx.org.id, DateTime.add(DateTime.utc_now(), -60))
       assert [%{name: "review-loop", status: "active", pending: []}] = snap.extensions
-      assert [%{key: "pr:555#7", status: "active", busy: false}] = snap.actors
+      assert [%{key: "pr:555#7", status: "active", busy: false}] = snap.workflow_instances
       assert [%{status: "done", type: "pull_request", action: "opened"}] = snap.deliveries
     end
 
@@ -351,7 +359,7 @@ defmodule Bree.ExtensionsTest do
 
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)
-      a = Repo.one!(Actor)
+      a = Repo.one!(WorkflowInstance)
       Deliveries.run(ctx.org.id, a.id)
 
       # Each call says which attempt of its delivery made it.
@@ -365,13 +373,19 @@ defmodule Bree.ExtensionsTest do
       assert [%{status: "pending", attempts: 2, next_at: %DateTime{}, error: "" <> _}] =
                snap.deliveries
 
-      assert_received {:activity, %{kind: "extension.lifecycle", action: "actor_parked"}}
+      assert_received {:activity,
+                       %{kind: "extension.lifecycle", action: "workflow_instance_parked"}}
+
       assert_received {:activity, %{kind: "extension.delivery", phase: "parked"}}
 
       {:ok, _} = Extensions.unpark(ctx.scope, a.id, skip: true)
 
       assert_received {:activity,
-                       %{kind: "extension.lifecycle", action: "actor_unparked", actor: "pr:555#1"}}
+                       %{
+                         kind: "extension.lifecycle",
+                         action: "workflow_instance_unparked",
+                         workflow_instance_key: "pr:555#1"
+                       }}
     end
   end
 
@@ -417,7 +431,7 @@ defmodule Bree.ExtensionsTest do
       github(ctx, "pull_request", pull_request("opened", 1))
       route_and_run(ctx)
 
-      assert actor("pr:555#1").state == %{"step" => "ci passed: success"}
+      assert instance("pr:555#1").state == %{"step" => "ci passed: success"}
       assert Repo.all(Wait) == []
       assert Repo.all(Bree.Extensions.Timer) == []
     end
@@ -453,7 +467,7 @@ defmodule Bree.ExtensionsTest do
       Bree.Clock.advance(3_601_000)
       assert Timers.fire_due(ctx.org.id) == 1
       route_and_run(ctx)
-      assert actor("pr:555#1").state == %{"expired" => "ci"}
+      assert instance("pr:555#1").state == %{"expired" => "ci"}
 
       github(ctx, "check_suite", %{
         "action" => "completed",
@@ -482,7 +496,7 @@ defmodule Bree.ExtensionsTest do
       Bree.Clock.advance(61_000)
       assert Timers.fire_due(ctx.org.id) == 1
       route_and_run(ctx)
-      assert actor("pr:555#1").state == %{"nudged" => "nudge"}
+      assert instance("pr:555#1").state == %{"nudged" => "nudge"}
     end
   end
 
@@ -491,8 +505,8 @@ defmodule Bree.ExtensionsTest do
          ctx do
       manifest =
         manifest(%{
-          "actors" => [
-            hd(manifest()["actors"]),
+          "workflow_instances" => [
+            hd(manifest()["workflow_instances"]),
             %{"type" => "audit", "subscriptions" => []}
           ]
         })
@@ -500,14 +514,14 @@ defmodule Bree.ExtensionsTest do
       attempts = :counters.new(1, [])
 
       install(ctx, manifest, fn body ->
-        case body["actor"]["type"] do
+        case body["workflow_instance"]["type"] do
           "pull_request" ->
             :counters.add(attempts, 1, 1)
 
             {:ok, _} =
               act(
                 body,
-                "actors.emit",
+                "workflow_instances.emit",
                 %{"type" => "audit", "key" => "log", "create" => true, "payload" => %{"pr" => 1}},
                 1
               )
@@ -523,17 +537,20 @@ defmodule Bree.ExtensionsTest do
 
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)
-      pr = actor("pr:555#1")
+      pr = instance("pr:555#1")
       Deliveries.run(ctx.org.id, pr.id)
       Deliveries.run(ctx.org.id, pr.id)
-      audit = actor("log")
+      audit = instance("log")
       Deliveries.run(ctx.org.id, audit.id)
 
       assert :counters.get(attempts, 1) == 2
       assert Repo.aggregate(from(d in Delivery, where: d.kind == "emitted"), :count) == 1
-      assert actor("log").state == %{"got" => %{"pr" => 1}}
-      [call] = Journal.calls(Repo.one!(from d in Delivery, where: d.actor_id == ^pr.id).id)
-      assert call.action == "actors.emit" and call.status == "done"
+      assert instance("log").state == %{"got" => %{"pr" => 1}}
+
+      [call] =
+        Journal.calls(Repo.one!(from d in Delivery, where: d.workflow_instance_id == ^pr.id).id)
+
+      assert call.action == "workflow_instances.emit" and call.status == "done"
     end
 
     test "a different call at a journaled position is refused as nondeterministic", ctx do
@@ -542,17 +559,20 @@ defmodule Bree.ExtensionsTest do
       install(
         ctx,
         manifest(%{
-          "actors" => [hd(manifest()["actors"]), %{"type" => "audit", "subscriptions" => []}]
+          "workflow_instances" => [
+            hd(manifest()["workflow_instances"]),
+            %{"type" => "audit", "subscriptions" => []}
+          ]
         }),
         fn body ->
-          if body["actor"]["type"] == "pull_request" do
+          if body["workflow_instance"]["type"] == "pull_request" do
             :counters.add(attempts, 1, 1)
             n = :counters.get(attempts, 1)
 
             result =
               act(
                 body,
-                "actors.emit",
+                "workflow_instances.emit",
                 %{"type" => "audit", "key" => "k#{n}", "create" => true},
                 1
               )
@@ -567,7 +587,7 @@ defmodule Bree.ExtensionsTest do
 
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)
-      pr = actor("pr:555#1")
+      pr = instance("pr:555#1")
       Deliveries.run(ctx.org.id, pr.id)
       Deliveries.run(ctx.org.id, pr.id)
       assert_received {:result, 2, {:error, "nondeterministic", _}}
@@ -585,10 +605,10 @@ defmodule Bree.ExtensionsTest do
       assert {:error, :stale} = Bree.Extensions.Actions.authenticate(token)
     end
 
-    test "keys.claim adds a key, catches up on routed events, and refuses another actor's key",
+    test "keys.claim adds a key, catches up on routed events, and refuses another workflow instance's key",
          ctx do
       install(ctx, manifest(), fn body ->
-        case {body["actor"]["key"], body["delivery"]["subscription"]} do
+        case {body["workflow_instance"]["key"], body["delivery"]["subscription"]} do
           {"pr:555#1", "opened"} ->
             # PR 2's review was routed before this claim: it's still delivered.
             github(ctx, "pull_request_review", pull_request("submitted", 2))
@@ -610,7 +630,7 @@ defmodule Bree.ExtensionsTest do
       github(ctx, "pull_request", pull_request("opened", 1))
       route_and_run(ctx)
       route_and_run(ctx)
-      assert actor("pr:555#1").state == %{"reviewed_via_claim" => 2}
+      assert instance("pr:555#1").state == %{"reviewed_via_claim" => 2}
     end
   end
 
@@ -618,7 +638,7 @@ defmodule Bree.ExtensionsTest do
     defp linear_manifest do
       manifest(%{
         "name" => "linear-flow",
-        "actors" => [
+        "workflow_instances" => [
           %{
             "type" => "issue",
             "subscriptions" => [
@@ -697,7 +717,7 @@ defmodule Bree.ExtensionsTest do
       assert :duplicate = Connectors.receive("acme", "linear-flow", "linear", headers, body)
       route_and_run(ctx)
 
-      assert actor("linear:ENG-1").state == %{"title" => "Fix it", "connector" => "linear"}
+      assert instance("linear:ENG-1").state == %{"title" => "Fix it", "connector" => "linear"}
 
       assert [%{type: "Issue", action: "update", source: "connector"}] =
                Repo.all(Bree.Events.Event)
@@ -710,12 +730,12 @@ defmodule Bree.ExtensionsTest do
       ext = Repo.one!(Bree.Extensions.Extension)
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)
-      actor = Repo.one!(Actor)
+      instance = Repo.one!(WorkflowInstance)
 
       act_ctx = %Bree.Extensions.Actions.Context{
         org_id: ctx.org.id,
         extension: ext,
-        actor: actor,
+        instance: instance,
         hops: 0,
         event_id: nil
       }

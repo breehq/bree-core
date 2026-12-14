@@ -28,13 +28,13 @@ defmodule Bree.NetworkTest do
       conv =
         Repo.insert!(%Bree.Conversations.Conversation{org_id: org.id, created_by_id: owner.id})
 
-      agent = fn kind, actor ->
+      agent = fn kind, sandbox ->
         Repo.insert!(%Agent{
           org_id: org.id,
           conversation_id: conv.id,
           kind: kind,
           harness: "claude-code",
-          actor_name: actor,
+          sandbox_name: sandbox,
           status: "ready"
         })
       end
@@ -258,8 +258,8 @@ defmodule Bree.NetworkTest do
     test "apply to their kinds and repositories, and re-apply to running sandboxes", ctx do
       test = self()
 
-      stub(Bree.SubstrateMock, :put_egress_policy, fn "bree-acme", actor, rules ->
-        send(test, {:policy, actor, rules})
+      stub(Bree.SubstrateMock, :put_egress_policy, fn "bree-acme", sandbox, rules ->
+        send(test, {:policy, sandbox, rules})
         {:ok, %{}}
       end)
 
@@ -377,8 +377,8 @@ defmodule Bree.NetworkTest do
       test = self()
       Phoenix.PubSub.subscribe(Bree.PubSub, Bree.Activity.topic(ctx.org.id))
 
-      stub(Bree.SubstrateMock, :put_egress_policy, fn _, actor, rules ->
-        send(test, {:policy, actor, rules})
+      stub(Bree.SubstrateMock, :put_egress_policy, fn _, sandbox, rules ->
+        send(test, {:policy, sandbox, rules})
         {:ok, %{}}
       end)
 
@@ -531,8 +531,8 @@ defmodule Bree.NetworkTest do
 
       test = self()
 
-      stub(Bree.SubstrateMock, :put_egress_policy, fn _, actor, rules ->
-        send(test, {:policy, actor, rules})
+      stub(Bree.SubstrateMock, :put_egress_policy, fn _, sandbox, rules ->
+        send(test, {:policy, sandbox, rules})
         {:ok, %{}}
       end)
 

@@ -3,7 +3,7 @@ defmodule Bree.Extensions.Retention do
   How long extension data is kept (ADR 0030): raw events 72 hours by
   default, except those a pending delivery still needs; finished deliveries
   and their journal 30 days (a pending delivery's journal stays, so a retry
-  never repeats an effect); done actors, finished agent runs and used or
+  never repeats an effect); done workflow instances, finished agent runs and used or
   orphaned intents 30 days; budget slots a day; the record of what an
   extension made on GitHub 90 days.
   """
@@ -56,7 +56,7 @@ defmodule Bree.Extensions.Retention do
       )
 
       batch(
-        "DELETE FROM extension_actors WHERE id IN (SELECT id FROM extension_actors WHERE status = 'done' AND done_at < $1 LIMIT 1000)",
+        "DELETE FROM extension_workflow_instances WHERE id IN (SELECT id FROM extension_workflow_instances WHERE status = 'done' AND done_at < $1 LIMIT 1000)",
         [old]
       )
 
@@ -70,7 +70,7 @@ defmodule Bree.Extensions.Retention do
         DELETE FROM extension_intents WHERE id IN (
           SELECT i.id FROM extension_intents i
           WHERE i.inserted_at < $1
-            AND (i.used_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM extension_actors a WHERE a.id = i.actor_id AND a.status <> 'done'))
+            AND (i.used_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM extension_workflow_instances a WHERE a.id = i.workflow_instance_id AND a.status <> 'done'))
           LIMIT 5000)
         """,
         [old]

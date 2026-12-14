@@ -1,5 +1,5 @@
-defmodule Bree.ActorJWT do
-  @moduledoc "Signs actor JWTs for tests with the key whose public half is in config/test.exs."
+defmodule Bree.SandboxJWT do
+  @moduledoc "Signs sandboxes' actor JWTs for tests with the key whose public half is in config/test.exs."
 
   @test_key %{
     "kty" => "EC",
@@ -11,13 +11,13 @@ defmodule Bree.ActorJWT do
 
   def key, do: JOSE.JWK.from_map(@test_key)
 
-  def claims(atespace, actor, overrides \\ %{}) do
+  def claims(atespace, sandbox, overrides \\ %{}) do
     now = System.system_time(:second)
 
     Map.merge(
       %{
         "iss" => "https://idp.ate-system.svc",
-        "sub" => "actor/#{atespace}/#{actor}",
+        "sub" => "actor/#{atespace}/#{sandbox}",
         "aud" => ["bree-core"],
         "iat" => now,
         "nbf" => now - 300,
@@ -25,7 +25,7 @@ defmodule Bree.ActorJWT do
         "jti" => "test",
         "actor.ate.dev" => %{
           "atespace" => atespace,
-          "actorName" => actor,
+          "actorName" => sandbox,
           "actorUID" => "00000000-0000-0000-0000-000000000001"
         }
       },
@@ -40,5 +40,6 @@ defmodule Bree.ActorJWT do
     token
   end
 
-  def token(atespace, actor, overrides \\ %{}), do: atespace |> claims(actor, overrides) |> sign()
+  def token(atespace, sandbox, overrides \\ %{}),
+    do: atespace |> claims(sandbox, overrides) |> sign()
 end

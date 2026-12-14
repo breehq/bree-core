@@ -29,7 +29,7 @@ defmodule Bree.Agents do
     do: Repo.after_commit(fn -> Phoenix.PubSub.broadcast(@pubsub, topic(agent_id), message) end)
 
   @doc """
-  Creates a pending agent. The actor is created when the agent's server first
+  Creates a pending agent. The sandbox is created when the agent's server first
   runs. Front agents belong to a conversation; task agents to their task.
   """
   def create_agent!(%Organization{} = org, conversation_id, kind, opts \\ [])
@@ -40,16 +40,16 @@ defmodule Bree.Agents do
       kind: kind,
       harness: opts[:harness] || "claude-code",
       model: opts[:model],
-      actor_name: actor_name(kind),
+      sandbox_name: sandbox_name(kind),
       status: "pending"
     })
   end
 
   @doc """
-  A new actor name for an agent of `kind`. One a coordinator makes for itself
+  A new sandbox name for an agent of `kind`. One a coordinator makes for itself
   carries the `epoch` it made it at (ADR 0028).
   """
-  def actor_name(kind, epoch \\ nil) do
+  def sandbox_name(kind, epoch \\ nil) do
     suffix = :crypto.strong_rand_bytes(8) |> Base.encode32(case: :lower, padding: false)
     "#{String.first(kind)}-#{suffix}" <> if(epoch, do: "-e#{epoch}", else: "")
   end
@@ -169,7 +169,7 @@ defmodule Bree.Agents do
 
     Bree.Activity.publish(agent.org_id, "run.started", %{
       agent_id: agent.id,
-      actor: agent.actor_name,
+      sandbox: agent.sandbox_name,
       agent_kind: agent.kind,
       run_id: run.id
     })
@@ -396,42 +396,49 @@ defmodule Bree.Agents do
       :busy
     else
       atespace = Repo.get!(Organization, agent.org_id).atespace
-      actors = Enum.reject([agent.actor_name, agent.previous_actor, agent.next_actor], &is_nil/1)
+
+      sandboxes =
+        Enum.reject([agent.sandbox_name, agent.previous_sandbox, agent.next_sandbox], &is_nil/1)
+
       meta = [org_id: agent.org_id, agent_id: agent.id, agent_kind: agent.kind]
       Bree.Claims.check_now!()
 
-      case Enum.find_value(actors, &delete_actor(atespace, &1)) do
+      case Enum.find_value(sandboxes, &delete_sandbox(atespace, &1)) do
         nil ->
           Repo.transact(fn ->
-            update_agent!(agent, status: "deleted", previous_actor: nil, next_actor: nil)
+            update_agent!(agent, status: "deleted", previous_sandbox: nil, next_sandbox: nil)
 
             Audit.record!(agent.org_id, "agent.sandbox_deleted",
               principal_id: principal.id,
               agent_id: agent.id,
               subject: agent,
-              data: %{actors: actors, reason: reason}
+              data: %{sandboxes: sandboxes, reason: reason}
             )
 
             {:ok, :ok}
           end)
 
-          Logger.info("sandbox deleted: #{reason}", meta ++ [actor: agent.actor_name])
+          Logger.info("sandbox deleted: #{reason}", meta ++ [sandbox: agent.sandbox_name])
           :ok
 
-        {actor, message} ->
-          Logger.error("deleting sandbox #{actor} failed: #{message}", meta ++ [actor: actor])
-          {:error, "deleting sandbox #{actor} failed: #{message}"}
+        {sandbox, message} ->
+          Logger.error(
+            "deleting sandbox #{sandbox} failed: #{message}",
+            meta ++ [sandbox: sandbox]
+          )
+
+          {:error, "deleting sandbox #{sandbox} failed: #{message}"}
       end
     end
   end
 
-  # Nil once the actor is gone, whether or not it was there.
-  defp delete_actor(atespace, actor) do
-    case Bree.Substrate.delete_actor(atespace, actor) do
+  # Nil once the sandbox is gone, whether or not it was there.
+  defp delete_sandbox(atespace, sandbox) do
+    case Bree.Substrate.delete_actor(atespace, sandbox) do
       {:ok, _} -> nil
       {:error, %Bree.Substrate.Error{code: :not_found}} -> nil
-      {:error, %{message: message}} -> {actor, message}
-      {:error, other} -> {actor, inspect(other)}
+      {:error, %{message: message}} -> {sandbox, message}
+      {:error, other} -> {sandbox, inspect(other)}
     end
   end
 
@@ -446,7 +453,7 @@ defmodule Bree.Agents do
       Repo.all(
         from a in Agent,
           where:
-            a.org_id == ^org_id and not is_nil(a.actor_name) and
+            a.org_id == ^org_id and not is_nil(a.sandbox_name) and
               a.status not in ["failed", "deleted"]
       )
     end)
@@ -458,7 +465,7 @@ defmodule Bree.Agents do
   no longer covers is left out, and said so on the activity feed: a running
   sandbox can't fail its build after the fact, but it mustn't keep the access.
   """
-  def refresh_agent_egress(%Agent{actor_name: nil}), do: :ok
+  def refresh_agent_egress(%Agent{sandbox_name: nil}), do: :ok
 
   def refresh_agent_egress(%Agent{} = agent) do
     Repo.with_org(agent.org_id, fn ->
@@ -468,7 +475,7 @@ defmodule Bree.Agents do
       result =
         with {:ok, _kind, composed} <- Bree.Agents.Provisioner.policy(agent, repo, strict: false),
              {:ok, _} <-
-               Bree.Substrate.put_egress_policy(org.atespace, agent.actor_name, composed.rules) do
+               Bree.Substrate.put_egress_policy(org.atespace, agent.sandbox_name, composed.rules) do
           {:ok, composed}
         end
 
@@ -487,7 +494,7 @@ defmodule Bree.Agents do
 
           Bree.Activity.publish(agent.org_id, "network.refused", %{
             agent_id: agent.id,
-            actor: agent.actor_name,
+            sandbox: agent.sandbox_name,
             environment: hd(refused).environment,
             hosts: hosts
           })

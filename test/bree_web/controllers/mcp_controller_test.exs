@@ -8,7 +8,7 @@ defmodule BreeWeb.MCPControllerTest do
   alias Bree.Agents.Agent
   alias Bree.Audit.Event
   alias Bree.Conversations.Conversation
-  alias Bree.{ActorJWT, Repo}
+  alias Bree.{SandboxJWT, Repo}
 
   setup do
     n = System.unique_integer([:positive])
@@ -25,19 +25,19 @@ defmodule BreeWeb.MCPControllerTest do
 
     conv = Repo.insert!(%Conversation{org_id: org.id, created_by_id: principal.id})
 
-    agent = fn kind, actor, status ->
+    agent = fn kind, sandbox, status ->
       Repo.insert!(%Agent{
         org_id: org.id,
         conversation_id: conv.id,
         kind: kind,
         harness: "claude-code",
-        actor_name: actor,
+        sandbox_name: sandbox,
         status: status
       })
     end
 
-    task_agent = fn actor, status ->
-      agent = agent.("task", actor, status)
+    task_agent = fn sandbox, status ->
+      agent = agent.("task", sandbox, status)
 
       Repo.insert!(%Bree.Tasks.Task{
         org_id: org.id,
@@ -62,9 +62,9 @@ defmodule BreeWeb.MCPControllerTest do
     }
   end
 
-  defp rpc(conn, ctx, actor, method, params \\ %{}) do
+  defp rpc(conn, ctx, sandbox, method, params \\ %{}) do
     conn
-    |> put_req_header("authorization", "Bearer " <> ActorJWT.token(ctx.org.atespace, actor))
+    |> put_req_header("authorization", "Bearer " <> SandboxJWT.token(ctx.org.atespace, sandbox))
     |> put_req_header("content-type", "application/json")
     |> post("/mcp", Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: params}))
   end
@@ -85,12 +85,12 @@ defmodule BreeWeb.MCPControllerTest do
                json_response(conn, 401)
     end
 
-    test "rejects an actor with no agent", %{conn: conn} = ctx do
+    test "rejects a sandbox with no agent", %{conn: conn} = ctx do
       assert conn |> rpc(ctx, "nobody", "ping") |> json_response(401)
     end
 
-    test "rejects an actor in another atespace", %{conn: conn} = ctx do
-      token = ActorJWT.token("elsewhere", "front-1")
+    test "rejects a sandbox in another atespace", %{conn: conn} = ctx do
+      token = SandboxJWT.token("elsewhere", "front-1")
 
       conn =
         conn
@@ -124,7 +124,10 @@ defmodule BreeWeb.MCPControllerTest do
   test "notifications are accepted without a body", %{conn: conn} = ctx do
     conn =
       conn
-      |> put_req_header("authorization", "Bearer " <> ActorJWT.token(ctx.org.atespace, "front-1"))
+      |> put_req_header(
+        "authorization",
+        "Bearer " <> SandboxJWT.token(ctx.org.atespace, "front-1")
+      )
       |> post("/mcp", %{jsonrpc: "2.0", method: "notifications/initialized"})
 
     assert response(conn, 202) == ""
@@ -149,9 +152,9 @@ defmodule BreeWeb.MCPControllerTest do
   end
 
   test "tools/list shows only the tools available to the agent", %{conn: conn} = ctx do
-    names = fn actor ->
+    names = fn sandbox ->
       %{"result" => %{"tools" => tools}} =
-        conn |> rpc(ctx, actor, "tools/list") |> json_response(200)
+        conn |> rpc(ctx, sandbox, "tools/list") |> json_response(200)
 
       tools |> Enum.map(& &1["name"]) |> Enum.sort()
     end
