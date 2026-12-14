@@ -8,8 +8,10 @@ defmodule Bree.Extensions.Hosting do
   A push to the default branch records its head and who pushed it. Once a
   build of the head is ready, a deploy lists and describes the extensions in
   a throwaway sandbox of the build, and records a version of each one that
-  changed. Each new version runs in a worker of its own, a sandbox forked
-  from the build that serves that extension alone, reached only through its
+  changed, by its own digest (`Bree.Extensions.SourceDigest`): an extension
+  whose files didn't change keeps its version and worker. Each new version
+  runs in a worker of its own, a sandbox forked from the build that serves
+  that extension alone, reached only through its
   runner (`Bree.Runner.proxy/6`). A version that needs nothing new goes live
   once its worker is ready, if a member pushed or merged the head; any other
   waits for an owner's approval. Idle workers are suspended: a request
@@ -35,6 +37,7 @@ defmodule Bree.Extensions.Hosting do
     Host,
     HostedWorker,
     Manifest,
+    SourceDigest,
     Version
   }
 
@@ -302,8 +305,9 @@ defmodule Bree.Extensions.Hosting do
          org = Repo.get!(Organization, org_id),
          {:ok, spec} <- worker_service(build),
          _ = Repo.update!(Ecto.Changeset.change(host, status: "deploying", error: nil)),
-         {:ok, manifests} <- describe_build(org, build, spec) do
-      record(org, build, manifests)
+         {:ok, manifests} <- describe_build(org, build, spec),
+         {:ok, digested} <- digest(org, build, manifests) do
+      record(org, build, digested)
     else
       nil ->
         :ok
@@ -390,6 +394,21 @@ defmodule Bree.Extensions.Hosting do
     end
   end
 
+  defp digest(org, build, manifests) do
+    with {:ok, entries} <- SourceDigest.entries(org.id, build.tree) do
+      Enum.reduce_while(manifests, {:ok, []}, fn manifest, {:ok, acc} ->
+        case SourceDigest.digest(entries, build.environment, manifest) do
+          {:ok, digest} -> {:cont, {:ok, [{manifest, digest} | acc]}}
+          {:error, e} -> {:halt, {:error, "naming #{manifest["name"]}'s version: #{e}"}}
+        end
+      end)
+      |> case do
+        {:ok, digested} -> {:ok, Enum.reverse(digested)}
+        error -> error
+      end
+    end
+  end
+
   defp message(%{message: m}), do: m
   defp message(m) when is_binary(m), do: m
   defp message(e), do: inspect(e)
@@ -461,7 +480,7 @@ defmodule Bree.Extensions.Hosting do
   defp created({:error, e}), do: {:error, e}
 
   # Under the host's lock, so a newer head's deploy and this one don't interleave.
-  defp record(org, build, manifests) do
+  defp record(org, build, digested) do
     Repo.transact(fn ->
       host =
         Repo.one(
@@ -473,7 +492,7 @@ defmodule Bree.Extensions.Hosting do
         )
 
       if host && host.head_contents == build.contents do
-        {:ok, record_locked(org, host, build, manifests)}
+        {:ok, record_locked(org, host, build, digested)}
       else
         {:ok, []}
       end
@@ -488,20 +507,21 @@ defmodule Bree.Extensions.Hosting do
     end
   end
 
-  defp record_locked(org, host, build, manifests) do
+  defp record_locked(org, host, build, digested) do
     bree = Repo.get_by!(Principal, org_id: org.id, kind: "bree")
     repo = Repo.get!(Repository, host.repository_id)
 
     created =
-      for manifest <- manifests,
-          {version, new} <- [store_version(org, bree, host, build, manifest)],
+      for {manifest, digest} <- digested,
+          {version, new} <- [store_version(org, bree, host, build, manifest, digest)],
           version != nil do
         ensure_worker(version)
         {version, new}
       end
 
-    names = Enum.map(manifests, & &1["name"])
+    names = Enum.map(digested, fn {m, _} -> m["name"] end)
     removed(org, bree, repo, names)
+    returned(org, bree, repo, digested)
 
     Repo.update!(Ecto.Changeset.change(host, status: "deployed", deployed_build_id: build.id))
 
@@ -512,11 +532,13 @@ defmodule Bree.Extensions.Hosting do
         build_id: build.id,
         commit: build.commit,
         merged_by_id: host.head_pushed_by_id,
-        versions: for({v, _} <- created, do: v.digest)
+        versions: for({v, _} <- created, do: v.digest),
+        unchanged: length(digested) - length(created)
       }
     )
 
-    Logger.info("deployed #{length(created)} extension versions from #{repo.path}",
+    Logger.info(
+      "deployed #{length(created)} extension versions from #{repo.path}; #{length(digested) - length(created)} unchanged",
       org_id: org.id,
       build_id: build.id
     )
@@ -530,13 +552,8 @@ defmodule Bree.Extensions.Hosting do
     do: new != [] or Repo.get!(Extension, version.extension_id).active_version_id == nil
 
   # nil for a manifest whose version exists: nothing of it changed.
-  defp store_version(org, bree, host, build, manifest) do
+  defp store_version(org, bree, host, build, manifest, digest) do
     extension = Extensions.ensure_extension(org.id, manifest["name"])
-
-    digest =
-      "build:" <>
-        sha256(build.digest <> "\n" <> manifest["name"] <> "\n" <> Extensions.canonical(manifest))
-
     active = Extensions.active_version(extension)
 
     case Repo.get_by(Version, extension_id: extension.id, digest: digest) do
@@ -617,6 +634,26 @@ defmodule Bree.Extensions.Hosting do
         subject: e,
         data: %{reason: e.paused_reason}
       )
+    end
+  end
+
+  # An extension the head had dropped, back with its live version's code, is resumed.
+  defp returned(org, bree, repo, digested) do
+    reason = "removed from #{repo.path}"
+
+    for {manifest, digest} <- digested,
+        %Extension{status: "paused", paused_reason: ^reason} = e <-
+          [Repo.get_by(Extension, org_id: org.id, name: manifest["name"])],
+        %Version{digest: ^digest} <- [Extensions.active_version(e)] do
+      e = Repo.update!(Ecto.Changeset.change(e, status: "active", paused_reason: nil))
+
+      Audit.record!(org.id, "extension.resumed",
+        principal_id: bree.id,
+        subject: e,
+        data: %{reason: "back in #{repo.path}"}
+      )
+
+      Extensions.Deliveries.wake_extension(e)
     end
   end
 
@@ -1032,7 +1069,6 @@ defmodule Bree.Extensions.Hosting do
   end
 
   defp short(digest), do: digest |> String.split(":") |> List.last() |> String.slice(0, 12)
-  defp sha256(s), do: :crypto.hash(:sha256, s) |> Base.encode16(case: :lower)
   defp now, do: Bree.Clock.now()
   defp config(key, default), do: Application.get_env(:bree, __MODULE__, [])[key] || default
 end

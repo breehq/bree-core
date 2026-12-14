@@ -62,6 +62,26 @@ defmodule Bree.Golden.Builder do
   @impl true
   def build(_, _, _), do: {:ok, %{"event" => "failed", "message" => "no builds in golden tests"}}
   @impl true
+  def source_entries(_org, _tree) do
+    root = on_test_node(Bree.Golden.Sandbox, :root, [])
+
+    extensions =
+      for name <- File.ls!(Path.join(root, "extensions")),
+          do: %{
+            "path" => "extensions/#{name}/package.json",
+            "mode" => 0o644,
+            "hash" => :crypto.hash(:sha256, name) |> Base.encode16(case: :lower)
+          }
+
+    shared = [
+      %{"path" => ".bree/environments/extensions.yml", "mode" => 0o644, "hash" => @commit},
+      %{"path" => "package-lock.json", "mode" => 0o644, "hash" => @commit}
+    ]
+
+    {:ok, shared ++ extensions}
+  end
+
+  @impl true
   def tool_caches(_), do: {:ok, []}
   @impl true
   def cancel_build(_, _), do: :ok

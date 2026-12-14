@@ -16,6 +16,9 @@ defmodule Bree.Golden.Sandbox do
         name: __MODULE__
       )
 
+  @doc "The extensions repository the sandboxes serve."
+  def root, do: Agent.get(__MODULE__, & &1.root)
+
   @doc """
   A directory laid out as an organization's extensions repository, with
   `entries` (directories of the extensions repository) under `extensions/`.

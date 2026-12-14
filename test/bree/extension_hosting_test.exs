@@ -45,9 +45,18 @@ defmodule Bree.ExtensionHostingTest do
 
     start_supervised!(Bree.FakeRunner)
     stub_with(Bree.RunnerMock, Bree.FakeRunner)
-    {:ok, sandboxes} = Agent.start_link(fn -> %{builds: %{}, forks: %{}, handler: nil} end)
+
+    {:ok, sandboxes} =
+      Agent.start_link(fn -> %{builds: %{}, forks: %{}, trees: %{}, handler: nil} end)
 
     test = self()
+
+    stub(Bree.BuilderMock, :source_entries, fn _org, tree ->
+      case Agent.get(sandboxes, & &1.trees[tree]) do
+        nil -> {:error, %{status: 404, error: "not_found", message: "tree #{tree}: unknown"}}
+        entries -> {:ok, entries}
+      end
+    end)
 
     stub(Bree.SubstrateMock, :fork_actor, fn "acme", name, _template, tag ->
       Agent.update(sandboxes, &put_in(&1, [:forks, name], tag))
@@ -113,18 +122,39 @@ defmodule Bree.ExtensionHostingTest do
 
   @service %{"run" => "npx bree-extension host --root /opt/extensions", "port" => 8080}
 
-  # A ready build of the extensions environment at `contents`, holding `extensions` by name.
+  # A ready build of the extensions environment at `contents`, holding
+  # `extensions` by name. Its source is `opts[:files]`, by path; by default
+  # every extension's files are new in each build.
   defp built(ctx, contents, extensions, opts \\ []) do
     tag = "warm-" <> contents
+    tree = :crypto.hash(:sha256, contents) |> Base.encode16(case: :lower)
 
-    Agent.update(ctx.sandboxes, &put_in(&1, [:builds, tag], extensions))
+    files =
+      opts[:files] ||
+        Map.merge(
+          %{"package.json" => "{}", "package-lock.json" => "{}"},
+          Map.new(Map.keys(extensions), &{"extensions/#{&1}/src/index.ts", contents})
+        )
+
+    entries =
+      for {path, content} <- Map.put_new(files, ".bree/environments/extensions.yml", "v1"),
+          do: %{
+            "path" => path,
+            "mode" => 0o100644,
+            "hash" => :crypto.hash(:sha256, content) |> Base.encode16(case: :lower),
+            "size" => byte_size(content)
+          }
+
+    Agent.update(ctx.sandboxes, fn s ->
+      s |> put_in([:builds, tag], extensions) |> put_in([:trees, tree], entries)
+    end)
 
     Repo.insert!(%Build{
       org_id: ctx.org.id,
       repository_id: ctx.repo.id,
       environment: "extensions",
       principal_id: Repo.get_by!(Bree.Accounts.Principal, org_id: ctx.org.id, kind: "bree").id,
-      tree: String.duplicate("a", 64),
+      tree: tree,
       ref: "refs/heads/main",
       commit: commit(contents),
       digest: "digest-" <> contents,
@@ -431,6 +461,166 @@ defmodule Bree.ExtensionHostingTest do
       name = worker.sandbox_name
       assert_received {:deleted, ^name}
       assert Repo.reload!(v).status == "pending"
+    end
+  end
+
+  describe "a version per extension" do
+    defp files(changes \\ %{}) do
+      Map.merge(
+        %{
+          "package.json" => "{}",
+          "package-lock.json" => "lock 1",
+          "tsconfig.base.json" => "{}",
+          "extensions/review-loop/src/index.ts" => "review 1",
+          "extensions/other/src/index.ts" => "other 1",
+          "README.md" => "readme 1"
+        },
+        changes
+      )
+    end
+
+    @both %{"review-loop" => manifest(), "other" => manifest(%{"name" => "other"})}
+
+    defp both_live(ctx) do
+      configure(ctx)
+      built(ctx, "v1", @both, files: files())
+      pushed(ctx, "v1", "ada")
+
+      for name <- ["review-loop", "other"],
+          do: {:ok, _} = Extensions.approve(ctx.scope, version(name).id)
+
+      Phoenix.PubSub.subscribe(Bree.PubSub, Bree.Activity.topic(ctx.org.id))
+      Map.new(["review-loop", "other"], &{&1, version(&1)})
+    end
+
+    defp deployed_versions do
+      Repo.one!(
+        from a in Bree.Audit.Event,
+          where: a.action == "extension.deployed",
+          order_by: [desc: a.inserted_at],
+          limit: 1
+      ).data["versions"]
+    end
+
+    test "a change to one extension's directory upgrades it alone", ctx do
+      before = both_live(ctx)
+      other_worker = worker_of(before["other"])
+
+      built(ctx, "v2", @both,
+        files: files(%{"extensions/review-loop/src/index.ts" => "review 2", "README.md" => "2"})
+      )
+
+      pushed(ctx, "v2", "bob")
+
+      upgraded = version("review-loop")
+      refute upgraded.id == before["review-loop"].id
+      assert upgraded.status == "active"
+      assert version("other").id == before["other"].id
+      assert version("other").status == "active"
+      assert worker_of(before["other"]) == other_worker
+      assert deployed_versions() == [upgraded.digest]
+
+      assert_received {:activity, %{kind: "extension.live", extension: "review-loop"}}
+      refute_received {:activity, %{kind: "extension.live", extension: "other"}}
+
+      assert [_] =
+               for(
+                 {:forked, "xw-" <> _, "warm-v2"} = m <-
+                   Process.info(self(), :messages) |> elem(1),
+                 do: m
+               )
+    end
+
+    test "a change to a shared file or the environment's definition upgrades every extension",
+         ctx do
+      before = both_live(ctx)
+
+      for {n, changes} <- [
+            {"v2", %{"package-lock.json" => "lock 2"}},
+            {"v3",
+             %{"package-lock.json" => "lock 2", "tsconfig.base.json" => "{\"strict\": true}"}},
+            {"v4",
+             %{
+               "package-lock.json" => "lock 2",
+               "tsconfig.base.json" => "{\"strict\": true}",
+               ".bree/environments/extensions.yml" => "v2"
+             }}
+          ] do
+        built(ctx, n, @both, files: files(changes))
+        pushed(ctx, n, "bob")
+        assert length(deployed_versions()) == 2, "#{n} upgrades both"
+      end
+
+      for name <- ["review-loop", "other"] do
+        refute version(name).id == before[name].id
+        assert version(name).status == "active"
+      end
+    end
+
+    test "an SDK upgrade is a new version even when the files are the same", ctx do
+      before = both_live(ctx)
+
+      built(
+        ctx,
+        "v2",
+        %{
+          @both
+          | "other" =>
+              manifest(%{"name" => "other", "sdk" => %{"name" => "test", "version" => "9"}})
+        },
+        files: files()
+      )
+
+      pushed(ctx, "v2", "bob")
+      assert version("review-loop").id == before["review-loop"].id
+      refute version("other").id == before["other"].id
+    end
+
+    test "the same files pushed again deploy nothing", ctx do
+      before = both_live(ctx)
+      count = Repo.aggregate(Version, :count)
+      workers = Repo.aggregate(HostedWorker, :count)
+
+      built(ctx, "v2", @both, files: files(%{"README.md" => "only the readme"}))
+      pushed(ctx, "v2", "bob")
+
+      assert Repo.aggregate(Version, :count) == count
+      assert Repo.aggregate(HostedWorker, :count) == workers
+      assert deployed_versions() == []
+      assert Repo.one!(Host).deployed_build_id
+      for name <- ["review-loop", "other"], do: assert(version(name).id == before[name].id)
+      refute_received {:forked, "xw-" <> _, "warm-v2"}
+      refute_received {:activity, %{kind: "extension.live"}}
+    end
+
+    test "an extension whose directory isn't named after it fails the deploy", ctx do
+      configure(ctx)
+
+      built(ctx, "v1", %{"review-loop" => manifest()},
+        files: %{"package.json" => "{}", "extensions/reviews/src/index.ts" => "x"}
+      )
+
+      pushed(ctx, "v1", "ada")
+      assert %Host{status: "failed", error: error} = Repo.one!(Host)
+      assert error =~ "naming review-loop's version: the source has no extensions/review-loop/"
+      assert Repo.all(Version) == []
+    end
+
+    test "an extension removed and then put back unchanged is resumed", ctx do
+      before = both_live(ctx)
+
+      built(ctx, "v2", %{"review-loop" => manifest()},
+        files: Map.delete(files(), "extensions/other/src/index.ts")
+      )
+
+      pushed(ctx, "v2", "bob")
+      assert Extensions.get(ctx.scope, "other").status == "paused"
+
+      built(ctx, "v3", @both, files: files(%{"README.md" => "back"}))
+      pushed(ctx, "v3", "bob")
+      other = Extensions.get(ctx.scope, "other")
+      assert other.status == "active"
+      assert other.active_version_id == before["other"].id
     end
   end
 
