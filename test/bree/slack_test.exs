@@ -26,6 +26,7 @@ defmodule Bree.SlackTest do
 
     stub(Bree.SubstrateMock, :create_actor, fn _, name, _ -> {:ok, %{name: name}} end)
     stub(Bree.SubstrateMock, :put_egress_policy, fn _, _, _ -> {:ok, %{}} end)
+    stub(Bree.SubstrateMock, :delete_actor, fn _, name -> {:ok, %{name: name}} end)
     test = self()
 
     stub(Bree.SubstrateMock, :suspend_actor, fn _, name, :async ->

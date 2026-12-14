@@ -31,6 +31,11 @@ defmodule Bree.CoordinatorTest do
       {:ok, %{}}
     end)
 
+    stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+      send(test, {:deleted, name})
+      {:ok, %{}}
+    end)
+
     {:ok, org} =
       Bree.Fixtures.create_organization(%{name: "Acme", slug: "acme", atespace: "acme"})
 
@@ -289,6 +294,62 @@ defmodule Bree.CoordinatorTest do
     assert relay.body =~ "could not be set up: no workers"
     {:ok, task} = Tasks.get(ctx.org.id, id)
     assert task.status == "failed"
+    stop_servers()
+  end
+
+  @tag :capture_log
+  test "a task whose checkout fails has its sandbox deleted at once, and a retry starts afresh",
+       ctx do
+    previous = Application.get_env(:bree, Bree.Agents.Server)
+    on_exit(fn -> Application.put_env(:bree, Bree.Agents.Server, previous) end)
+    test = self()
+
+    stub(Bree.SubstrateMock, :create_actor, fn _, name, _ ->
+      send(test, {:created, name})
+      {:ok, %{name: name}}
+    end)
+
+    {:ok, conv} = Conversations.create(ctx.scope)
+    front = Repo.reload(conv.front_agent)
+    {:ok, m} = Conversations.say(ctx.scope, conv, "hi")
+    assert_run(m, "completed")
+
+    Bree.FakeRunner.fail_exec("fatal: couldn't find remote ref")
+    tool_ctx = %Bree.Tools.Context{agent: front, org: ctx.org, principal: ctx.ada}
+
+    {:ok, %{task_id: id}} =
+      StartTask.call(tool_ctx, %{
+        "title" => "Doomed",
+        "instructions" => "x",
+        "repository" => "acme/api"
+      })
+
+    agent = Tasks.agent!(elem(Tasks.get(ctx.org.id, id), 1))
+    actor = agent.actor_name
+    assert_receive {:created, ^actor}, 2_000
+    assert_receive {:deleted, ^actor}, 2_000
+    wait_until(fn -> Repo.reload(agent).status == "failed" end)
+    assert Repo.reload(agent).last_error =~ "checking out acme/api failed"
+
+    assert [%{data: %{"actor" => ^actor, "reason" => "setting it up failed: " <> _}}] =
+             Repo.all(
+               from e in Bree.Audit.Event,
+                 where: e.action == "agent.sandbox_deleted" and e.agent_id == ^agent.id
+             )
+
+    refute_received {:suspended, ^actor}
+
+    Application.put_env(
+      :bree,
+      Bree.Agents.Server,
+      Keyword.put(previous, :provision_retry_after_ms, 1)
+    )
+
+    {:ok, _} = Agents.send_message(Repo.reload(agent), ctx.ada, "try again", "core")
+    Agents.Server.kick(agent)
+    assert_receive {:created, ^actor}, 2_000
+    wait_until(fn -> Repo.reload(agent).status == "ready" end)
+    assert length(Bree.FakeRunner.execs({"acme", actor})) == 2
     stop_servers()
   end
 

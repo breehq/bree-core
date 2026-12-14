@@ -487,14 +487,20 @@ defmodule Bree.FakeRunner do
     end)
   end
 
+  @doc "The next `exec` exits 1 with `output`."
+  def fail_exec(output), do: Agent.update(__MODULE__, &Map.put(&1, :fail_exec, output))
+
   @impl true
   def exec({_, actor}, body) do
-    Agent.update(__MODULE__, fn state ->
+    Agent.get_and_update(__MODULE__, fn state ->
       execs = Map.get(state, :execs, %{})
-      Map.put(state, :execs, Map.update(execs, actor, [body], &(&1 ++ [body])))
-    end)
+      state = Map.put(state, :execs, Map.update(execs, actor, [body], &(&1 ++ [body])))
 
-    {:ok, %{"exit_code" => 0, "output" => "", "seconds" => 0}}
+      case Map.pop(state, :fail_exec) do
+        {nil, state} -> {{:ok, %{"exit_code" => 0, "output" => "", "seconds" => 0}}, state}
+        {output, state} -> {{:ok, %{"exit_code" => 1, "output" => output, "seconds" => 0}}, state}
+      end
+    end)
   end
 
   @impl true
