@@ -11,11 +11,33 @@ defmodule Bree.Tools.ToolPolicy do
   @impl true
   def description,
     do:
-      "The organization's MCP servers and tool policy: which tools you may call here, which wait for a person's approval " <>
+      "Tool policy: the organization's MCP servers and which tools you may call here, which wait for a person's approval " <>
         "(and who decides), and why. Read-only; owners change it with bree tools policy and bree mcp."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :tools,
+      when:
+        "When a tool is missing or refused, when a call waits for approval, or before saying you can't use a service.",
+      keywords: [
+        "mcp",
+        "mcp server",
+        "tool policy",
+        "denied",
+        "not allowed",
+        "approval",
+        "ask",
+        "linear",
+        "sentry",
+        "integration"
+      ],
+      cli: ["bree tools policy show", "bree mcp list", "bree approvals list"],
+      api: ["GET /api/v0/tool-policy"]
+    }
 
   @impl true
   def agents, do: [:front, :task, :run]

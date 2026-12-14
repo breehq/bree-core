@@ -317,6 +317,101 @@ defmodule Bree.Catalog.Capabilities do
       keywords: ["internet", "allow", "ask", "network requests", "enable"],
       cli: ["bree network requests enable --kind <front|task|run>"],
       api: ["PATCH /api/v0/network"]
+    },
+    %{
+      id: "mcp-servers",
+      section: :tools,
+      title: "MCP servers",
+      what:
+        "Register the organization's hosted MCP servers (streamable HTTP) so agents get their tools as <server>__<tool>: with no authentication, an organization secret, or each person's own OAuth authorization; for chosen kinds of agent.",
+      when:
+        "When a team wants agents to use an issue tracker, error monitoring or an internal service over MCP.",
+      keywords: [
+        "mcp",
+        "mcp server",
+        "integration",
+        "tools",
+        "oauth",
+        "linear",
+        "sentry",
+        "connector"
+      ],
+      cli: [
+        "bree mcp list",
+        "bree mcp add",
+        "bree mcp show",
+        "bree mcp update",
+        "bree mcp remove",
+        "bree mcp refresh"
+      ],
+      api: [
+        "GET /api/v0/mcp-servers",
+        "POST /api/v0/mcp-servers",
+        "GET /api/v0/mcp-servers/:name",
+        "PATCH /api/v0/mcp-servers/:name",
+        "DELETE /api/v0/mcp-servers/:name",
+        "POST /api/v0/mcp-servers/:name/refresh"
+      ]
+    },
+    %{
+      id: "mcp-link",
+      section: :tools,
+      title: "Link your account at an MCP server",
+      what:
+        "Authorize Bree to use an MCP server as you, for servers that act as each person, so agents working for you can call its tools.",
+      when: "When an agent says a server acts as you and you haven't linked your account there.",
+      keywords: ["mcp", "link", "authorize", "oauth", "not linked"],
+      cli: ["bree mcp link <server>", "bree mcp unlink <server>"],
+      api: [
+        "GET /api/v0/mcp-servers/:name/authorization",
+        "DELETE /api/v0/mcp-servers/:name/authorization"
+      ]
+    },
+    %{
+      id: "tool-policy",
+      section: :tools,
+      title: "Tool policy",
+      what:
+        "Which tool calls the organization allows, for Bree's tools and MCP servers' alike: a switch (all, none, listed), per-server switches, and rules that allow, deny or ask by agent kind, repository, environment, role, extension and surface.",
+      when:
+        "When a tool should never run, should run only in some places, or should wait for a person first.",
+      keywords: ["tool policy", "allow", "deny", "ask", "restrict tools", "mcp"],
+      cli: [
+        "bree tools policy show",
+        "bree tools policy set",
+        "bree tools policy server",
+        "bree tools policy add",
+        "bree tools policy remove",
+        "bree tools policy check"
+      ],
+      api: [
+        "PATCH /api/v0/tool-policy",
+        "PATCH /api/v0/tool-policy/servers/:name",
+        "POST /api/v0/tool-policy/rules",
+        "DELETE /api/v0/tool-policy/rules/:id",
+        "POST /api/v0/tool-policy/check"
+      ]
+    },
+    %{
+      id: "approvals",
+      section: :tools,
+      title: "Approvals",
+      what:
+        "What's waiting for a person: tool calls a rule asks about, agents' network requests and extension versions. List them by task or conversation, approve (once or for the session, for this task or the baseline) or decline.",
+      when: "When an agent's call or request waits for someone, or to see what a task waits on.",
+      keywords: ["approve", "approval", "decline", "pending", "waiting", "ask"],
+      cli: [
+        "bree approvals list",
+        "bree approvals show",
+        "bree approvals approve",
+        "bree approvals decline"
+      ],
+      api: [
+        "GET /api/v0/approvals",
+        "GET /api/v0/approvals/:id",
+        "POST /api/v0/approvals/:id/approve",
+        "POST /api/v0/approvals/:id/decline"
+      ]
     }
   ]
 
