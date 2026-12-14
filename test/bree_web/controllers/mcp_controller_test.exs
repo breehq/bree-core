@@ -295,7 +295,15 @@ defmodule BreeWeb.MCPControllerTest do
       assert Jason.decode!(text) == %{"kind" => "task", "id" => ctx.task.id}
 
       assert [%Event{action: "tool.call", outcome: "ok", data: data}] = audit(ctx, ctx.task)
-      assert data == %{"tool" => "whoami", "outcome" => "ok"}
+
+      assert %{
+               "tool" => "whoami",
+               "outcome" => "ok",
+               "policy" => "allow",
+               "arguments" => %{},
+               "result_bytes" => _,
+               "duration_ms" => _
+             } = data
     end
 
     test "returns text results as they are", %{conn: conn} = ctx do

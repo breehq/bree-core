@@ -130,6 +130,24 @@ defmodule BreeWeb.Router do
     get "/network/requests/:id", NetworkController, :request
     post "/network/requests/:id/approve", NetworkController, :approve
     post "/network/requests/:id/decline", NetworkController, :decline
+    get "/mcp-servers", MCPServerController, :index
+    post "/mcp-servers", MCPServerController, :create
+    get "/mcp-servers/:name", MCPServerController, :show
+    patch "/mcp-servers/:name", MCPServerController, :update
+    delete "/mcp-servers/:name", MCPServerController, :delete
+    post "/mcp-servers/:name/refresh", MCPServerController, :refresh
+    get "/mcp-servers/:name/authorization", MCPServerController, :authorization
+    delete "/mcp-servers/:name/authorization", MCPServerController, :unlink
+    get "/tool-policy", ToolPolicyController, :show
+    patch "/tool-policy", ToolPolicyController, :update
+    patch "/tool-policy/servers/:name", ToolPolicyController, :update_server
+    post "/tool-policy/rules", ToolPolicyController, :add_rule
+    delete "/tool-policy/rules/:id", ToolPolicyController, :remove_rule
+    post "/tool-policy/check", ToolPolicyController, :check
+    get "/approvals", ApprovalController, :index
+    get "/approvals/:id", ApprovalController, :show
+    post "/approvals/:id/approve", ApprovalController, :approve
+    post "/approvals/:id/decline", ApprovalController, :decline
   end
 
   # Extension workers' actions (ADR 0030), authenticated by a delivery's lease token.
@@ -192,6 +210,8 @@ defmodule BreeWeb.Router do
     post "/signout", SignInController, :delete
     get "/link/:provider", GitLinkController, :start
     get "/link/:provider/callback", GitLinkController, :callback
+    get "/mcp-servers/link/:org/:name", MCPLinkController, :start
+    get "/mcp-servers/oauth/callback", MCPLinkController, :callback
     get "/slack/install", SlackController, :install
     get "/slack/installed", SlackController, :installed
     get "/slack/link", SlackController, :link

@@ -37,6 +37,7 @@ defmodule Bree.Application do
         {DynamicSupervisor, name: Bree.Activity.Watchers, strategy: :one_for_one},
         Bree.SandboxAuth,
         Bree.Extensions.TokenCache,
+        Bree.MCP.Sessions,
         Bree.Slack.Channels,
         {Task.Supervisor, name: Bree.Extensions.FetchSupervisor},
         {Oban, Application.fetch_env!(:bree, Oban)},

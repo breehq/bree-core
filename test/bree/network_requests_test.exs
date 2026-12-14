@@ -5,7 +5,8 @@ defmodule Bree.NetworkRequestsTest do
   alias Bree.{InstanceSecrets, Network, People, Repo, Scope, Slack}
   alias Bree.Agents.Agent
   alias Bree.Conversations.Message
-  alias Bree.Network.{Approvals, Request, Requests}
+  alias Bree.Approvals.Approval
+  alias Bree.Network.{Request, Requests}
   alias Bree.Tools.Context
   alias Bree.Tools.Network.RequestNetworkAccess
 
@@ -217,7 +218,12 @@ defmodule Bree.NetworkRequestsTest do
   end
 
   defp pending(ctx),
-    do: Repo.one!(from r in Request, where: r.agent_id == ^ctx.agent.id and r.status == "pending")
+    do:
+      Repo.one!(
+        from a in Approval,
+          where:
+            a.agent_id == ^ctx.agent.id and a.kind == "network_access" and a.status == "pending"
+      )
 
   defp told(ctx, request) do
     Repo.get_by(Message, agent_id: ctx.agent.id, key: "network-request:" <> request.id)
@@ -233,7 +239,7 @@ defmodule Bree.NetworkRequestsTest do
 
   defp click(ctx, user, action_id) do
     payload = %{"user" => %{"id" => user}, "channel" => %{"id" => "D1"}}
-    Approvals.click(ctx.connection, payload, %{"action_id" => action_id})
+    Bree.Approvals.Slack.click(ctx.connection, payload, %{"action_id" => action_id})
   end
 
   defp hostnames(rules), do: for(r <- rules, {_, %{hostnames: hs}} <- r, h <- hs, do: h)
@@ -288,9 +294,9 @@ defmodule Bree.NetworkRequestsTest do
     assert section["text"]["text"] =~ "fetches rates from api.rates.example"
 
     assert Enum.map(actions["elements"], & &1["action_id"]) == [
-             "bree_net_req:approve:task:" <> r.id,
-             "bree_net_req:approve:baseline:" <> r.id,
-             "bree_net_req:decline:" <> r.id
+             "bree_approval:approve:task:" <> r.id,
+             "bree_approval:approve:baseline:" <> r.id,
+             "bree_approval:decline:" <> r.id
            ]
 
     assert_received {:activity,
@@ -309,9 +315,9 @@ defmodule Bree.NetworkRequestsTest do
     r = pending(ctx)
     flush_slack()
 
-    :ok = click(ctx, "UADA", "bree_net_req:approve:task:" <> r.id)
+    :ok = click(ctx, "UADA", "bree_approval:approve:task:" <> r.id)
 
-    assert %Request{status: "approved", scope: "task"} = r = Repo.reload(r)
+    assert %Approval{status: "approved", decision: "task"} = r = Repo.reload(r)
     assert r.decided_by_id == ctx.ada.id
     assert_receive {:policy, "task-1", rules}
     assert "api.rates.example.com" in hostnames(rules)
@@ -356,7 +362,8 @@ defmodule Bree.NetworkRequestsTest do
     assert {:error, {:forbidden, "only an owner, or the person" <> _}} =
              Requests.approve(cat, r.id)
 
-    assert {:ok, %Request{status: "approved", scope: "task"}} = Requests.approve(bob, r.id)
+    assert {:ok, %Request{approval: %Approval{status: "approved", decision: "task"}}} =
+             Requests.approve(bob, r.id)
   end
 
   test "beyond the member ceiling, or broader than one domain, only an owner decides", ctx do
@@ -376,7 +383,8 @@ defmodule Bree.NetworkRequestsTest do
              Requests.approve(bob, wide.id)
 
     # The person the agent acts for may still say no.
-    assert {:ok, %Request{status: "declined"}} = Requests.decline(bob, wide.id)
+    assert {:ok, %Request{approval: %Approval{status: "declined"}}} =
+             Requests.decline(bob, wide.id)
   end
 
   test "an owner can add the request to the baseline, for this kind of agent in this repository",
@@ -385,7 +393,11 @@ defmodule Bree.NetworkRequestsTest do
     {:ok, _} = ask(ctx, %{"ports" => [8443], "mode" => "passthrough"})
     r = pending(ctx)
 
-    assert {:ok, %Request{status: "approved", scope: "baseline", rule_id: rule_id}} =
+    assert {:ok,
+            %Request{
+              rule_id: rule_id,
+              approval: %Approval{status: "approved", decision: "baseline"}
+            }} =
              Requests.approve(ctx.scope, r.id, "baseline")
 
     assert %Network.Rule{
@@ -416,8 +428,8 @@ defmodule Bree.NetworkRequestsTest do
     r = pending(ctx)
     flush_slack()
 
-    :ok = click(ctx, "UBOB", "bree_net_req:decline:" <> r.id)
-    assert %Request{status: "declined"} = Repo.reload(r)
+    :ok = click(ctx, "UBOB", "bree_approval:decline:" <> r.id)
+    assert %Approval{status: "declined"} = Repo.reload(r)
     assert told(ctx, r).body =~ "Bob declined api.rates.example.com"
     refute_received {:policy, "task-1", _}
 
@@ -427,7 +439,7 @@ defmodule Bree.NetworkRequestsTest do
     assert {:error, {:not_pending, "expired"}} = Requests.approve(ctx.scope, late.id)
 
     :ok = Requests.expire_due()
-    assert %Request{status: "expired"} = Repo.reload(late)
+    assert %Approval{status: "expired"} = Repo.reload(late)
     assert told(ctx, late).body =~ "Nobody decided on cdn.example.com"
     assert [_] = Repo.all(from e in Bree.Audit.Event, where: e.action == "network.expired")
   end
@@ -440,7 +452,7 @@ defmodule Bree.NetworkRequestsTest do
     assert {:error, "you have 3 requests waiting already" <> _} =
              ask(ctx, %{"hosts" => ["h4.example.com"]})
 
-    for r <- Repo.all(from r in Request, where: r.status == "pending"),
+    for r <- Repo.all(from a in Approval, where: a.status == "pending"),
         do: {:ok, _} = Requests.decline(ctx.scope, r.id)
 
     for i <- 4..5, do: {:ok, _} = ask(ctx, %{"hosts" => ["h#{i}.example.com"]})
@@ -478,9 +490,9 @@ defmodule Bree.NetworkRequestsTest do
     assert {:error, :forbidden} = Requests.approve(Scope.new(ctx.org, bree), r.id)
 
     flush_slack()
-    :ok = click(ctx, "UNOBODY", "bree_net_req:approve:task:" <> r.id)
+    :ok = click(ctx, "UNOBODY", "bree_approval:approve:task:" <> r.id)
     assert_receive {:slack, "chat.postMessage", %{"text" => "Link your Slack account" <> _}}
-    assert %Request{status: "pending"} = Repo.reload(r)
+    assert %Approval{status: "pending"} = Repo.reload(r)
   end
 
   test "cancelling the task ends its pending requests", ctx do
@@ -489,7 +501,7 @@ defmodule Bree.NetworkRequestsTest do
     r = pending(ctx)
     task = ctx.task |> Ecto.Changeset.change(status: "cancelled") |> Repo.update!()
     Requests.task_ended(task)
-    assert %Request{status: "ended"} = Repo.reload(r)
+    assert %Approval{status: "ended"} = Repo.reload(r)
     assert {:error, {:not_pending, "ended"}} = Requests.approve(ctx.scope, r.id)
   end
 
@@ -511,6 +523,33 @@ defmodule Bree.NetworkRequestsTest do
       })
 
     assert {:ok, {:expired, _}} = Bree.Tasks.expire(task, "inactive")
-    assert %Request{status: "ended"} = Repo.reload(r)
+    assert %Approval{status: "ended"} = Repo.reload(r)
+  end
+
+  test "a request is an approval: listed and decided like every other, its messages edited after",
+       ctx do
+    enable(ctx)
+    {:ok, _} = ask(ctx)
+    r = pending(ctx)
+
+    assert [%Approval{kind: "network_access", id: id}] = Bree.Approvals.list(ctx.scope)
+    assert id == r.id
+    view = Bree.Approvals.view(r, ctx.ada)
+    assert view.options == ["task", "baseline"] and view.title =~ "api.rates.example.com"
+    assert Bree.Approvals.view(r, ctx.bob).options == []
+    assert Bree.Approvals.view(r, ctx.bob).may_decide
+
+    assert [%Bree.Approvals.Message{}] =
+             Repo.all(from m in Bree.Approvals.Message, where: m.approval_id == ^r.id)
+
+    assert {:ok, %Approval{status: "approved", decision: "task"}} =
+             Bree.Approvals.decide(ctx.scope, r.id, {:approve, nil})
+
+    [job] =
+      Repo.all(from j in Oban.Job, where: j.worker == "Bree.Jobs.ApprovalClosed")
+
+    assert :ok = Bree.Jobs.ApprovalClosed.perform(job)
+    assert_receive {:slack, "chat.update", %{"text" => text}}
+    assert text =~ "Approved by *Ada*"
   end
 end

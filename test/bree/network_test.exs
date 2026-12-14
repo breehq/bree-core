@@ -499,20 +499,31 @@ defmodule Bree.NetworkTest do
   describe "grants" do
     test "an approved request for a task is in its policy until the task is cancelled", ctx do
       Repo.with_org(ctx.org.id, fn ->
-        Repo.insert!(%Request{
+        id = UUIDv7.generate()
+
+        Repo.insert!(%Bree.Approvals.Approval{
+          id: id,
           org_id: ctx.org.id,
+          kind: "network_access",
+          title: "Network access to files.example.com",
           agent_id: ctx.task_agent.id,
           task_id: ctx.task.id,
           principal_id: ctx.scope.principal.id,
-          hosts: ["files.example.com"],
-          ports: [443],
-          mode: "inspect",
-          reason: "r",
+          deciders: "owners",
           status: "approved",
-          scope: "task",
+          decision: "task",
           decided_by_id: ctx.scope.principal.id,
           decided_at: DateTime.utc_now(),
           expires_at: DateTime.utc_now()
+        })
+
+        Repo.insert!(%Request{
+          id: id,
+          org_id: ctx.org.id,
+          hosts: ["files.example.com"],
+          ports: [443],
+          mode: "inspect",
+          reason: "r"
         })
       end)
 

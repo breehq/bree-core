@@ -7,8 +7,9 @@ defmodule Bree.Extensions.ApprovalsTest do
   import Bree.TestExtensions
   import ExUnit.CaptureLog
   alias Bree.{Audit, Extensions, InstanceSecrets, People, Repo, Scope, Slack}
-  alias Bree.Extensions.{ApprovalMessage, Approvals, Version}
-  alias Bree.Jobs.ExtensionApprovalClosed
+  alias Bree.Approvals.{Approval, Message}
+  alias Bree.Extensions.{Approvals, Version}
+  alias Bree.Jobs.ApprovalClosed
 
   @team "T0TEAM"
 
@@ -127,13 +128,25 @@ defmodule Bree.Extensions.ApprovalsTest do
 
   defp click(ctx, user, decision, v) do
     payload = %{"user" => %{"id" => user}, "channel" => %{"id" => "D" <> user}}
-    action = %{"action_id" => "bree_ext_version:#{decision}:#{v.id}"}
-    Approvals.click(ctx.connection, payload, action)
+    action = %{"action_id" => "bree_approval:#{action(decision)}:#{approval(v).id}"}
+    Bree.Approvals.Slack.click(ctx.connection, payload, action)
   end
 
+  defp action("approve"), do: "approve:approve"
+  defp action("decline"), do: "decline"
+
+  defp approval(v),
+    do:
+      Repo.one!(
+        from a in Approval,
+          where: a.kind == "extension_version" and a.subject_id == ^v.id,
+          order_by: [desc: a.inserted_at],
+          limit: 1
+      )
+
   defp close_all do
-    for job <- all_enqueued(worker: ExtensionApprovalClosed) do
-      assert :ok = perform_job(ExtensionApprovalClosed, job.args)
+    for job <- all_enqueued(worker: ApprovalClosed) do
+      assert :ok = perform_job(ApprovalClosed, job.args)
     end
   end
 
@@ -146,7 +159,7 @@ defmodule Bree.Extensions.ApprovalsTest do
     asked =
       for _ <- 1..2 do
         assert_received {:slack, "chat.postMessage", %{"channel" => channel, "text" => text} = p}
-        assert p["blocks"] =~ "bree_ext_version:approve:#{v.id}"
+        assert p["blocks"] =~ "bree_approval:approve:approve:#{approval(v).id}"
         {channel, text}
       end
 
@@ -197,11 +210,11 @@ defmodule Bree.Extensions.ApprovalsTest do
     for u <- updates do
       assert u["text"] =~ "Approved by *Carol*"
       assert u["text"] =~ "It's live."
-      refute u["blocks"] =~ "bree_ext_version"
+      refute u["blocks"] =~ "bree_approval"
       assert u["blocks"] =~ "read and change pull requests"
     end
 
-    assert Repo.all(from m in ApprovalMessage, where: is_nil(m.closed_at)) == []
+    assert Repo.all(from m in Message, where: is_nil(m.closed_at)) == []
 
     # The other owner's late click is refused, and told why.
     assert :ok = click(ctx, "UADA", "decline", v)
@@ -231,7 +244,7 @@ defmodule Bree.Extensions.ApprovalsTest do
 
     texts =
       for {:slack, "chat.update", u} <- collect(),
-          do: {Repo.get_by!(ApprovalMessage, ts: u["ts"]).version_id, u["text"]}
+          do: {subject(Repo.get_by!(Message, ts: u["ts"])), u["text"]}
 
     assert [_, _] = for({id, t} <- texts, id == v1.id, t =~ "Declined by *Carol*", do: t)
 
@@ -246,6 +259,8 @@ defmodule Bree.Extensions.ApprovalsTest do
     assert [_, _] = for({id, t} <- texts, id == v3.id, t =~ "Approved by *Ada*", do: t)
   end
 
+  defp subject(m), do: Repo.get!(Approval, m.approval_id).subject_id
+
   defp collect(acc \\ []) do
     receive do
       {:slack, _, _} = m -> collect([m | acc])
@@ -258,7 +273,7 @@ defmodule Bree.Extensions.ApprovalsTest do
     v = register(ctx)
     flush()
     {:ok, _} = Extensions.decline(ctx.scope, v.id)
-    [job] = all_enqueued(worker: ExtensionApprovalClosed)
+    [job] = all_enqueued(worker: ApprovalClosed)
 
     stub_slack(%{
       "chat.update" => fn
@@ -269,19 +284,19 @@ defmodule Bree.Extensions.ApprovalsTest do
 
     log =
       capture_log(fn ->
-        assert {:error, _} = perform_job(ExtensionApprovalClosed, job.args)
+        assert {:error, _} = perform_job(ApprovalClosed, job.args)
       end)
 
     assert log =~ "editing an approval message failed"
     assert log =~ "can't be edited: message_not_found"
 
-    assert [%ApprovalMessage{channel: "DCAR"}] =
-             Repo.all(from m in ApprovalMessage, where: is_nil(m.closed_at))
+    assert [%Message{channel: "DCAR"}] =
+             Repo.all(from m in Message, where: is_nil(m.closed_at))
 
     stub_slack()
-    assert :ok = perform_job(ExtensionApprovalClosed, job.args)
+    assert :ok = perform_job(ApprovalClosed, job.args)
     assert_received {:slack, "chat.update", %{"channel" => "DCAR"}}
-    assert Repo.all(from m in ApprovalMessage, where: is_nil(m.closed_at)) == []
+    assert Repo.all(from m in Message, where: is_nil(m.closed_at)) == []
   end
 
   describe "when nobody can be asked" do
@@ -421,6 +436,37 @@ defmodule Bree.Extensions.ApprovalsTest do
 
       assert [%{"extension" => "review-loop", "asked" => ["ada", "carol"], "error" => nil}] =
                body["hosting"]["waiting"]
+    end
+
+    test "a version is an approval: owners decide it through /approvals with the setup scope",
+         ctx do
+      v = register(ctx)
+      a = approval(v)
+
+      assert %{
+               "approvals" => [
+                 %{"id" => id, "kind" => "extension_version", "options" => ["approve"]}
+               ]
+             } =
+               ctx.api |> get("/api/v0/approvals") |> json_response(200)
+
+      assert id == a.id
+
+      write_only =
+        build_conn()
+        |> put_req_header(
+          "authorization",
+          "Bearer " <> Bree.Fixtures.token!(ctx.ada_user, ~w(read write))
+        )
+        |> put_req_header("bree-org", "acme")
+
+      assert %{"error" => "insufficient_scope"} =
+               write_only |> post("/api/v0/approvals/#{a.id}/approve") |> json_response(403)
+
+      assert %{"approval" => %{"status" => "approved", "decided_by" => "Ada"}} =
+               ctx.api |> post("/api/v0/approvals/#{a.id}/approve") |> json_response(200)
+
+      assert Repo.get!(Version, v.id).status == "active"
     end
 
     test "says why nobody was asked", ctx do

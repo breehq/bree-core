@@ -123,47 +123,12 @@ defmodule Bree.Extensions.Actions.HTTP do
   end
 
   defp public_address(host) do
-    addrs =
-      Enum.flat_map([:inet, :inet6], fn family ->
-        case :inet.getaddrs(String.to_charlist(host), family) do
-          {:ok, list} -> list
-          {:error, _} -> []
-        end
-      end)
-
-    cond do
-      addrs == [] ->
-        {:error, "failed", "#{host} doesn't resolve"}
-
-      Enum.any?(addrs, &private?/1) and not private_allowed?() ->
-        {:error, "denied", "#{host} resolves to a private address"}
-
-      true ->
-        {:ok,
-         addrs |> Enum.sort_by(&tuple_size/1) |> hd() |> :inet.ntoa() |> to_string() |> bracket()}
+    case Bree.PublicAddress.resolve(host, private_allowed?()) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, :unresolved} -> {:error, "failed", "#{host} doesn't resolve"}
+      {:error, :private} -> {:error, "denied", "#{host} resolves to a private address"}
     end
   end
-
-  defp bracket(ip), do: if(String.contains?(ip, ":"), do: "[" <> ip <> "]", else: ip)
-
-  defp private?({10, _, _, _}), do: true
-  defp private?({127, _, _, _}), do: true
-  defp private?({169, 254, _, _}), do: true
-  defp private?({172, b, _, _}) when b in 16..31, do: true
-  defp private?({192, 168, _, _}), do: true
-  defp private?({192, 0, 0, _}), do: true
-  defp private?({198, b, _, _}) when b in 18..19, do: true
-  defp private?({100, b, _, _}) when b in 64..127, do: true
-  defp private?({0, _, _, _}), do: true
-  defp private?({a, _, _, _}) when a >= 224, do: true
-  defp private?({0, 0, 0, 0, 0, 0, 0, _}), do: true
-  defp private?({0, 0, 0, 0, 0, 0xFFFF, _, _}), do: true
-
-  defp private?({a, _, _, _, _, _, _, _}) when a in 0xFC00..0xFDFF or a in 0xFE80..0xFEBF,
-    do: true
-
-  defp private?({a, _, _, _, _, _, _, _}) when a >= 0xFF00, do: true
-  defp private?(_), do: false
 
   @refused_headers ~w(authorization host content-length cookie proxy-authorization transfer-encoding connection)
 

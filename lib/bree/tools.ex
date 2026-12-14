@@ -12,13 +12,21 @@ defmodule Bree.Tools do
   def registry, do: :bree |> Application.get_env(__MODULE__, []) |> Keyword.get(:tools, [])
 
   @doc """
-  The tools available to the calling agent: registered modules it's offered,
-  then the provenance-scoped tools of the extension that started it, as maps.
+  The tools offered to the calling agent: registered modules it's offered,
+  the provenance-scoped tools of the extension that started it, then the
+  tools of the organization's MCP servers for its kind, as maps.
   """
-  def list(%Context{} = ctx),
+  def offered(%Context{} = ctx),
     do:
       Enum.filter(registry(), &Bree.Tools.Tool.offered?(&1, ctx)) ++
-        Bree.Extensions.Tools.for(ctx)
+        Bree.Extensions.Tools.for(ctx) ++ Bree.MCP.Servers.tools_for(ctx)
+
+  @doc "The offered tools the organization's policy doesn't deny, as the agent lists them."
+  def list(%Context{} = ctx) do
+    tools = offered(ctx)
+    allowed = Bree.Tools.Policy.listable(ctx, Enum.map(tools, &spec(&1).name))
+    Enum.filter(tools, &MapSet.member?(allowed, spec(&1).name))
+  end
 
   @doc "A tool's name, description and input schema, module or map."
   def spec(%{name: n, description: d, input_schema: s}),
@@ -28,25 +36,57 @@ defmodule Bree.Tools do
     do: %{name: tool.name(), description: tool.description(), input_schema: tool.input_schema()}
 
   @doc """
-  Validates the arguments, calls the tool and audits the call. Returns `{:ok, text_or_map}`,
-  `{:error, message}` when the tool or its arguments fail, or `{:error, :unknown_tool}`.
+  Validates the arguments, decides the call by the organization's policy
+  (asking a person first when a rule says to), calls the tool and audits the
+  call. Returns `{:ok, value}` (text, a map, or a `Bree.MCP.Result` from a
+  proxied server), `{:error, message}` when the tool, its arguments or the
+  policy refuse, or `{:error, :unknown_tool}`.
   """
   @spec call(Context.t(), String.t(), term) ::
           {:ok, String.t() | map} | {:error, String.t() | :unknown_tool}
   def call(%Context{} = ctx, name, args) do
-    result =
-      case Enum.find(list(ctx), &(spec(&1).name == name)) do
+    started = System.monotonic_time(:millisecond)
+
+    {result, info} =
+      case Enum.find(offered(ctx), &(spec(&1).name == name)) do
         nil ->
-          {:error, :unknown_tool}
+          {{:error, :unknown_tool}, %{}}
 
         tool ->
           with :ok <- validate(spec(tool).input_schema, args),
-               :ok <- Bree.Tools.Policy.check(ctx, name, args),
-               do: run(tool, ctx, args)
+               {:ok, info} <- decide(ctx, tool, args) do
+            {run(tool, ctx, args), Map.put(info, :ran, true)}
+          else
+            {:refused, message, info} -> {{:error, message}, info}
+            {:error, message} -> {{:error, message}, %{}}
+          end
       end
 
-    audit(ctx, name, result)
+    audit(ctx, name, args, result, Map.put(info, :duration_ms, elapsed(started)))
     result
+  end
+
+  defp elapsed(started), do: System.monotonic_time(:millisecond) - started
+
+  defp decide(ctx, tool, args) do
+    name = spec(tool).name
+
+    case Bree.Tools.Policy.check(ctx, name, args) do
+      :ok ->
+        {:ok, %{policy: "allow"}}
+
+      {:error, message} ->
+        {:refused, message, %{policy: "deny"}}
+
+      {:ask, decision} ->
+        case Bree.Tools.Approvals.ask(ctx, spec(tool), args, decision) do
+          {:ok, approval} ->
+            {:ok, %{policy: "ask", approval_id: approval && approval.id}}
+
+          {:error, message, approval} ->
+            {:refused, message, %{policy: "ask", approval_id: approval && approval.id}}
+        end
+    end
   end
 
   defp run(%{call: fun} = tool, ctx, args) do
@@ -71,20 +111,60 @@ defmodule Bree.Tools do
       {:error, "internal error"}
   end
 
-  defp audit(ctx, name, result) do
+  @max_audited_args 4_096
+
+  defp audit(ctx, name, args, result, info) do
     {outcome, extra} =
       case result do
-        {:ok, _} -> {"ok", %{}}
-        {:error, :unknown_tool} -> {"error", %{error: "unknown tool"}}
-        {:error, message} -> {"error", %{error: message}}
+        {:ok, %Bree.MCP.Result{error?: true, bytes: bytes}} ->
+          {"error", %{error: "the server reported an error", result_bytes: bytes}}
+
+        {:ok, %Bree.MCP.Result{bytes: bytes}} ->
+          {"ok", %{result_bytes: bytes}}
+
+        {:ok, value} ->
+          {"ok", %{result_bytes: byte_size(text(value))}}
+
+        {:error, :unknown_tool} ->
+          {"error", %{error: "unknown tool"}}
+
+        {:error, message} ->
+          {if(info[:policy] in ["deny", "ask"] and not Map.has_key?(info, :ran),
+             do: "denied",
+             else: "error"
+           ), %{error: message}}
       end
 
     Audit.record!(ctx.org.id, "tool.call",
       agent_id: ctx.agent.id,
       principal_id: ctx.principal && ctx.principal.id,
       outcome: outcome,
-      data: Map.merge(%{tool: name, outcome: outcome}, extra)
+      data:
+        %{tool: name, outcome: outcome, arguments: audited_args(args)}
+        |> Map.merge(extra)
+        |> Map.merge(Map.take(info, [:policy, :approval_id, :duration_ms]))
+        |> Map.merge(server(name))
     )
+  end
+
+  defp text(value) when is_binary(value), do: value
+  defp text(value), do: Jason.encode!(value)
+
+  defp server(name) do
+    case String.split(name, "__", parts: 2) do
+      [server, _] -> %{server: server}
+      _ -> %{}
+    end
+  end
+
+  defp audited_args(args) do
+    json = Jason.encode!(args)
+
+    if byte_size(json) > @max_audited_args,
+      do: %{"truncated" => String.slice(json, 0, @max_audited_args)},
+      else: args
+  rescue
+    _ -> %{"unencodable" => true}
   end
 
   @doc "Checks the top-level `required` keys and property `type`s of a JSON Schema object."
