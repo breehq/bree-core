@@ -235,6 +235,24 @@ defmodule Bree.SecretsTest do
       }
     end
 
+    test "a short-lived agent an extension runs gets the model credential too", %{acme: a} do
+      run =
+        Repo.with_org(a.org.id, fn ->
+          conv =
+            Repo.insert!(%Bree.Conversations.Conversation{
+              org_id: a.org.id,
+              created_by_id: a.owner.principal.id
+            })
+
+          Agents.create_agent!(a.org, conv.id, "run")
+        end)
+
+      sandbox = "spiffe://substrate-actor.local/actor/bree-acme/#{run.sandbox_name}"
+
+      assert {:ok, "sk-ant-api03-live"} =
+               Credentials.resolve(Models.credential_uri(a.org.id, "anthropic"), sandbox)
+    end
+
     test "an agent gets its own organization's credential, and nothing else", %{
       acme: a,
       other: o,
