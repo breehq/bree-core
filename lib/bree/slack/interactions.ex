@@ -34,12 +34,10 @@ defmodule Bree.Slack.Interactions do
       %Connection{} = connection ->
         for action <- payload["actions"] || [] do
           case (Bree.Extensions.Interactions.ours?(action) && :extension) ||
-                 (Bree.Extensions.Approvals.ours?(action) && :approval) ||
-                 (Bree.Network.Approvals.ours?(action) && :network) ||
+                 (Bree.Approvals.Slack.ours?(action) && :approval) ||
                  SlackAction.for(connection, payload, action) do
             :extension -> Bree.Extensions.Interactions.receive(connection, payload, action)
-            :approval -> Bree.Extensions.Approvals.click(connection, payload, action)
-            :network -> Bree.Network.Approvals.click(connection, payload, action)
+            :approval -> Bree.Approvals.Slack.click(connection, payload, action)
             nil -> Logger.info("slack action #{action["action_id"]} ignored")
             job -> Jobs.enqueue(job)
           end

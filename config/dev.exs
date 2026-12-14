@@ -113,3 +113,6 @@ config :bree, Bree.SandboxAuth,
 config :bree, Bree.Extensions,
   url_workers: true,
   api_url: System.get_env("BREE_EXTENSIONS_API_URL", "http://127.0.0.1:4100/ext/v1")
+
+# MCP servers on this machine, such as the test server (dev/test_mcp.exs): development only.
+config :bree, Bree.MCP, allow_http: true, allow_private: true

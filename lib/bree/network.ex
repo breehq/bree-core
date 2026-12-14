@@ -539,15 +539,18 @@ defmodule Bree.Network do
   defp grants(agent) do
     Repo.all(
       from r in Bree.Network.Request,
+        join: a in Bree.Approvals.Approval,
+        on: a.id == r.id,
         left_join: t in Bree.Tasks.Task,
-        on: t.id == r.task_id,
+        on: t.id == a.task_id,
         where:
-          r.agent_id == ^agent.id and r.status == "approved" and r.scope == "task" and
-            (is_nil(r.task_id) or t.status != "cancelled"),
-        order_by: [asc: r.decided_at]
+          a.agent_id == ^agent.id and a.status == "approved" and a.decision == "task" and
+            (is_nil(a.task_id) or t.status != "cancelled"),
+        order_by: [asc: a.decided_at],
+        select: {r, a.decided_by_id}
     )
-    |> Enum.map(fn r ->
-      {%{type: "grant", request_id: r.id, approved_by_id: r.decided_by_id},
+    |> Enum.map(fn {r, by} ->
+      {%{type: "grant", request_id: r.id, approved_by_id: by},
        %{hosts: r.hosts, ports: r.ports, mode: r.mode}}
     end)
   end

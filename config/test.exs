@@ -95,3 +95,7 @@ config :bree, Bree.Extensions, url_workers: true, api_url: "http://127.0.0.1:400
 config :bree, Bree.Extensions.Worker, req_options: [plug: {Req.Test, Bree.Extensions.Worker}]
 
 config :bree, Bree.Extensions.Deliveries, backoff_ms: &Bree.TestExtensions.backoff/1
+
+config :bree, Bree.MCP, allow_http: true, allow_private: true
+
+config :bree, Bree.Approvals, poll_ms: 50

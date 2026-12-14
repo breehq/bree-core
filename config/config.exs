@@ -29,7 +29,7 @@ config :bree, Oban,
     {Oban.Plugins.Cron,
      crontab:
        for(
-         what <- ~w(builds runtimes slack tasks network),
+         what <- ~w(builds runtimes slack tasks approvals),
          do: {"* * * * *", Bree.Jobs.Sweep, args: %{what: what}}
        ) ++ [{"* * * * *", Bree.Jobs.ExtensionTimers, args: %{sweep: true}}]}
   ]
@@ -70,7 +70,8 @@ config :bree, Bree.Tools,
     Bree.Tools.Environments.EnvironmentInfo,
     Bree.Tools.Environments.MoveToEnvironment,
     Bree.Tools.Network.NetworkPolicy,
-    Bree.Tools.Network.RequestNetworkAccess
+    Bree.Tools.Network.RequestNetworkAccess,
+    Bree.Tools.ToolPolicy
   ]
 
 config :logger, :default_formatter,
