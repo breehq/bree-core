@@ -23,6 +23,8 @@ defmodule Bree.Catalog do
     environments: "your sandbox's environment: validate, build and move into a build",
     network: "network access: what your sandbox can reach, and asking for more",
     slack: "Slack channels",
+    tools:
+      "MCP servers, the tool policy, and approvals: which tools you may call and who decides",
     extensions:
       "extensions: the guide, event types and samples, installed extensions and what they did",
     answers: "answering the extension that ran you",
