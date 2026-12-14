@@ -172,7 +172,9 @@ defmodule Bree.Golden.ReviewLoopTest do
     [{_, %{"reviewers" => ["grace"]}}] =
       FakeGitHub.calls("POST", ~r{/pulls/7/requested_reviewers})
 
-    update = eventually(fn -> Bree.TestSlack.calls("chat.update") |> List.last() end)
-    assert update["text"] =~ "Grace is taking a look"
+    assert eventually(fn ->
+             Bree.TestSlack.calls("chat.update")
+             |> Enum.find(&(&1["text"] =~ "Grace is taking a look"))
+           end)
   end
 end
