@@ -164,14 +164,16 @@ defmodule Bree.Extensions.Tools do
   end
 
   defp keep_state(lease, %{"state" => %{} = state} = answer, version) do
-    if byte_size(Jason.encode!(state)) > 262_144,
+    bytes = byte_size(Jason.encode!(state))
+
+    if bytes > 262_144,
       do: {:error, "the tool's state is larger than 262144 bytes; it was discarded"},
-      else: store_state(lease, state, answer, version)
+      else: store_state(lease, state, bytes, answer, version)
   end
 
   defp keep_state(_lease, _answer, _version), do: :ok
 
-  defp store_state(lease, state, answer, version) do
+  defp store_state(lease, state, bytes, answer, version) do
     {n, _} =
       Repo.update_all(
         from(a in WorkflowInstance,
@@ -179,6 +181,7 @@ defmodule Bree.Extensions.Tools do
         ),
         set: [
           state: state,
+          state_bytes: bytes,
           state_version: answer["state_version"] || version.manifest["state_version"],
           written_by_id: version.id,
           updated_at: DateTime.utc_now()

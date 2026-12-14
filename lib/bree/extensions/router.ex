@@ -215,8 +215,21 @@ defmodule Bree.Extensions.Router do
   @doc """
   Creates a workflow instance holding `key`, not yet accepted by its first handler. When
   another transaction claimed the key first, its workflow instance is returned instead.
+  Returns nil when the extension is at its limits (`Bree.Extensions.Limits`), unless
+  `limit: false` (a schedule's single workflow instance).
   """
-  def create_instance(%Extension{} = ext, type, key) do
+  def create_instance(%Extension{} = ext, type, key, opts \\ []) do
+    case opts[:limit] != false && Bree.Extensions.Limits.refusal(ext) do
+      reason when is_binary(reason) ->
+        Bree.Extensions.Limits.refused(ext, type, key, reason)
+        nil
+
+      _ ->
+        insert_instance(ext, type, key)
+    end
+  end
+
+  defp insert_instance(ext, type, key) do
     instance =
       Repo.insert!(%WorkflowInstance{
         org_id: ext.org_id,
@@ -224,7 +237,8 @@ defmodule Bree.Extensions.Router do
         type: type,
         key: key,
         status: "active",
-        created: false
+        created: false,
+        last_delivery_at: Bree.Clock.now()
       })
 
     {n, _} =

@@ -5,7 +5,9 @@ defmodule Bree.Extensions.Retention do
   and their journal 30 days (a pending delivery's journal stays, so a retry
   never repeats an effect); done workflow instances, finished agent runs and used or
   orphaned intents 30 days; budget slots a day; the record of what an
-  extension made on GitHub 90 days.
+  extension made on GitHub 90 days. Workflow instances that never finish
+  end by idle expiry (`Bree.Extensions.Idle`, ADR 0034), and are then
+  deleted here like any done one.
   """
 
   alias Bree.Repo

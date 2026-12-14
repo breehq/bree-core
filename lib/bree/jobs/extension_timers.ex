@@ -35,6 +35,8 @@ defmodule Bree.Jobs.ExtensionTimers do
 
     isolated(&Bree.Extensions.Deliveries.sweep/0, nil)
     isolated(&Bree.Extensions.AgentRuns.reap/0, nil)
+    isolated(&Bree.Extensions.Idle.sweep/0, nil)
+    isolated(&Bree.Extensions.Limits.check/0, nil)
     isolated(&Bree.Extensions.Retention.prune/0, nil)
     isolated(&Bree.Extensions.Hosting.sweep/0, nil)
     :ok

@@ -100,6 +100,8 @@ defmodule BreeWeb.Router do
     post "/tasks/:id/cancel", TaskController, :cancel
     get "/tasks/:id/events", TaskController, :events
     get "/activity", ActivityController, :show
+    get "/extension-settings", ExtensionSettingsController, :show
+    patch "/extension-settings", ExtensionSettingsController, :update
     get "/extension-hosting", ExtensionController, :hosting
     put "/extension-hosting", ExtensionController, :hosting_set
     delete "/extension-hosting", ExtensionController, :hosting_off
@@ -109,6 +111,8 @@ defmodule BreeWeb.Router do
     post "/extensions/:name/pause", ExtensionController, :pause
     post "/extensions/:name/resume", ExtensionController, :resume
     get "/extensions/:name/workflow-instances", ExtensionController, :workflow_instances
+    patch "/extensions/:name/limits", ExtensionController, :limits
+    post "/extensions/:name/prune", ExtensionController, :prune
     post "/extension-versions/:id/approve", ExtensionController, :approve
     post "/extension-versions/:id/decline", ExtensionController, :decline
     get "/workflow-instances/:id", ExtensionController, :workflow_instance

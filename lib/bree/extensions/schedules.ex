@@ -24,7 +24,7 @@ defmodule Bree.Extensions.Schedules do
     for s <- schedules do
       instance =
         Router.instance_for(ext.id, s["workflow_instance_type"], s["key"]) ||
-          Router.create_instance(ext, s["workflow_instance_type"], s["key"])
+          Router.create_instance(ext, s["workflow_instance_type"], s["key"], limit: false)
 
       Deliveries.put_timer(instance, "schedule", s["id"], next_at(s, now), now)
     end
@@ -46,7 +46,7 @@ defmodule Bree.Extensions.Schedules do
 
       instance =
         Router.instance_for(ext.id, s["workflow_instance_type"], s["key"]) ||
-          Router.create_instance(ext, s["workflow_instance_type"], s["key"])
+          Router.create_instance(ext, s["workflow_instance_type"], s["key"], limit: false)
 
       Router.insert_delivery(instance, %{
         kind: "schedule",

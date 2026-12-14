@@ -793,6 +793,30 @@
         case "worker_failed":
           feed("❌", `A worker for <b>${name}</b> failed to start`, esc(e.reason || ""));
           break;
+        case "workflow_instance_expired": {
+          const a = xinstance(e);
+          if (a) a.status = "done";
+          feed("🍂", `<b>${name}</b> workflow instance <code>${esc(e.workflow_instance_key)}</code> ended after being idle`, "its final delivery set no wait or timer");
+          break;
+        }
+        case "workflow_instances_pruned":
+          feed("🧹", `Idle workflow instances of <b>${name}</b> were marked done${by}`);
+          break;
+        case "limit_warning":
+          if (x?.usage) x.usage.level = "warning";
+          feed("⚠️", `<b>${name}</b> is at 80% of its limits`, esc(e.reason || ""), "bad");
+          break;
+        case "limit_reached":
+          if (x?.usage) x.usage.level = "reached";
+          feed("⛔", `<b>${name}</b> reached its limits`, esc(e.reason || ""), "bad");
+          caption("⛔", `${e.extension} reached its limits`, "New workflow instances are refused until some are done or an owner raises a limit. Existing ones keep working.");
+          break;
+        case "limits_changed":
+          feed("📏", `<b>${name}</b>'s limits changed${by}`);
+          break;
+        case "settings_changed":
+          feed("⚙️", `Extension settings changed${by}`);
+          break;
       }
       duty("ext");
     },
@@ -887,6 +911,25 @@
 
   const statusDot = (s) => `<span class="sd ${esc(s)}"></span>`;
 
+  const bytes = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} bytes`;
+  const pct = (a, b) => b ? `${Math.floor((100 * a) / b)}%` : "";
+
+  // What an extension holds against its ceilings.
+  function holdings(u) {
+    if (!u) return "";
+    const c = u.workflow_instances || {};
+    const lim = u.limits || {};
+    const counts = `${c.active || 0} active${c.parked ? ` · <b class="bad">${c.parked} parked</b>` : ""} · ${c.done || 0} done`;
+    const live = `${u.live} of ${(lim.max_workflow_instances || 0).toLocaleString()} live (${pct(u.live, lim.max_workflow_instances)})`;
+    const state = `${bytes(u.state_bytes || 0)} of ${bytes(lim.max_state_bytes || 0)} state (${pct(u.state_bytes || 0, lim.max_state_bytes)})`;
+    const largest = u.largest ? `<span>largest <code>${esc(trim(u.largest.key, 28))}</code> ${bytes(u.largest.state_bytes)}</span>` : "";
+    const idle = u.oldest_idle ? `<span>idle longest <code>${esc(trim(u.oldest_idle.key, 28))}</code> ${ago(Date.now() - parseAt(u.oldest_idle.idle_since))}</span>` : "";
+    const level = u.level === "reached" ? `<div class="xerr">At its limits: new workflow instances are refused.</div>`
+      : u.level === "warning" ? `<div class="xerr">At 80% of its limits.</div>` : "";
+    return `<div class="a-meta"><span>${counts}</span></div><div class="a-meta"><span>${live}</span><span>${state}</span></div>
+      ${largest || idle ? `<div class="a-meta">${largest}${idle}</div>` : ""}${level}`;
+  }
+
   function renderXStage() {
     const exts = [...X.exts.values()];
     $("xlist").innerHTML = exts.length
@@ -895,6 +938,7 @@
           const pend = (x.pending || []).map((p) => `<div class="xpend">Waiting for approval: <code>${esc(p.digest)}</code>${p.approval_error ? `<small>Nobody was asked: ${esc(p.approval_error)}</small>` : ""}</div>`).join("");
           return `<div class="xcard"><div class="a-top"><span class="xname">${esc(x.name)}</span>${st}</div>
             <div class="a-meta"><span>live <code>${esc(x.digest || "none")}</code>${x.origin ? ` · ${esc(x.origin === "build" ? "hosted" : "by URL")}` : ""}</span></div>
+            ${holdings(x.usage)}
             ${x.paused_reason ? `<div class="xerr">${esc(x.paused_reason)}</div>` : ""}${pend}</div>`;
         }).join("")
       : `<div class="empty">No extensions yet.</div>`;

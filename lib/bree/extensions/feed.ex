@@ -111,7 +111,8 @@ defmodule Bree.Extensions.Feed do
 
   @lifecycle ~w(registered approval_requested approval_undelivered approved declined merged_live
                 deployed paused resumed workflow_instance_parked workflow_instance_unparked hosting_configured
-                hosting_disabled worker_failed worker_replaced)
+                hosting_disabled worker_failed worker_replaced workflow_instance_expired
+                workflow_instances_pruned limit_warning limit_reached limits_changed settings_changed)
 
   @doc "An extension's audited change, for the ones worth watching."
   def audited(org_id, "extension." <> action, subject, opts) when action in @lifecycle do
@@ -143,8 +144,9 @@ defmodule Bree.Extensions.Feed do
 
   @doc """
   An organization's extensions for the activity page's first view: each with
-  its live and waiting versions, its workflow instances changed since `since`, and recent
-  deliveries.
+  its live and waiting versions and what it holds against its ceilings
+  (`Bree.Extensions.usage/1`), its workflow instances changed since `since`,
+  and recent deliveries.
   """
   def snapshot(org_id, since) do
     naive = DateTime.to_naive(since)
@@ -250,6 +252,7 @@ defmodule Bree.Extensions.Feed do
           e
           |> Map.put(:digest, short(e.digest))
           |> Map.put(:pending, Enum.map(pending[e.id] || [], &%{&1 | digest: short(&1.digest)}))
+          |> Map.put(:usage, Bree.Extensions.usage(Repo.get!(Extension, e.id)))
         end),
       workflow_instances:
         Enum.map(instances, fn a ->
