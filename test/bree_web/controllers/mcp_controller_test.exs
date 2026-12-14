@@ -137,7 +137,7 @@ defmodule BreeWeb.MCPControllerTest do
     assert %{"result" => %{}} = conn |> rpc(ctx, "front-1", "ping") |> json_response(200)
 
     assert %{"error" => %{"code" => -32601}} =
-             conn |> rpc(ctx, "front-1", "resources/list") |> json_response(200)
+             conn |> rpc(ctx, "front-1", "prompts/list") |> json_response(200)
   end
 
   test "an unsupported protocol version header is refused", %{conn: conn} = ctx do
@@ -159,13 +159,125 @@ defmodule BreeWeb.MCPControllerTest do
       tools |> Enum.map(& &1["name"]) |> Enum.sort()
     end
 
-    assert names.("front-1") == ["front_only", "whoami"]
-    assert names.("task-1") == ["whoami"]
+    assert names.("front-1") == ["bree_help", "front_only", "whoami"]
+    assert names.("task-1") == ["bree_help", "whoami"]
 
-    %{"result" => %{"tools" => [whoami]}} =
+    %{"result" => %{"tools" => tools}} =
       conn |> rpc(ctx, "task-1", "tools/list") |> json_response(200)
 
-    assert %{"description" => _, "inputSchema" => %{"type" => "object"}} = whoami
+    assert %{"description" => _, "inputSchema" => %{"type" => "object"}} =
+             Enum.find(tools, &(&1["name"] == "whoami"))
+  end
+
+  test "initialize tells the harness what the tools cover and to ask bree_help",
+       %{conn: conn} = ctx do
+    %{"result" => %{"instructions" => text}} =
+      conn
+      |> rpc(ctx, "front-1", "initialize", %{protocolVersion: "2025-06-18"})
+      |> json_response(200)
+
+    assert text =~ "bree_help"
+    assert text =~ "asking what Bree can do"
+    assert String.length(text) < 2048
+  end
+
+  test "tools/list marks the tools a harness should load upfront", %{conn: conn} = ctx do
+    %{"result" => %{"tools" => tools}} =
+      conn |> rpc(ctx, "front-1", "tools/list") |> json_response(200)
+
+    upfront = for t <- tools, t["_meta"]["anthropic/alwaysLoad"] == true, do: t["name"]
+    assert Enum.sort(upfront) == ["bree_help", "whoami"]
+    refute Map.has_key?(Enum.find(tools, &(&1["name"] == "front_only")), "_meta")
+  end
+
+  describe "skills" do
+    test "initialize declares resources and the skills extension", %{conn: conn} = ctx do
+      %{"result" => %{"capabilities" => caps}} =
+        conn
+        |> rpc(ctx, "task-1", "initialize", %{protocolVersion: "2025-06-18"})
+        |> json_response(200)
+
+      assert %{"resources" => %{}, "extensions" => %{"io.modelcontextprotocol/skills" => %{}}} =
+               caps
+    end
+
+    test "skills/list gives each procedure with a manifest that matches what resources/read serves",
+         %{conn: conn} = ctx do
+      %{
+        "result" => %{
+          "skills" => skills,
+          "resultType" => "complete",
+          "ttlMs" => _,
+          "cacheScope" => _
+        }
+      } =
+        conn |> rpc(ctx, "task-1", "skills/list") |> json_response(200)
+
+      names = Enum.map(skills, & &1["frontmatter"]["name"])
+      assert ["change-environment", "request-network-access", "write-an-extension"] -- names == []
+
+      skill = Enum.find(skills, &(&1["frontmatter"]["name"] == "write-an-extension"))
+      assert skill["uri"] == "skill://write-an-extension/SKILL.md"
+      assert skill["frontmatter"]["description"] =~ "extension"
+
+      uris = Enum.map(skill["resources"], & &1["uri"])
+      assert "skill://write-an-extension/references/guide.md" in uris
+
+      for %{"uri" => uri, "digest" => "sha256:" <> digest, "size" => size} <- skill["resources"] do
+        %{
+          "result" => %{
+            "contents" => [%{"uri" => ^uri, "mimeType" => "text/markdown", "text" => text}]
+          }
+        } =
+          conn |> rpc(ctx, "task-1", "resources/read", %{uri: uri}) |> json_response(200)
+
+        assert byte_size(text) == size
+        assert Base.encode16(:crypto.hash(:sha256, text), case: :lower) == digest
+      end
+
+      %{"result" => %{"skill" => ^skill}} =
+        conn |> rpc(ctx, "task-1", "skills/get", %{uri: skill["uri"]}) |> json_response(200)
+
+      %{"result" => %{"resources" => listed}} =
+        conn |> rpc(ctx, "task-1", "resources/list") |> json_response(200)
+
+      assert "skill://write-an-extension/references/guide.md" in Enum.map(listed, & &1["uri"])
+    end
+
+    test "an unknown skill or file is invalid params", %{conn: conn} = ctx do
+      for {method, uri} <- [
+            {"skills/get", "skill://nope/SKILL.md"},
+            {"skills/get", "skill://write-an-extension/references/guide.md"},
+            {"resources/read", "skill://write-an-extension/../../etc/passwd"},
+            {"resources/read", "file:///etc/passwd"}
+          ] do
+        assert %{"error" => %{"code" => -32602}} =
+                 conn |> rpc(ctx, "task-1", method, %{uri: uri}) |> json_response(200)
+      end
+    end
+  end
+
+  test "bree_help answers from the catalog, marked for the caller", %{conn: conn} = ctx do
+    ask = fn sandbox, question ->
+      %{"result" => %{"isError" => false, "content" => [%{"text" => text}]}} =
+        conn
+        |> rpc(ctx, sandbox, "tools/call", %{name: "bree_help", arguments: %{question: question}})
+        |> json_response(200)
+
+      Jason.decode!(text)
+    end
+
+    assert %{"entries" => [%{"id" => "whoami", "status" => "available"} | _]} =
+             ask.("task-1", "whoami")
+
+    assert %{
+             "entries" => [
+               %{"id" => "front_only", "status" => "other_agent", "agents" => ["front"]} | _
+             ]
+           } =
+             ask.("task-1", "front_only")
+
+    assert %{"entries" => [], "index" => %{"help" => _}} = ask.("front-1", "xyzzy plugh")
   end
 
   describe "tools/call" do

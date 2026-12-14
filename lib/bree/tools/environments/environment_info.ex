@@ -9,11 +9,21 @@ defmodule Bree.Tools.Environments.EnvironmentInfo do
   @impl true
   def description,
     do:
-      "What your sandbox was built from, what your task's branch defines now and whether that's the same build, " <>
+      "Environment info: what your sandbox was built from, what your task's branch defines now and whether that's the same build, " <>
         "and the builds you asked for, with their status."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :environments,
+      when: "To see which environment build you're in, and whether a newer one exists.",
+      keywords: ["environment", "build", "sandbox", "image", "which build"],
+      cli: ["bree tasks environment <id>"],
+      api: ["GET /api/v0/tasks/:id/environment"]
+    }
 
   @impl true
   def agents, do: [:task]

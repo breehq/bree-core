@@ -9,7 +9,7 @@ defmodule Bree.Tools.Tasks.StopTask do
   @impl true
   def description,
     do:
-      "Stops a task's work in progress and drops messages it hasn't taken in. The task " <>
+      "Task stop: stops a task's work in progress and drops messages it hasn't taken in. The task " <>
         "stays open: message it to continue."
 
   @impl true
@@ -18,6 +18,16 @@ defmodule Bree.Tools.Tasks.StopTask do
       "type" => "object",
       "properties" => %{"task_id" => %{"type" => "string"}},
       "required" => ["task_id"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :tasks,
+      when: "To stop a task's current work but keep the task open.",
+      keywords: ["stop", "pause", "interrupt", "halt"],
+      cli: ["bree tasks stop <id>"],
+      api: ["POST /api/v0/tasks/:id/stop"]
     }
 
   @impl true

@@ -8,7 +8,7 @@ defmodule Bree.Tools.Git.OpenPullRequest do
   @impl true
   def description,
     do:
-      "Opens a pull request in your task's repository, as the person you're working for. " <>
+      "Pull request: opens one in your task's repository, as the person you're working for. " <>
         "Push `head` first. Returns the pull request's number and URL."
 
   @impl true
@@ -26,6 +26,14 @@ defmodule Bree.Tools.Git.OpenPullRequest do
         }
       },
       "required" => ["title", "body", "head"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :repositories,
+      when: "After pushing a branch, to propose the change for review.",
+      keywords: ["pr", "pull request", "merge request", "propose", "review", "github"]
     }
 
   @impl true

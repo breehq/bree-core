@@ -9,7 +9,7 @@ defmodule Bree.Tools.Tasks.StartTask do
   @impl true
   def description,
     do:
-      "Starts a task: a task agent works in a workspace of one repository and reports back. " <>
+      "Task start: a task agent works in a workspace of one repository and reports back. " <>
         "The task agent sees only `instructions`, so make them complete. When open tasks " <>
         "could continue the work (this conversation's tasks in the repository, and tasks on " <>
         "the branch), nothing starts and they're returned. Then choose: when the request " <>
@@ -53,6 +53,18 @@ defmodule Bree.Tools.Tasks.StartTask do
         }
       },
       "required" => ["title", "instructions", "repository"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :tasks,
+      when: "When the work needs a repository: code, files, commands or tests.",
+      keywords: ["code", "change", "fix", "implement", "delegate", "run tests", "pull request"],
+      needs: [:repository],
+      always_load: true,
+      cli: ["bree tasks start"],
+      api: ["POST /api/v0/tasks"]
     }
 
   @impl true

@@ -9,6 +9,8 @@ defmodule Bree.TestTools.InRepository do
   @impl true
   def input_schema, do: %{"type" => "object"}
   @impl true
+  def catalog, do: %{section: :help, when: "In tests."}
+  @impl true
   def agents, do: [:task]
   @impl true
   def available?(%{repository: repo}), do: repo != nil and repo.path == "acme/api"

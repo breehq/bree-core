@@ -76,6 +76,7 @@ defmodule BreeWeb.Router do
     post "/environments/validate", SourceController, :validate
     post "/org/runtime/retry", CurrentOrgController, :retry
     get "/members", MemberController, :index
+    get "/catalog", CatalogController, :index
     get "/secrets", SecretController, :index
     get "/secrets/:name", SecretController, :show
     put "/secrets/:name", SecretController, :put

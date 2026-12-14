@@ -6,10 +6,21 @@ defmodule Bree.Tools.Git.ListRepositories do
   def name, do: "list_repositories"
 
   @impl true
-  def description, do: "Lists the organization's repositories: the ones tasks can work in."
+  def description,
+    do: "Repositories: lists the organization's repositories, the ones tasks can work in."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :repositories,
+      when: "Before starting a task, to pick the repository it works in.",
+      keywords: ["repos", "codebase", "github", "which repository"],
+      cli: ["bree git repos list"],
+      api: ["GET /api/v0/git/repositories"]
+    }
 
   @impl true
   def agents, do: [:front]

@@ -8,7 +8,7 @@ defmodule Bree.Tools.Extensions.EventSamples do
   @impl true
   def description,
     do:
-      "Recent real events of one type, as an extension receives them (envelope and payload), redacted, plus every payload path with its JSON type. Use them to write subscriptions, keys and tests."
+      "Event samples: recent real events of one type, as an extension receives them (envelope and payload), redacted, plus every payload path with its JSON type. Use them to write subscriptions, keys and tests."
 
   @impl true
   def input_schema,
@@ -21,6 +21,16 @@ defmodule Bree.Tools.Extensions.EventSamples do
         "limit" => %{"type" => "integer", "description" => "1 to 5"}
       },
       "required" => ["source", "type"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :extensions,
+      when: "When writing an extension's subscriptions, keys or tests against real payloads.",
+      keywords: ["events", "payload", "webhook", "example", "test"],
+      cli: ["bree events samples"],
+      api: ["GET /api/v0/event-samples"]
     }
 
   @impl true

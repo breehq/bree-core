@@ -47,6 +47,7 @@ config :bree, Bree.SandboxAuth,
 
 config :bree, Bree.Tools,
   tools: [
+    Bree.Tools.Help,
     Bree.Tools.Whoami,
     Bree.Tools.Respond,
     Bree.Tools.Extensions.Guide,

@@ -9,7 +9,7 @@ defmodule Bree.Tools.Tasks.MessageTask do
   @impl true
   def description,
     do:
-      "Sends a message to a task's agent: to change or add to what it's doing, or to " <>
+      "Task message: sends a message to a task's agent: to change or add to what it's doing, or to " <>
         "continue a finished task with its context. It reaches the agent at once and steers " <>
         "the work in progress, if any. When the agent's work ends, the outcome is reported " <>
         "to this conversation."
@@ -20,6 +20,18 @@ defmodule Bree.Tools.Tasks.MessageTask do
       "type" => "object",
       "properties" => %{"task_id" => %{"type" => "string"}, "message" => %{"type" => "string"}},
       "required" => ["task_id", "message"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :tasks,
+      when:
+        "To steer a task's work, or to continue a task, even a finished one, with its context.",
+      keywords: ["steer", "continue", "follow up", "tell the task", "redirect"],
+      always_load: true,
+      cli: ["bree tasks say <id>"],
+      api: ["POST /api/v0/tasks/:id/messages"]
     }
 
   @impl true

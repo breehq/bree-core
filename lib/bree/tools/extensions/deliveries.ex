@@ -12,7 +12,7 @@ defmodule Bree.Tools.Extensions.Deliveries do
   @impl true
   def description,
     do:
-      "Shows what an extension did: its workflow instances (or one, by key) and their recent deliveries with any error. When you work for an owner, also each workflow instance's state and the calls each delivery made. Use it to debug an extension or see why a workflow instance is parked."
+      "Extension deliveries: what an extension did: its workflow instances (or one, by key) and their recent deliveries with any error. When you work for an owner, also each workflow instance's state and the calls each delivery made. Use it to debug an extension or see why a workflow instance is parked."
 
   @impl true
   def input_schema,
@@ -28,6 +28,22 @@ defmodule Bree.Tools.Extensions.Deliveries do
         "failed_only" => %{"type" => "boolean"}
       },
       "required" => ["extension"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :extensions,
+      when: "To debug an extension: what it did, what failed, why a workflow instance is parked.",
+      keywords: ["debug", "failed", "error", "parked", "workflow instance", "logs"],
+      cli: [
+        "bree extensions workflow-instances <name>",
+        "bree extensions workflow-instance <id>"
+      ],
+      api: [
+        "GET /api/v0/extensions/:name/workflow-instances",
+        "GET /api/v0/workflow-instances/:id"
+      ]
     }
 
   @impl true

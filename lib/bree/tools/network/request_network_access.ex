@@ -8,7 +8,7 @@ defmodule Bree.Tools.Network.RequestNetworkAccess do
   @impl true
   def description,
     do:
-      "Asks a person to let your sandbox reach hosts it can't now. Ask only for what the work needs, " <>
+      "Network access request: asks a person to let your sandbox reach hosts it can't now. Ask only for what the work needs, " <>
         "after checking network_policy: exact hosts (a wildcard such as *.example.com only when you must), " <>
         "and a reason that says what you're doing and why it needs them. The people deciding see your reason and " <>
         "what you've been doing. You get a message with the decision; nothing opens before then."
@@ -43,11 +43,32 @@ defmodule Bree.Tools.Network.RequestNetworkAccess do
     }
 
   @impl true
-  def agents, do: [:front, :task, :run]
+  def catalog,
+    do: %{
+      section: :network,
+      when: "When the work needs a host your sandbox can't reach.",
+      keywords: [
+        "internet",
+        "hosts",
+        "allow",
+        "open",
+        "access",
+        "blocked",
+        "download",
+        "permission"
+      ],
+      needs: [:network_requests],
+      cli: ["bree network requests list", "bree network requests approve <id>"],
+      api: [
+        "GET /api/v0/network/requests",
+        "GET /api/v0/network/requests/:id",
+        "POST /api/v0/network/requests/:id/approve",
+        "POST /api/v0/network/requests/:id/decline"
+      ]
+    }
 
   @impl true
-  def available?(ctx),
-    do: Bree.Network.Requests.enabled_for?(ctx.org.id, ctx.agent.kind, ctx.repository)
+  def agents, do: [:front, :task, :run]
 
   @impl true
   def call(ctx, args), do: Bree.Network.Requests.create(ctx, args)

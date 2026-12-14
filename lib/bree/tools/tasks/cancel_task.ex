@@ -9,7 +9,7 @@ defmodule Bree.Tools.Tasks.CancelTask do
   @impl true
   def description,
     do:
-      "Cancels a task: stops its work and closes it. To stop the work but keep the task, " <>
+      "Task cancel: stops a task's work and closes it. To stop the work but keep the task, " <>
         "use stop_task."
 
   @impl true
@@ -18,6 +18,16 @@ defmodule Bree.Tools.Tasks.CancelTask do
       "type" => "object",
       "properties" => %{"task_id" => %{"type" => "string"}},
       "required" => ["task_id"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :tasks,
+      when: "To close a task for good.",
+      keywords: ["cancel", "close", "abandon", "kill"],
+      cli: ["bree tasks cancel <id>"],
+      api: ["POST /api/v0/tasks/:id/cancel"]
     }
 
   @impl true
