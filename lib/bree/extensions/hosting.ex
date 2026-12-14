@@ -173,7 +173,8 @@ defmodule Bree.Extensions.Hosting do
     repo = Repo.get!(Repository, host.repository_id)
 
     with {:ok, fetched} <- Bree.Git.fetch(repo, repo.default_branch) do
-      Builds.on_push(repo, repo.default_branch)
+      # An owner naming the repository asks for its head, so a failed build of it is tried again.
+      Builds.on_push(repo, repo.default_branch, retry_failed: true)
       advance_head(host, fetched, nil)
     end
   end
