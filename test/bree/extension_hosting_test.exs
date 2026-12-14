@@ -450,6 +450,52 @@ defmodule Bree.ExtensionHostingTest do
                Hosting.call(v, "/handle", Jason.encode!(%{"delivery" => %{}}), 1_000)
     end
 
+    test "whose sandbox restores slowly is waited for before its service starts", ctx do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      stub(Bree.RunnerMock, :info, fn
+        {_, "xw-" <> _} = t ->
+          if Agent.get_and_update(calls, &{&1, &1 + 1}) < 2,
+            do: {:error, %{status: 503, message: "restoring"}},
+            else: Bree.FakeRunner.info(t)
+
+        t ->
+          Bree.FakeRunner.info(t)
+      end)
+
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      assert worker_of(version("review-loop")).status == "ready"
+      assert Agent.get(calls, & &1) >= 3
+    end
+
+    test "that failed is restarted for a live version, at most once a minute", ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v} = Extensions.approve(ctx.scope, version("review-loop").id)
+      w = worker_of(v)
+
+      Repo.update_all(from(x in HostedWorker, where: x.id == ^w.id),
+        set: [status: "failed", error: "post /v1/services returned 504"]
+      )
+
+      assert {:error, %{message: m}} = Hosting.call(v, "/handle", "{}", 1_000)
+      assert m =~ "being restarted"
+      assert worker_of(v).status == "failed"
+
+      Repo.update_all(from(x in HostedWorker, where: x.id == ^w.id),
+        set: [updated_at: DateTime.add(DateTime.utc_now(), -120)]
+      )
+
+      assert {:error, _} = Hosting.call(v, "/handle", "{}", 1_000)
+      assert %{status: "starting", error: "restarted after: " <> _} = worker_of(v)
+      drain()
+      assert worker_of(v).status == "ready"
+      refute worker_of(v).actor_name == w.actor_name
+    end
+
     test "that's only slow is left alone", ctx do
       configure(ctx)
       built(ctx, "v1", %{"review-loop" => manifest()})

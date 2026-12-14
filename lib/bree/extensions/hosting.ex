@@ -405,7 +405,8 @@ defmodule Bree.Extensions.Hosting do
   defp create_sandbox(org, name, build, rules) do
     with {:ok, source} <- Builds.template(build),
          :ok <- created(fork(org.atespace, name, source)),
-         {:ok, _} <- Substrate.put_egress_policy(org.atespace, name, rules) do
+         {:ok, _} <- Substrate.put_egress_policy(org.atespace, name, rules),
+         :ok <- reachable({org.atespace, name}, now_ms() + config(:start_wait_ms, 120_000)) do
       :ok
     else
       {:wait, why} -> {:error, why}
@@ -413,6 +414,27 @@ defmodule Bree.Extensions.Hosting do
       {:error, e} -> {:error, e}
     end
   end
+
+  # A fork restores from its snapshot before its runner answers; a cold restore takes seconds.
+  defp reachable(target, deadline) do
+    case Runner.info(target) do
+      {:ok, _} ->
+        :ok
+
+      {:error, %{status: status}} = error when status in [nil, 502, 503, 504] ->
+        if now_ms() < deadline do
+          Process.sleep(1_000)
+          reachable(target, deadline)
+        else
+          error
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
   defp fork(atespace, name, {template, tag}),
     do: Substrate.fork_actor(atespace, name, template, tag)
@@ -677,6 +699,15 @@ defmodule Bree.Extensions.Hosting do
             answer
         end
 
+      %HostedWorker{status: "failed"} = worker when version.status == "active" ->
+        if DateTime.diff(now(), worker.updated_at, :second) >= 60 do
+          org = Repo.get!(Organization, version.org_id)
+          replace(worker, version, org, "restarted after: #{worker.error}", "failed")
+        end
+
+        {:error,
+         %{message: "the extension's worker failed and is being restarted: #{worker.error}"}}
+
       %HostedWorker{status: status, error: error} ->
         {:error,
          %{
@@ -697,22 +728,23 @@ defmodule Bree.Extensions.Hosting do
           worker,
           version,
           org,
-          "its sandbox crashed: #{a.crash_message || "no reason given"}"
+          "its sandbox crashed: #{a.crash_message || "no reason given"}",
+          "ready"
         )
 
       {:error, %Substrate.Error{code: :not_found}} ->
-        replace(worker, version, org, "its sandbox is gone")
+        replace(worker, version, org, "its sandbox is gone", "ready")
 
       _ ->
         :ok
     end
   end
 
-  defp replace(worker, version, org, reason) do
+  defp replace(worker, version, org, reason, from) do
     {n, _} =
       Repo.update_all(
         from(w in HostedWorker,
-          where: w.id == ^worker.id and w.actor_name == ^worker.actor_name and w.status == "ready"
+          where: w.id == ^worker.id and w.actor_name == ^worker.actor_name and w.status == ^from
         ),
         set: [
           actor_name: actor_name("xw"),
