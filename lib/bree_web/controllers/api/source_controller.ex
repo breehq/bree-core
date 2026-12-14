@@ -1,5 +1,9 @@
 defmodule BreeWeb.Api.SourceController do
-  @moduledoc "Checks environment definitions (ADR 0016) with bree-builder's one parser, so authors find problems before they push."
+  @moduledoc """
+  Checks environment definitions (ADR 0016) with bree-builder's one parser, and
+  their network requests against the organization's ceiling (ADR 0033), so
+  authors find problems before they push.
+  """
   use BreeWeb, :controller
 
   alias Bree.Builder
@@ -7,8 +11,17 @@ defmodule BreeWeb.Api.SourceController do
 
   def validate(conn, %{"environments" => envs}) when is_map(envs) do
     case Builder.validate(envs) do
-      {:ok, result} -> json(conn, result)
-      {:error, e} -> builder_error(conn, e)
+      {:ok, %{"environments" => results} = result} ->
+        json(conn, %{
+          result
+          | "environments" => Bree.Network.with_ceiling(conn.assigns.scope.org.id, results)
+        })
+
+      {:ok, result} ->
+        json(conn, result)
+
+      {:error, e} ->
+        builder_error(conn, e)
     end
   end
 

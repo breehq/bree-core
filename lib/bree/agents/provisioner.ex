@@ -14,28 +14,42 @@ defmodule Bree.Agents.Provisioner do
   alias Bree.Repo
 
   @doc """
-  The agent's egress rules and runner session, or why it can't run: the model
-  API with the organization's credential and the tool gateway for every agent,
-  and the git gateway for task agents.
+  The agent's egress rules and runner session, or why it can't run. Options
+  go to `rules/3`.
   """
-  def plan(%Agent{} = agent) do
+  def plan(%Agent{} = agent, opts \\ []) do
     repo = repository(agent)
 
-    with {:ok, kind, rules} <- rules(agent, repo) do
+    with {:ok, kind, rules} <- rules(agent, repo, opts) do
       {:ok, rules, session(agent, kind, repo)}
     end
   end
 
   @doc """
-  The agent's egress rules: the model API, the tool gateway, the git gateway
-  for task agents, and the hosts of secrets granted to agents (ADR 0025).
+  The agent's egress rules, composed by `Bree.Network.compose/4`: the model
+  API, the tool gateway, the git gateway for agents in a repository, the hosts
+  of secrets granted to agents (ADR 0025), then its network rules (ADR 0033).
   """
-  def rules(%Agent{} = agent, repo) do
-    with {:ok, kind, model_rule} <- Bree.Models.access(agent.org_id, agent.harness) do
-      {:ok, kind,
-       [model_rule, tool_gateway_rule()] ++
-         if(repo, do: [git_gateway_rule()], else: []) ++ secret_rules(agent, repo)}
+  def rules(%Agent{} = agent, repo, opts \\ []) do
+    with {:ok, kind, composed} <- policy(agent, repo, opts), do: {:ok, kind, composed.rules}
+  end
+
+  @doc "The agent's composed policy with each rule's source, as `rules/3` writes it."
+  def policy(%Agent{} = agent, repo, opts \\ []) do
+    with {:ok, kind, model_rule} <- Bree.Models.access(agent.org_id, agent.harness),
+         {:ok, composed} <-
+           Bree.Network.compose(agent, repo, fixed(agent, repo, model_rule), opts) do
+      {:ok, kind, composed}
     end
+  end
+
+  defp fixed(agent, repo, model_rule) do
+    [
+      {%{type: "bree", name: "model API"}, model_rule},
+      {%{type: "bree", name: "tool gateway"}, tool_gateway_rule()}
+    ] ++
+      if(repo, do: [{%{type: "bree", name: "git gateway"}, git_gateway_rule()}], else: []) ++
+      secret_rules(agent, repo)
   end
 
   defp secret_rules(agent, repo) do
@@ -52,7 +66,8 @@ defmodule Bree.Agents.Provisioner do
         }
         |> then(&if(egress["prefix"], do: Map.put(&1, :prefix, egress["prefix"]), else: &1))
 
-      %{https: %{hostnames: egress["hosts"], effects: %{replace_headers: [header]}}}
+      {%{type: "secret", name: s.name},
+       %{https: %{hostnames: egress["hosts"], effects: %{replace_headers: [header]}}}}
     end
   end
 

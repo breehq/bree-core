@@ -53,7 +53,7 @@ defmodule Bree.Workspaces do
     with {:ok, defs} <- definitions(task),
          {:ok, defs} <- only(defs, name),
          {:ok, %{"environments" => envs}} <- builder(Builder.validate(defs)) do
-      {:ok, envs}
+      {:ok, Bree.Network.with_ceiling(task.org_id, envs)}
     end
   end
 
@@ -194,7 +194,7 @@ defmodule Bree.Workspaces do
 
     result =
       with {:ok, build, source} <- ready_build(task, build_id),
-           {:ok, rules, config} <- session.(),
+           {:ok, rules, config} <- session.(build),
            :ok <- create_actor(org.atespace, actor, source),
            {:ok, _} <- substrate(Substrate.put_egress_policy(org.atespace, actor, rules)),
            {:ok, repository} <- copy_repository(old, new, carry),

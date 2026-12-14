@@ -165,7 +165,7 @@
   // ---------- events ----------
 
   const catOf = (k) =>
-    /^(slack|conversation)\./.test(k) ? "slack" : k === "build" ? "builds" : /^gateway\./.test(k) ? "git" : /^extension\./.test(k) ? "ext" : "agents";
+    /^(slack|conversation)\./.test(k) ? "slack" : k === "build" ? "builds" : /^gateway\./.test(k) ? "git" : /^extension\./.test(k) ? "ext" : /^network\./.test(k) ? "network" : "agents";
 
   function applyEvent(e) {
     hitNode(e.node);
@@ -798,6 +798,37 @@
     "extension.agent_run"(e) {
       feed("🤖", `<b>${esc(e.extension)}</b> asked an agent for a judgment: <b>${esc(e.name)}</b>`, `actor ${esc(e.actor)}`);
       caption("🤖", `${e.extension} asked a short-lived agent: ${e.name}`, "It runs in its own sandbox with only the tools the extension chose, and answers in a fixed shape.");
+    },
+  });
+
+  const hostList = (hs) => (hs || []).map((h) => `<code>${esc(h)}</code>`).join(", ");
+
+  Object.assign(HANDLERS, {
+    "network.changed"(e) {
+      const by = e.by ? ` by ${esc(e.by)}` : "";
+      const what = { rule_added: "Baseline rule added", rule_removed: "Baseline rule removed", settings: "Network settings changed" }[e.change] || "Network policy changed";
+      feed(e.open ? "⚠️" : "🌐", `${what}${by}`, esc(e.summary || ""));
+      if (e.open) caption("⚠️", "Every host is now open to some agents", "A * rule or ceiling lets sandboxes reach any name the egress gateway can resolve, the cluster's internal names included.");
+      else caption("🌐", what, "Running sandboxes get the change within a few seconds.");
+    },
+
+    "network.requested"(e) {
+      const a = agent(e.agent_id, e);
+      feed("🙋", `${esc(cap(label(a)))} asks for ${hostList(e.hosts)}`, `${esc(trim(e.reason, 160))} · for ${esc(e.for || "")}${e.member_may_approve ? " · they may approve it" : " · an owner decides"}`);
+      caption("🙋", `${cap(label(a))} asks to reach ${(e.hosts || []).join(", ")}`, "Nothing opens until a person approves.");
+    },
+
+    "network.decided"(e) {
+      const a = agent(e.agent_id, e);
+      const icon = { approved: "✅", declined: "🚫", expired: "⌛" }[e.outcome] || "•";
+      const scope = e.outcome === "approved" ? (e.scope === "baseline" ? " and added to the baseline" : " for its task") : "";
+      const by = e.by ? ` by ${esc(e.by)}` : e.outcome === "expired" ? ": nobody decided in time" : "";
+      feed(icon, `${hostList(e.hosts)} ${esc(e.outcome)}${scope}${by}`, esc(cap(label(a))));
+    },
+
+    "network.refused"(e) {
+      const a = agentByActor(e.actor) || agent(e.agent_id, e);
+      feed("⛔", `${esc(cap(label(a)))} lost ${hostList(e.hosts)}`, `the ${esc(e.environment || "")} environment requests them, and the ceiling no longer covers them`);
     },
   });
 
