@@ -13,7 +13,7 @@ defmodule Bree.Credentials do
   @sandbox ~r|^spiffe://substrate-actor\.local/actor/([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9.-]*)$|
   @uri ~r|^ate-secret://bree\.bot/([0-9a-f-]{36})/([a-z0-9][a-z0-9._-]*)$|
 
-  @kinds ~w(front task)
+  @kinds ~w(front task run)
 
   @spec resolve(String.t(), String.t()) ::
           {:ok, binary} | {:error, :invalid | :forbidden | :not_found}
