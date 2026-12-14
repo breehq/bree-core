@@ -603,7 +603,7 @@
       X.deliv.set(d.id, {
         id: d.id, extension_id: d.extension_id, actor_id: d.actor_id, actor: d.actor, kind: d.kind, name: d.name, seq: d.seq,
         event: d.source ? `${d.source} ${d.type}${d.action ? "." + d.action : ""}` : null,
-        status: d.status === "pending" && d.started_at && d.error ? "retry" : d.status, attempt: d.attempts, error: d.error,
+        status: d.status === "pending" && d.started_at && d.error ? "retry" : d.status, attempt: d.attempts, error: d.error, nextAt: d.next_at,
         calls: sum.calls, waits: sum.waits, timers: sum.timers, done: sum.done,
         at: parseAt(d.finished_at || d.started_at) || 0,
         ms: d.finished_at && d.started_at ? parseAt(d.finished_at) - parseAt(d.started_at) : null,
@@ -693,7 +693,7 @@
         if (e.done) bits.push("actor finished");
         feed("✅", `<b>${esc(ext)}</b> handled it in <b>${ms(e.ms)}</b>`, esc(bits.join(" · ")));
       } else if (e.phase === "retry") {
-        Object.assign(d, { status: "retry", error: e.error });
+        Object.assign(d, { status: "retry", error: e.error, nextAt: e.next_at });
         const at = parseAt(e.next_at);
         feed("🔁", `<b>${esc(ext)}</b> failed; it tries again in ${ago(Date.now() - (at - Date.now()))}`, esc(trim(e.error, 160)));
       } else if (e.phase === "parked") {
@@ -711,7 +711,7 @@
     "extension.call"(e) {
       if (e.delivery_id) {
         const list = X.calls.get(e.delivery_id) || [];
-        list.push({ action: e.action, detail: e.detail, ok: e.ok, code: e.code, at: Date.now() });
+        list.push({ action: e.action, detail: e.detail, ok: e.ok, code: e.code, attempt: e.attempt, at: Date.now() });
         X.calls.set(e.delivery_id, list.slice(-50));
       }
       duty("ext");
@@ -761,7 +761,11 @@
         }
         case "actor_unparked": {
           const a = xactor(e);
-          if (a) { a.status = "active"; a.parked_reason = null; }
+          if (a) {
+            a.status = "active"; a.parked_reason = null;
+            const last = lastDeliv(a);
+            if (last && ["retry", "parked"].includes(last.status)) last.status = "pending";
+          }
           feed("🔓", `<b>${name}</b> actor <code>${esc(e.actor)}</code> unparked${by}`);
           break;
         }
@@ -803,10 +807,17 @@
 
   const xvisible = (t) => !S.clearedAt || (t || 0) > S.clearedAt;
 
-  function actorState(a) {
+  function lastDeliv(a) {
+    let last = null;
+    for (const d of X.deliv.values()) if (d.actor_id === a.id && (!last || d.at > last.at)) last = d;
+    return last;
+  }
+
+  function actorState(a, last = lastDeliv(a)) {
     if (a.status === "parked") return ["parked", "parked"];
     if (a.status === "done") return ["done", "finished"];
     if (a.busy) return ["running", "handling"];
+    if (last?.status === "retry") return ["resuming", "retrying"];
     if (a.waits?.length || a.timers?.length) return ["suspended", "waiting"];
     return ["unknown", "idle"];
   }
@@ -827,7 +838,7 @@
         const mine = actors.filter((a) => a.extension_id === x.id);
         const n = (s) => mine.filter((a) => actorState(a)[1] === s).length;
         const st = x.status === "paused" ? `<span class="pill parked">paused</span>` : x.pending?.length ? `<span class="pill resuming">needs approval</span>` : `<span class="pill running">live</span>`;
-        return `<div class="xrow"><span class="xname">${esc(x.name)}</span>${st}<span class="xcounts">${n("handling")} handling · ${n("waiting")} waiting${n("parked") ? ` · <b class="bad">${n("parked")} parked</b>` : ""}</span></div>`;
+        return `<div class="xrow"><span class="xname">${esc(x.name)}</span>${st}<span class="xcounts">${n("handling")} handling · ${n("waiting")} waiting${n("retrying") ? ` · ${n("retrying")} retrying` : ""}${n("parked") ? ` · <b class="bad">${n("parked")} parked</b>` : ""}</span></div>`;
       }).join("") +
       (recent.length ? `<div class="xrecent">${recent.map((d) => `<div>${statusDot(d.status)} ${esc(trim(what(d), 30))} <span class="dim">· ${esc(trim(d.actor || extName(d.extension_id), 22))}${d.ms != null ? " · " + ms(d.ms) : ""}</span></div>`).join("")}</div>` : "");
   }
@@ -846,13 +857,16 @@
         }).join("")
       : `<div class="empty">No extensions yet.</div>`;
 
-    const rank = (a) => ({ parked: 4, handling: 3, waiting: 2, idle: 1, finished: 0 })[actorState(a)[1]];
-    const actors = [...X.actors.values()].filter((a) => xvisible(a.at) || ["parked", "handling"].includes(actorState(a)[1]))
+    const rank = (a) => ({ parked: 5, handling: 4, retrying: 3, waiting: 2, idle: 1, finished: 0 })[actorState(a)[1]];
+    const actors = [...X.actors.values()].filter((a) => xvisible(a.at) || ["parked", "handling", "retrying"].includes(actorState(a)[1]))
       .sort((a, b) => rank(b) - rank(a) || (b.at || 0) - (a.at || 0)).slice(0, 40);
     $("xactors").innerHTML = actors.length
       ? actors.map((a) => {
-          const [cls, word] = actorState(a);
-          const last = [...X.deliv.values()].filter((d) => d.actor_id === a.id).sort((x, y) => y.at - x.at)[0];
+          const last = lastDeliv(a);
+          const [cls, word] = actorState(a, last);
+          const retry = word === "retrying"
+            ? `<div class="a-doing">${statusDot("retry")} ${esc(trim(what(last), 30))} failed (attempt ${last.attempt || 1}) · next attempt ${last.nextAt ? until(last.nextAt) : "soon"}</div>${last.error ? `<div class="xerr">${esc(trim(last.error, 200))}</div>` : ""}`
+            : "";
           const waits = (a.waits || []).map((w) => `<span class="tag">wait ${esc(w.name)}${w.deadline_at ? ` · ${until(w.deadline_at)}` : ""}</span>`);
           const timers = (a.timers || []).map((t) => `<span class="tag">timer ${esc(t.name)} · ${until(t.fire_at)}</span>`);
           return `<div class="xcard actor ${X.focus === a.id ? "focus" : ""}" data-actor="${esc(a.id)}">
@@ -860,7 +874,7 @@
             <div class="a-name"><code>${esc(a.key)}</code></div>
             ${waits.length || timers.length ? `<div class="tags">${waits.join("")}${timers.join("")}</div>` : ""}
             ${a.parked_reason ? `<div class="xerr">${esc(trim(a.parked_reason, 200))}</div>` : ""}
-            ${last ? `<div class="a-doing">${statusDot(last.status)} last: ${esc(trim(what(last), 40))} · ${ago(last.at)} ago</div>` : ""}
+            ${retry || (last ? `<div class="a-doing">${statusDot(last.status)} last: ${esc(trim(what(last), 40))} · ${ago(last.at)} ago</div>` : "")}
           </div>`;
         }).join("")
       : `<div class="empty">No actors yet.</div>`;
@@ -869,7 +883,7 @@
     const det = focus && X.detail?.id === focus.id ? X.detail : null;
     $("xstate").hidden = !focus;
     if (focus) {
-      const json = det ? JSON.stringify(det.state ?? null, null, 2) : "loading…";
+      const json = !det ? "loading…" : det.state == null ? "no state yet" : JSON.stringify(det.state, null, 2);
       if ($("xstate-body").textContent !== json) $("xstate-body").textContent = json;
       $("xstate-title").innerHTML = `State of <code>${esc(focus.key)}</code>${det?.status ? ` · ${esc(det.status)}` : ""}`;
     }
@@ -881,10 +895,20 @@
     $("xdeliv").innerHTML = list.length
       ? list.map((d) => {
           const open = X.open.has(d.id);
-          const calls = X.calls.get(d.id) || [];
+          const seen = X.calls.get(d.id) || [];
+          const tagged = seen.some((c) => c.attempt != null);
+          const cur = d.attempt || Math.max(1, ...seen.map((c) => c.attempt || 0));
+          const calls = tagged ? seen.filter((c) => c.attempt === cur) : seen;
+          const earlier = cur - 1;
+          const attemptNote = earlier > 0
+            ? `<div class="dim">${tagged ? `attempt ${cur}'s calls · ${earlier} earlier attempt${earlier === 1 ? "" : "s"}` : `calls journaled across ${cur} attempts`}</div>`
+            : "";
+          const none = tagged || earlier > 0
+            ? `no calls in attempt ${cur}${d.status === "running" ? " yet" : ""}`
+            : d.calls ? `${d.calls} calls, made before this page opened` : "no calls";
           const run = d.status === "running" ? ms(Date.now() - (d.startedAt || d.at)) : d.ms != null ? ms(d.ms) : "";
           const detail = open
-            ? `<div class="xdetail">${calls.length ? calls.map((c) => `<div>${c.ok ? "↗" : "⛔"} <code>${esc(c.action)}</code> ${esc(c.detail || "")}${c.ok ? "" : ` <b class="bad">${esc(c.code)}</b>`}</div>`).join("") : `<div class="dim">${d.calls ? `${d.calls} calls, made before this page opened` : "no calls"}</div>`}
+            ? `<div class="xdetail">${attemptNote}${calls.length ? calls.map((c) => `<div>${c.ok ? "↗" : "⛔"} <code>${esc(c.action)}</code> ${esc(c.detail || "")}${c.ok ? "" : ` <b class="bad">${esc(c.code)}</b>`}</div>`).join("") : `<div class="dim">${none}</div>`}
                 ${d.waits?.length ? `<div>waits: ${esc(d.waits.join(", "))}</div>` : ""}${d.timers?.length ? `<div>timers: ${esc(d.timers.join(", "))}</div>` : ""}
                 ${d.done ? `<div>the actor finished</div>` : ""}${d.error ? `<div class="xerr">${esc(trim(d.error, 400))}</div>` : ""}</div>`
             : "";

@@ -322,14 +322,27 @@ defmodule Bree.ExtensionsTest do
         )
       end)
 
-      install(ctx, manifest(), fn _ -> {:status, 500, "boom"} end)
+      install(ctx, manifest(), fn body ->
+        {:ok, _} = act(body, "log", %{"level" => "info", "message" => "trying"})
+        {:status, 500, "boom"}
+      end)
+
       github(ctx, "pull_request", pull_request("opened", 1))
       Router.route(ctx.org.id)
       a = Repo.one!(Actor)
-      for _ <- 1..2, do: Deliveries.run(ctx.org.id, a.id)
+      Deliveries.run(ctx.org.id, a.id)
 
+      # Each call says which attempt of its delivery made it.
+      assert_received {:activity, %{kind: "extension.call", action: "log", attempt: 1}}
       assert_received {:activity, %{kind: "extension.delivery", phase: "retry", error: error}}
       assert error =~ "boom"
+      assert_received {:activity, %{kind: "extension.call", action: "log", attempt: 2}}
+
+      snap = Bree.Extensions.Feed.snapshot(ctx.org.id, DateTime.add(DateTime.utc_now(), -60))
+
+      assert [%{status: "pending", attempts: 2, next_at: %DateTime{}, error: "" <> _}] =
+               snap.deliveries
+
       assert_received {:activity, %{kind: "extension.lifecycle", action: "actor_parked"}}
       assert_received {:activity, %{kind: "extension.delivery", phase: "parked"}}
 

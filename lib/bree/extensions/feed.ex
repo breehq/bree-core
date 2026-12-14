@@ -85,7 +85,7 @@ defmodule Bree.Extensions.Feed do
     )
   end
 
-  @doc "A call an extension made, and the core's answer."
+  @doc "A call an extension made, and the core's answer, with its delivery's attempt."
   def call(ctx, action, args, result) do
     {ok, code} =
       case result do
@@ -100,6 +100,7 @@ defmodule Bree.Extensions.Feed do
       actor_id: ctx.actor && ctx.actor.id,
       actor: ctx.actor && ctx.actor.key,
       delivery_id: ctx.delivery_id,
+      attempt: ctx.delivery && ctx.delivery.attempts,
       action: action,
       detail: detail(action, args),
       ok: ok,
@@ -232,6 +233,7 @@ defmodule Bree.Extensions.Feed do
             action: ev.action,
             status: d.status,
             attempts: d.attempts,
+            next_at: d.available_at,
             error: d.last_error,
             summary: d.summary,
             started_at: d.started_at,
