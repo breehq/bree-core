@@ -362,6 +362,80 @@ defmodule Bree.Agents do
   end
 
   @doc """
+  Deletes the agent's sandbox for good, with its snapshots, for `reason`, as
+  `principal` (ADR 0032). It's done holding the agent's claim (ADR 0028), so
+  no coordinator runs it meanwhile, and only while it has nothing in flight.
+  Returns `:busy` when its coordinator runs or it has work: try again later.
+  """
+  def delete_sandbox(%Agent{status: "deleted"}, _principal, _reason), do: :ok
+
+  def delete_sandbox(%Agent{} = agent, %Principal{} = principal, reason) do
+    if Server.whereis(agent.id) do
+      :busy
+    else
+      case Bree.Claims.acquire("agent", agent.id, agent.org_id) do
+        :taken ->
+          :busy
+
+        {:ok, claim} ->
+          Bree.Claims.hold(claim)
+
+          try do
+            delete_held(Repo.get!(Agent, agent.id), principal, reason)
+          after
+            Bree.Claims.release(claim)
+          end
+      end
+    end
+  end
+
+  defp delete_held(%Agent{status: "deleted"}, _principal, _reason), do: :ok
+
+  defp delete_held(agent, principal, reason) do
+    if busy?(agent.id) do
+      :busy
+    else
+      atespace = Repo.get!(Organization, agent.org_id).atespace
+      actors = Enum.reject([agent.actor_name, agent.previous_actor, agent.next_actor], &is_nil/1)
+      meta = [org_id: agent.org_id, agent_id: agent.id, agent_kind: agent.kind]
+      Bree.Claims.check_now!()
+
+      case Enum.find_value(actors, &delete_actor(atespace, &1)) do
+        nil ->
+          Repo.transact(fn ->
+            update_agent!(agent, status: "deleted", previous_actor: nil, next_actor: nil)
+
+            Audit.record!(agent.org_id, "agent.sandbox_deleted",
+              principal_id: principal.id,
+              agent_id: agent.id,
+              subject: agent,
+              data: %{actors: actors, reason: reason}
+            )
+
+            {:ok, :ok}
+          end)
+
+          Logger.info("sandbox deleted: #{reason}", meta ++ [actor: agent.actor_name])
+          :ok
+
+        {actor, message} ->
+          Logger.error("deleting sandbox #{actor} failed: #{message}", meta ++ [actor: actor])
+          {:error, "deleting sandbox #{actor} failed: #{message}"}
+      end
+    end
+  end
+
+  # Nil once the actor is gone, whether or not it was there.
+  defp delete_actor(atespace, actor) do
+    case Bree.Substrate.delete_actor(atespace, actor) do
+      {:ok, _} -> nil
+      {:error, %Bree.Substrate.Error{code: :not_found}} -> nil
+      {:error, %{message: message}} -> {actor, message}
+      {:error, other} -> {actor, inspect(other)}
+    end
+  end
+
+  @doc """
   Writes the egress policy of each of the organization's agents that has a
   sandbox again, after a grant to agents changed (ADR 0025). Their gateway
   resolves values at each request, and the core checks the grant then too.
@@ -372,7 +446,9 @@ defmodule Bree.Agents do
     agents =
       Repo.all(
         from a in Agent,
-          where: a.org_id == ^org_id and not is_nil(a.actor_name) and a.status != "failed"
+          where:
+            a.org_id == ^org_id and not is_nil(a.actor_name) and
+              a.status not in ["failed", "deleted"]
       )
 
     for agent <- agents do

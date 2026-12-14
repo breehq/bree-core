@@ -5,13 +5,14 @@ defmodule Bree.GitWebhooks do
   delivery is recognized by its id and dropped. A delivery through an
   installation no organization connected is ignored before anything is written:
   anyone can install a public app. A push to a branch of a connected repository
-  builds the environments it changed.
+  builds the environments it changed; a pull request closed, merged or
+  reopened moves its tasks' expiry (ADR 0032).
   """
   require Logger
   import Ecto.Query
   alias Bree.{Jobs, Repo}
   alias Bree.Git.{Connection, Repository}
-  alias Bree.Jobs.Push
+  alias Bree.Jobs.{PullRequestChanged, Push}
 
   @spec receive(module, Bree.GitProvider.delivery(), binary) ::
           :accepted | :duplicate | :ignored | {:error, :malformed}
@@ -92,19 +93,26 @@ defmodule Bree.GitWebhooks do
   defp enqueue(provider, connection, delivery_id, event, payload) do
     with {:ok, %{repository: external_id, branch: branch}} <-
            provider.pushed_branch(event, payload) do
-      repos =
-        Repo.all(
-          from r in Repository,
-            where:
-              r.provider == ^provider.id() and r.external_id == ^external_id and
-                r.connection_id == ^connection
-        )
-
-      for repo <- repos,
+      for repo <- repositories(provider, connection, external_id),
           do: Jobs.enqueue(Push.for(repo, provider.id(), delivery_id, branch))
     end
 
+    with {:ok, %{repository: external_id, number: number}} <-
+           provider.pull_request_changed(event, payload) do
+      for repo <- repositories(provider, connection, external_id),
+          do: Jobs.enqueue(PullRequestChanged.for(repo, provider.id(), delivery_id, number))
+    end
+
     :ok
+  end
+
+  defp repositories(provider, connection, external_id) do
+    Repo.all(
+      from r in Repository,
+        where:
+          r.provider == ^provider.id() and r.external_id == ^external_id and
+            r.connection_id == ^connection
+    )
   end
 
   defp action(%{"action" => a}) when is_binary(a), do: "." <> a

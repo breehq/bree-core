@@ -30,5 +30,6 @@ defmodule Bree.Agents.Agent do
   end
 
   def kinds, do: ~w(front task run)
-  def statuses, do: ~w(pending ready failed)
+  # `deleted`: its sandbox is gone for good, and it takes no more messages.
+  def statuses, do: ~w(pending ready failed deleted)
 end

@@ -32,8 +32,19 @@ defmodule Bree.Tools.Tasks.MessageTask do
       case Bree.Tasks.message(task, principal, message, "front_agent", ctx.agent.conversation_id) do
         {:ok, message} -> {:ok, %{task_id: task.id, message_id: message.id}}
         {:error, :cancelled} -> {:error, "the task was cancelled"}
+        {:error, {:expired, task}} -> {:error, expired(task)}
         {:error, e} -> {:error, T.errors(e)}
       end
     end
+  end
+
+  defp expired(task) do
+    repo = Bree.Repo.get!(Bree.Git.Repository, task.repository_id)
+    base = if task.branch, do: ", base: #{inspect(task.branch)}", else: ""
+
+    Bree.Tasks.expired_notice(task) <>
+      " Tell the person, and offer to start one: start_task with repository: " <>
+      "#{inspect(repo.path)}#{base}, and instructions that carry over what the expired " <>
+      "task's latest result says, since the new task's agent starts without its context."
   end
 end

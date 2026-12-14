@@ -31,6 +31,13 @@ defmodule Bree.GitProvider do
   @callback pushed_branch(event :: String.t(), payload :: map) ::
               {:ok, %{repository: String.t(), branch: String.t()}} | :ignore
 
+  @doc """
+  The pull request a verified delivery closed, merged or reopened, or
+  `:ignore` for anything else. Bree reads its state afresh (ADR 0032).
+  """
+  @callback pull_request_changed(event :: String.t(), payload :: map) ::
+              {:ok, %{repository: String.t(), number: pos_integer}} | :ignore
+
   @type tokens :: Bree.Git.UserTokens.tokens()
   @type account :: %{external_id: String.t(), account: String.t()}
   @type repository :: %{external_id: String.t(), path: String.t(), default_branch: String.t()}
@@ -84,7 +91,8 @@ defmodule Bree.GitProvider do
           number: pos_integer,
           url: String.t(),
           head: String.t(),
-          same_repository: boolean
+          same_repository: boolean,
+          state: String.t()
         }
 
   @doc "A pull request (GitLab: merge request) of the repository, as `acting` sees it."

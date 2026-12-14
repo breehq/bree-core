@@ -4,6 +4,9 @@ defmodule Bree.Tasks.Task do
   workspace of one repository (ADR 0019). `ref` and `commit` are where its
   workspace started; `branch` is the branch it works on (nil while that's the
   default branch), and `pull_request` the one it's for, if any.
+
+  `expired` and `cancelled` are final. An expired task's sandbox is deleted,
+  so it can't continue (ADR 0032).
   """
   use Bree.Schema
 
@@ -26,6 +29,10 @@ defmodule Bree.Tasks.Task do
     field :intent, :string
     field :status, :string
     field :result, :string
+    field :last_active_at, :utc_datetime_usec
+    field :pull_request_closed_at, :utc_datetime_usec
+    field :expired_at, :utc_datetime_usec
+    field :expired_reason, :string
     timestamps()
   end
 
@@ -37,5 +44,10 @@ defmodule Bree.Tasks.Task do
     |> validate_length(:intent, max: 20_000)
   end
 
-  def statuses, do: ~w(working idle failed cancelled)
+  def statuses, do: ~w(working idle failed cancelled expired)
+
+  @doc "Statuses after which a task takes no more work."
+  def ended, do: ~w(cancelled expired)
+
+  def expired_reasons, do: ~w(pull_request_closed inactive)
 end

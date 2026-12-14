@@ -20,9 +20,17 @@ defmodule Bree.Extensions.Actions.Tasks do
       key = "ext:#{ctx.delivery_id}:#{seq}"
 
       case Tasks.message(task, ctx.principal, text, "extension", nil, key) do
-        {:ok, _} -> {:ok, %{"task" => view(Repo.get!(Task, task.id))}}
-        {:error, :cancelled} -> {:error, "conflict", "the task was cancelled"}
-        {:error, e} -> {:error, "failed", inspect(e)}
+        {:ok, _} ->
+          {:ok, %{"task" => view(Repo.get!(Task, task.id))}}
+
+        {:error, :cancelled} ->
+          {:error, "conflict", "the task was cancelled"}
+
+        {:error, {:expired, t}} ->
+          {:error, "conflict", Tasks.expired_notice(t), %{"task" => view(t)}}
+
+        {:error, e} ->
+          {:error, "failed", inspect(e)}
       end
     end)
   end

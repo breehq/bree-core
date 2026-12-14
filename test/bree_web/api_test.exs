@@ -39,6 +39,41 @@ defmodule BreeWeb.ApiTest do
 
   defp api(conn, token), do: put_req_header(conn, "authorization", token)
 
+  test "task settings: anyone reads them, an owner changes them", %{conn: conn, auth: auth} do
+    org = Bree.Repo.system(fn -> Bree.Repo.get_by!(Bree.Accounts.Organization, slug: "acme") end)
+    {bob, _} = Fixtures.member!(org, "bob")
+    bob_auth = {Fixtures.token!(bob), "acme"}
+
+    assert %{
+             "task_settings" => %{
+               "pull_request_closed_hours" => 24,
+               "inactive_hours" => 336,
+               "defaults" => %{"pull_request_closed_hours" => true, "inactive_hours" => true}
+             }
+           } = conn |> api(bob_auth) |> get("/api/v0/task-settings") |> json_response(200)
+
+    assert conn
+           |> api(bob_auth)
+           |> patch("/api/v0/task-settings", %{inactive_hours: 48})
+           |> json_response(403)
+
+    assert conn
+           |> api(auth)
+           |> patch("/api/v0/task-settings", %{inactive_hours: 0})
+           |> json_response(422)
+
+    assert %{
+             "task_settings" => %{
+               "inactive_hours" => 48,
+               "defaults" => %{"inactive_hours" => false}
+             }
+           } =
+             conn
+             |> api(auth)
+             |> patch("/api/v0/task-settings", %{inactive_hours: 48})
+             |> json_response(200)
+  end
+
   test "requires a valid token", %{conn: conn} do
     assert conn |> get("/api/v0/conversations") |> json_response(401)
     assert conn |> api("Bearer bree_nope") |> get("/api/v0/conversations") |> json_response(401)
