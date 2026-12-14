@@ -4,7 +4,8 @@ defmodule Bree.Jobs.Sweep do
 
     * `builds` that are running without a run, as after a restart;
     * `runtimes` that are missing, unfinished or built from an older spec;
-    * `slack` messages not yet handled, and replies not yet posted.
+    * `slack` messages not yet handled, and replies not yet posted;
+    * `tasks` due to expire, and sandboxes of ended tasks (ADR 0032).
   """
   use Oban.Worker,
     queue: :sweeps,
@@ -20,4 +21,5 @@ defmodule Bree.Jobs.Sweep do
   defp sweep("builds"), do: Bree.Builds.sweep()
   defp sweep("runtimes"), do: Bree.Runtimes.sweep()
   defp sweep("slack"), do: Bree.Slack.Sweeper.sweep()
+  defp sweep("tasks"), do: Bree.Tasks.Expiry.sweep()
 end

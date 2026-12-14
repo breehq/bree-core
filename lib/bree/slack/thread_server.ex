@@ -1259,6 +1259,7 @@ defmodule Bree.Slack.ThreadServer do
         {"idle", _} -> ":white_check_mark: Done for now"
         {"failed", _} -> ":x: Failed"
         {"cancelled", _} -> ":no_entry_sign: Cancelled"
+        {"expired", _} -> ":hourglass: Expired: its sandbox was deleted"
         {other, _} -> other
       end
 

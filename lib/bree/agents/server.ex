@@ -573,6 +573,17 @@ defmodule Bree.Agents.Server do
 
   ## Messages
 
+  # A deleted sandbox takes no more messages (ADR 0032).
+  defp deliver(%{agent: %{status: "deleted"} = agent} = state) do
+    for message <- Agents.queued_messages(agent.id) do
+      message
+      |> Agents.update_message!(status: "failed", error: "the agent's sandbox was deleted")
+      |> message_failed(agent)
+    end
+
+    settle(state)
+  end
+
   # A new message retries setting up a failed sandbox, at most once per interval.
   defp deliver(%{agent: %{status: "failed"} = agent} = state) do
     queued = Agents.queued_messages(agent.id)

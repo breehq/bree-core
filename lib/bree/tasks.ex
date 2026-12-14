@@ -5,6 +5,7 @@ defmodule Bree.Tasks do
   their own agents start them directly. Anyone who can see a task can follow
   and steer it; every message is attributed to its sender, and when the task
   agent's run ends, its outcome goes to each conversation waiting on it.
+  A task that's done expires by itself, and its sandbox is deleted (ADR 0032).
   """
 
   import Ecto.Query
@@ -74,7 +75,8 @@ defmodule Bree.Tasks do
             pull_request: base.pull_request,
             pull_request_url: base.pull_request_url,
             requested_by_id: principal.id,
-            status: "working"
+            status: "working",
+            last_active_at: Bree.Clock.now()
           )
           |> Repo.insert!()
 
@@ -226,7 +228,7 @@ defmodule Bree.Tasks do
   The tasks `principal` can see, newest activity first: those of
   `conversation_id`, and those in repositories they can read. Filters:
   `repository_id`, `branch`, `pull_request`, `status`, and `open` (not
-  cancelled).
+  cancelled or expired).
   """
   def visible(org_id, principal, conversation_id, filters \\ %{}) do
     query =
@@ -235,7 +237,7 @@ defmodule Bree.Tasks do
         {:branch, branch}, q -> where(q, [t], t.branch == ^branch)
         {:pull_request, number}, q -> where(q, [t], t.pull_request == ^number)
         {:status, status}, q -> where(q, [t], t.status == ^status)
-        {:open, true}, q -> where(q, [t], t.status != "cancelled")
+        {:open, true}, q -> where(q, [t], t.status not in ^Task.ended())
         {:continues, {conv, branch}}, q -> where(q, ^continues(conv, branch))
         _, q -> q
       end)
@@ -309,7 +311,8 @@ defmodule Bree.Tasks do
       requested_by: requester && requester.name,
       in_this_conversation: from_conversation?(task, conversation_id),
       started_at: task.inserted_at,
-      last_activity_at: task.updated_at,
+      last_activity_at: task.last_active_at,
+      expired: expired_view(task),
       latest_result: task.result && tail(task.result, 1_000)
     }
   end
@@ -325,6 +328,155 @@ defmodule Bree.Tasks do
     Bree.Events.Tasks.emit(task, "task.pull_request_opened", %{"number" => number, "url" => url})
     task
   end
+
+  @doc """
+  A pull request of `repo` changed state at the provider (`"open"`,
+  `"closed"` or `"merged"`). Its open tasks remember when it closed, and
+  forget it when it's reopened (ADR 0032).
+  """
+  def pull_request_changed(%Repository{} = repo, number, state, %DateTime{} = at)
+      when state in ["open", "closed", "merged"] do
+    tasks =
+      Repo.all(
+        from t in Task,
+          where:
+            t.org_id == ^repo.org_id and t.repository_id == ^repo.id and
+              t.pull_request == ^number and t.status not in ^Task.ended()
+      )
+
+    for task <- tasks do
+      closed_at =
+        case state do
+          "open" -> nil
+          _ -> task.pull_request_closed_at || at
+        end
+
+      if closed_at != task.pull_request_closed_at do
+        task |> Ecto.Changeset.change(pull_request_closed_at: closed_at) |> Repo.update!()
+
+        Logger.info("pull request ##{number} is #{state}; the task's expiry follows",
+          org_id: task.org_id,
+          task_id: task.id,
+          repository: repo.path,
+          pull_request: number
+        )
+      end
+    end
+
+    :ok
+  end
+
+  @doc """
+  Ends a task by itself (ADR 0032), for `reason` (`"pull_request_closed"` or
+  `"inactive"`), if it's still due when its row is locked: not working, its
+  agent with nothing in flight, nothing reopened or touched it since. The
+  deletion of its sandbox is enqueued with it.
+  """
+  def expire(%Task{} = task, reason, now \\ Bree.Clock.now())
+      when reason in ["pull_request_closed", "inactive"] do
+    periods = settings_in_effect(task.org_id)
+
+    Repo.transact(fn ->
+      task = lock(task)
+
+      cond do
+        task.status not in ["idle", "failed"] ->
+          {:ok, :not_due}
+
+        due_reason(task, periods, now) != reason ->
+          {:ok, :not_due}
+
+        Agents.busy?(task.agent_id) ->
+          {:ok, :busy}
+
+        true ->
+          bree = Repo.get_by!(Principal, org_id: task.org_id, kind: "bree")
+          last_active_at = task.last_active_at
+
+          task = set_status(task, "expired", expired_at: now, expired_reason: reason)
+
+          Audit.record!(task.org_id, "task.expired",
+            principal_id: bree.id,
+            agent_id: task.agent_id,
+            subject: task,
+            data: %{
+              reason: reason,
+              pull_request: task.pull_request,
+              pull_request_closed_at: task.pull_request_closed_at,
+              last_active_at: last_active_at,
+              periods: periods
+            }
+          )
+
+          Jobs.enqueue(Bree.Jobs.DeleteSandbox.for(task))
+
+          Logger.info("task expired: #{reason}",
+            org_id: task.org_id,
+            task_id: task.id,
+            agent_id: task.agent_id,
+            expired_reason: reason
+          )
+
+          {:ok, {:expired, task}}
+      end
+    end)
+  end
+
+  @doc """
+  Why the task is due to expire at `now`, or nil: a pull request closed
+  longer ago than its period, with no activity since, or no activity for
+  longer than the inactive period.
+  """
+  def due_reason(%Task{} = task, periods, now) do
+    closed_cutoff = DateTime.add(now, -periods.pull_request_closed_hours * 3600)
+    inactive_cutoff = DateTime.add(now, -periods.inactive_hours * 3600)
+
+    cond do
+      task.pull_request_closed_at &&
+        DateTime.compare(task.pull_request_closed_at, closed_cutoff) != :gt &&
+          DateTime.compare(task.last_active_at, closed_cutoff) != :gt ->
+        "pull_request_closed"
+
+      DateTime.compare(task.last_active_at, inactive_cutoff) != :gt ->
+        "inactive"
+
+      true ->
+        nil
+    end
+  end
+
+  @doc "When the organization's tasks end by themselves (ADR 0032), its defaults when unset."
+  def settings(org_id) do
+    Repo.with_org(org_id, fn -> Repo.get(Bree.Tasks.Settings, org_id) end) ||
+      %Bree.Tasks.Settings{org_id: org_id}
+  end
+
+  @doc "The periods in effect for the organization's tasks, in hours."
+  def settings_in_effect(org_id), do: org_id |> settings() |> Bree.Tasks.Settings.effective()
+
+  @doc "Changes when the organization's tasks end by themselves, for an owner."
+  def put_settings(%Bree.Scope{org: org, principal: %{role: "owner"} = principal}, attrs) do
+    Repo.with_org(org.id, fn ->
+      changeset = Bree.Tasks.Settings.changeset(settings(org.id), attrs)
+
+      save =
+        if Ecto.get_meta(changeset.data, :state) == :loaded,
+          do: &Repo.update/1,
+          else: &Repo.insert/1
+
+      with {:ok, saved} <- save.(changeset) do
+        Audit.record!(org.id, "task.settings_changed",
+          principal_id: principal.id,
+          data: Map.take(saved, [:pull_request_closed_hours, :inactive_hours])
+        )
+
+        Logger.info("task settings changed", org_id: org.id, principal_id: principal.id)
+        {:ok, saved}
+      end
+    end)
+  end
+
+  def put_settings(_scope, _attrs), do: {:error, :not_an_owner}
 
   def get(org_id, id) do
     with {:ok, id} <- Ecto.UUID.cast(id),
@@ -358,22 +510,71 @@ defmodule Bree.Tasks do
   """
   def message(task, principal, body, source, conversation_id \\ nil, key \\ nil)
 
-  def message(%Task{status: "cancelled"}, _principal, _body, _source, _conversation_id, _key),
-    do: {:error, :cancelled}
-
+  # The task's row is locked, so a message and the task's expiry never cross.
   def message(%Task{} = task, %Principal{} = principal, body, source, conversation_id, key)
       when source in ["human", "front_agent", "extension"] do
-    with {:ok, message} <-
-           Agents.send_message(agent!(task), principal, body, source,
-             conversation: conversation_id,
-             key: key
-           ) do
-      set_status(task, "working")
-      {:ok, message}
-    end
+    Repo.transact(fn ->
+      case lock(task) do
+        %Task{status: "cancelled"} ->
+          {:error, :cancelled}
+
+        %Task{status: "expired"} = task ->
+          {:error, {:expired, task}}
+
+        task ->
+          with {:ok, message} <-
+                 Agents.send_message(agent!(task), principal, body, source,
+                   conversation: conversation_id,
+                   key: key
+                 ) do
+            set_status(task, "working")
+            {:ok, message}
+          end
+      end
+    end)
   end
 
+  defp lock(%Task{id: id}), do: Repo.one!(from t in Task, where: t.id == ^id, lock: "FOR UPDATE")
+
+  @doc """
+  Why an expired task can't take a message, and how to carry on its work: a
+  new task on its branch.
+  """
+  def expired_notice(%Task{status: "expired"} = task) do
+    repo = Repo.get!(Repository, task.repository_id)
+
+    why =
+      case task.expired_reason do
+        "pull_request_closed" ->
+          "its pull request ##{task.pull_request} was merged or closed"
+
+        "inactive" ->
+          "nothing happened in it for #{hours_text(settings_in_effect(task.org_id).inactive_hours)}"
+      end
+
+    where =
+      if task.branch,
+        do: "on branch #{task.branch} of #{repo.path}",
+        else: "on the default branch of #{repo.path}"
+
+    "Task \"#{task.title}\" (#{task.id}) expired on #{Calendar.strftime(task.expired_at, "%Y-%m-%d")} " <>
+      "because #{why}. Its sandbox was deleted, so it can't continue; its history is kept. " <>
+      "To carry on its work, start a new task #{where}."
+  end
+
+  defp hours_text(hours) when rem(hours, 24) == 0 and hours >= 48, do: "#{div(hours, 24)} days"
+  defp hours_text(24), do: "a day"
+  defp hours_text(1), do: "an hour"
+  defp hours_text(hours), do: "#{hours} hours"
+
+  defp expired_view(%Task{status: "expired"} = task),
+    do: %{at: task.expired_at, reason: task.expired_reason}
+
+  defp expired_view(_task), do: nil
+
   @doc "Stops the task's work in progress. The task stays open for more messages."
+  def stop(%Task{status: "expired"} = task, _principal), do: {:ok, task}
+
   def stop(%Task{} = task, %Principal{} = principal) do
     Audit.record!(task.org_id, "task.stopped", principal_id: principal.id, subject: task)
 
@@ -383,7 +584,9 @@ defmodule Bree.Tasks do
     end
   end
 
-  @doc "Stops the task's work and closes it."
+  @doc "Stops the task's work and closes it. An expired task is closed already."
+  def cancel(%Task{status: "expired"} = task, _principal), do: {:ok, task}
+
   def cancel(%Task{} = task, %Principal{} = principal) do
     _ = Agents.stop(agent!(task), principal)
     Audit.record!(task.org_id, "task.cancelled", principal_id: principal.id, subject: task)
@@ -408,6 +611,7 @@ defmodule Bree.Tasks do
       environment: task.environment,
       branch: task.branch,
       pull_request: task.pull_request && %{number: task.pull_request, url: task.pull_request_url},
+      expired: expired_view(task),
       sandbox: agent.status,
       build: (b = task.build_id && Builds.get(task.org_id, task.build_id)) && build_summary(b),
       moving: agent.pending_move && agent.pending_move["build_id"],
@@ -539,9 +743,10 @@ defmodule Bree.Tasks do
     output = run.id |> Agents.run_text() |> tail(@relay_text_limit)
 
     task =
-      if task.status == "cancelled",
+      if task.status in Task.ended(),
         do: task,
-        else: set_status(task, if(run.status == "failed", do: "failed", else: "idle"), output)
+        else:
+          set_status(task, if(run.status == "failed", do: "failed", else: "idle"), result: output)
 
     Jobs.enqueue(Relay.for_run(task, run))
     :ok
@@ -640,7 +845,7 @@ defmodule Bree.Tasks do
   @doc false
   def message_failed(%Agent{kind: "task"} = agent, %Message{} = message) do
     task = Repo.get_by!(Task, agent_id: agent.id)
-    task = if task.status == "cancelled", do: task, else: set_status(task, "failed")
+    task = if task.status in Task.ended(), do: task, else: set_status(task, "failed")
     Jobs.enqueue(Relay.for_message(task, message))
     :ok
   end
@@ -691,22 +896,39 @@ defmodule Bree.Tasks do
     :ok
   end
 
-  defp set_status(task, status, result \\ nil) do
-    changes = if result, do: [status: status, result: result], else: [status: status]
+  defp set_status(task, status, changes \\ []) do
     previous = task.status
-    task = task |> Ecto.Changeset.change(changes) |> Repo.update!()
 
-    if (status in ["idle", "failed"] and previous == "working") or
-         (status == "cancelled" and previous != "cancelled"),
-       do: Bree.Events.Tasks.emit(task, "task.ended", %{"status" => status})
+    task =
+      task
+      |> Ecto.Changeset.change([status: status, last_active_at: Bree.Clock.now()] ++ changes)
+      |> Repo.update!()
+
+    cond do
+      status in ["idle", "failed"] and previous == "working" ->
+        Bree.Events.Tasks.emit(task, "task.ended", %{"status" => status})
+
+      status in Task.ended() and previous != status ->
+        Bree.Events.Tasks.emit(
+          task,
+          "task.ended",
+          Map.reject(%{"status" => status, "reason" => task.expired_reason}, &is_nil(elem(&1, 1)))
+        )
+
+      true ->
+        :ok
+    end
 
     Bree.Slack.Threads.task_changed(task)
 
-    Bree.Activity.publish(task.org_id, "task.status", %{
-      task_id: task.id,
-      agent_id: task.agent_id,
-      status: status
-    })
+    Bree.Activity.publish(
+      task.org_id,
+      "task.status",
+      Map.reject(
+        %{task_id: task.id, agent_id: task.agent_id, status: status, reason: task.expired_reason},
+        &is_nil(elem(&1, 1))
+      )
+    )
 
     if task.conversation_id do
       Repo.after_commit(fn ->

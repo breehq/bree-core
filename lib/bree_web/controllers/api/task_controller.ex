@@ -80,6 +80,15 @@ defmodule BreeWeb.Api.TaskController do
         {:error, :cancelled} ->
           conn |> put_status(409) |> json(%{error: "cancelled"})
 
+        {:error, {:expired, task}} ->
+          conn
+          |> put_status(409)
+          |> json(%{
+            error: "expired",
+            message: Tasks.expired_notice(task),
+            task: Tasks.summary(task, nil)
+          })
+
         {:error, cs} ->
           conn |> put_status(422) |> json(%{errors: JSON.errors(cs)})
       end
