@@ -496,16 +496,7 @@ defmodule Bree.Extensions.Hosting do
       for manifest <- manifests,
           {version, new} <- [store_version(org, bree, host, build, manifest)],
           version != nil do
-        worker =
-          Repo.insert!(%HostedWorker{
-            id: UUIDv7.generate(),
-            org_id: org.id,
-            version_id: version.id,
-            sandbox_name: sandbox_name("xw"),
-            status: "starting"
-          })
-
-        Jobs.enqueue(Jobs.ExtensionWorkerStart.for(worker))
+        ensure_worker(version)
         {version, new}
       end
 
@@ -546,10 +537,10 @@ defmodule Bree.Extensions.Hosting do
       "build:" <>
         sha256(build.digest <> "\n" <> manifest["name"] <> "\n" <> Extensions.canonical(manifest))
 
+    active = Extensions.active_version(extension)
+
     case Repo.get_by(Version, extension_id: extension.id, digest: digest) do
       nil ->
-        active = Extensions.active_version(extension)
-
         version =
           Repo.insert!(%Version{
             id: UUIDv7.generate(),
@@ -577,6 +568,26 @@ defmodule Bree.Extensions.Hosting do
         )
 
         {version, Manifest.new_approval(manifest, active && active.manifest)}
+
+      # The head went back to a version that was live before: it's deployed again, by the same rules.
+      %Version{status: "superseded"} = version ->
+        version =
+          Repo.update!(
+            Ecto.Changeset.change(version,
+              status: "pending",
+              merged_by_id: host.head_pushed_by_id,
+              approved_by_id: nil,
+              approved_at: nil
+            )
+          )
+
+        Audit.record!(org.id, "extension.registered",
+          principal_id: bree.id,
+          subject: version,
+          data: %{extension: extension.name, digest: digest, origin: "build", again: true}
+        )
+
+        {version, Manifest.new_approval(version.manifest, active && active.manifest)}
 
       _ ->
         {nil, []}
@@ -681,6 +692,13 @@ defmodule Bree.Extensions.Hosting do
     end
   end
 
+  defp go_live(%Version{status: "pending", approved_by_id: owner} = v) when is_binary(owner) do
+    case Extensions.activate_approved(v) do
+      {:ok, _} -> :ok
+      {:error, _} -> :ok
+    end
+  end
+
   defp go_live(%Version{status: "pending", merged_by_id: merged_by} = v)
        when is_binary(merged_by) do
     case Extensions.deploy_merged(v) do
@@ -690,6 +708,43 @@ defmodule Bree.Extensions.Hosting do
   end
 
   defp go_live(_version), do: :ok
+
+  @doc """
+  Gives a version Bree built a worker that is ready or starting. One that
+  failed, was retired or deleted is started again in a new sandbox, from the
+  version's build. `:ready`, or `:starting`: the version goes live once its
+  worker is ready. A version registered by URL is always `:ready`.
+  """
+  def ensure_worker(%Version{origin: "build"} = version) do
+    case Repo.get_by(HostedWorker, version_id: version.id) do
+      %HostedWorker{status: "ready"} ->
+        :ready
+
+      %HostedWorker{status: "starting"} ->
+        :starting
+
+      %HostedWorker{} = worker ->
+        org = Repo.get!(Organization, version.org_id)
+        reason = "started again for #{short(version.digest)}, whose worker was #{worker.status}"
+        replace(worker, version, org, reason, worker.status, "ok")
+        :starting
+
+      nil ->
+        worker =
+          Repo.insert!(%HostedWorker{
+            id: UUIDv7.generate(),
+            org_id: version.org_id,
+            version_id: version.id,
+            sandbox_name: sandbox_name("xw"),
+            status: "starting"
+          })
+
+        Jobs.enqueue(Jobs.ExtensionWorkerStart.for(worker))
+        :starting
+    end
+  end
+
+  def ensure_worker(%Version{}), do: :ready
 
   @doc """
   Sends `body` to `path` (`/handle` or `/tool`) of the version's worker.
@@ -758,7 +813,7 @@ defmodule Bree.Extensions.Hosting do
     end
   end
 
-  defp replace(worker, version, org, reason, from) do
+  defp replace(worker, version, org, reason, from, outcome \\ "error") do
     {n, _} =
       Repo.update_all(
         from(w in HostedWorker,
@@ -780,14 +835,16 @@ defmodule Bree.Extensions.Hosting do
 
       Audit.record!(org.id, "extension.worker_replaced",
         subject: version,
-        outcome: "error",
+        outcome: outcome,
         data: %{sandbox: worker.sandbox_name, replacement: fresh.sandbox_name, reason: reason}
       )
 
-      Logger.warning(
+      Logger.log(
+        if(outcome == "ok", do: :info, else: :warning),
         "extension worker #{worker.sandbox_name} replaced by #{fresh.sandbox_name}: #{reason}",
         org_id: org.id,
-        extension: version.manifest["name"]
+        extension: version.manifest["name"],
+        version: version.digest
       )
 
       discard(org.atespace, worker.sandbox_name)
@@ -934,7 +991,19 @@ defmodule Bree.Extensions.Hosting do
     end
   end
 
-  defp set(worker, changes), do: Repo.update!(Ecto.Changeset.change(worker, changes))
+  # Only if the worker is still as the sweep read it: a restart may have given it a new sandbox since.
+  defp set(worker, changes) do
+    Repo.update_all(
+      from(w in HostedWorker,
+        where:
+          w.id == ^worker.id and w.sandbox_name == ^worker.sandbox_name and
+            w.status == ^worker.status
+      ),
+      set: Keyword.put(changes, :updated_at, now())
+    )
+
+    struct(worker, changes)
+  end
 
   defp idle?(%{last_active_at: nil}, _idle_ms), do: true
 
@@ -962,6 +1031,7 @@ defmodule Bree.Extensions.Hosting do
     prefix <> "-" <> (:crypto.strong_rand_bytes(8) |> Base.encode32(case: :lower, padding: false))
   end
 
+  defp short(digest), do: digest |> String.split(":") |> List.last() |> String.slice(0, 12)
   defp sha256(s), do: :crypto.hash(:sha256, s) |> Base.encode16(case: :lower)
   defp now, do: Bree.Clock.now()
   defp config(key, default), do: Application.get_env(:bree, __MODULE__, [])[key] || default

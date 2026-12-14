@@ -651,6 +651,80 @@ defmodule Bree.ExtensionHostingTest do
     end
   end
 
+  describe "rolling back" do
+    defp upgraded(ctx) do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v1} = Extensions.approve(ctx.scope, version("review-loop").id)
+
+      built(ctx, "v2", %{
+        "review-loop" => manifest(%{"sdk" => %{"name" => "test", "version" => "2"}})
+      })
+
+      pushed(ctx, "v2", "bob")
+      v2 = version("review-loop")
+      assert v2.status == "active"
+      {v1, v2}
+    end
+
+    test "to a version whose worker is still up goes live at once", ctx do
+      {v1, v2} = upgraded(ctx)
+      worker = worker_of(v1)
+
+      assert {:ok, %Version{status: "active"}} = Extensions.approve(ctx.scope, v1.id)
+      assert worker_of(v1).sandbox_name == worker.sandbox_name
+      assert Repo.reload!(v2).status == "superseded"
+    end
+
+    for gone <- ["retired", "deleted"] do
+      test "to a version whose worker was #{gone} starts a new one, and goes live once it's ready",
+           ctx do
+        {v1, v2} = upgraded(ctx)
+        old = worker_of(v1)
+        grace = if unquote(gone) == "deleted", do: 0, else: 60_000
+        Hosting.sweep(60_000, grace)
+        Hosting.sweep(60_000, grace)
+        assert worker_of(v1).status == unquote(gone)
+
+        assert {:ok, %Version{status: "pending"}} = Extensions.approve(ctx.scope, v1.id)
+        assert Repo.reload!(v2).status == "active"
+        w = worker_of(v1)
+        assert %{status: "starting", retired_at: _} = w
+        refute w.sandbox_name == old.sandbox_name
+
+        drain()
+        w = worker_of(v1)
+        assert w.status == "ready"
+        name = w.sandbox_name
+        assert_received {:forked, ^name, "warm-v1"}
+        assert Repo.reload!(v1).status == "active"
+        assert Repo.reload!(v2).status == "superseded"
+        assert Repo.one!(Bree.Extensions.Extension).active_version_id == v1.id
+      end
+    end
+
+    test "by pushing the earlier code again redeploys that version, by the same rules", ctx do
+      {v1, v2} = upgraded(ctx)
+      Hosting.sweep(60_000, 0)
+      Hosting.sweep(60_000, 0)
+      assert worker_of(v1).status == "deleted"
+
+      pushed(ctx, "v1", "bob")
+      assert Repo.reload!(v1).status == "active"
+      assert Repo.reload!(v1).merged_by_id == ctx.bob.id
+      assert Repo.reload!(v2).status == "superseded"
+      assert worker_of(v1).status == "ready"
+
+      Hosting.sweep(60_000, 0)
+      Hosting.sweep(60_000, 0)
+      pushed(ctx, "v2", "mallory")
+      assert %Version{status: "pending", merged_by_id: nil} = Repo.reload!(v2)
+      assert Repo.reload!(v1).status == "active"
+      assert worker_of(v2).status == "ready"
+    end
+  end
+
   # A workflow instance of the version's extension holding a live lease for a delivery
   # sent to `version_id`, or with no delivery, as a tool call's.
   defp lease(ctx, version, version_id) do
