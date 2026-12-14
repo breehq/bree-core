@@ -12,6 +12,9 @@ defmodule Bree.Repo.Migrations.WorkflowInstanceRetention do
       add :state_bytes, :integer, null: false, default: 0
     end
 
+    # Row-level security hides every organization's rows outside system scope.
+    execute("SELECT set_config('bree.system', 'on', true)")
+
     execute("""
     UPDATE extension_workflow_instances a SET
       last_delivery_at = COALESCE(
