@@ -43,6 +43,7 @@ defmodule Bree.Organizations do
       Repo.transact(fn ->
         with {:ok, org} <- Repo.insert(changeset) do
           Repo.insert!(%Principal{org_id: org.id, kind: "bree", handle: "bree", name: "Bree"})
+          Bree.Network.put_defaults(org.id)
 
           owner =
             Repo.insert!(%Principal{

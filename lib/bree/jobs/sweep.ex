@@ -6,6 +6,7 @@ defmodule Bree.Jobs.Sweep do
     * `runtimes` that are missing, unfinished or built from an older spec;
     * `slack` messages not yet handled, and replies not yet posted;
     * `tasks` due to expire, and sandboxes of ended tasks (ADR 0032).
+    * `network` requests nobody decided in time (ADR 0033).
   """
   use Oban.Worker,
     queue: :sweeps,
@@ -22,4 +23,5 @@ defmodule Bree.Jobs.Sweep do
   defp sweep("runtimes"), do: Bree.Runtimes.sweep()
   defp sweep("slack"), do: Bree.Slack.Sweeper.sweep()
   defp sweep("tasks"), do: Bree.Tasks.Expiry.sweep()
+  defp sweep("network"), do: Bree.Network.Requests.expire_due()
 end

@@ -35,9 +35,11 @@ defmodule Bree.Slack.Interactions do
         for action <- payload["actions"] || [] do
           case (Bree.Extensions.Interactions.ours?(action) && :extension) ||
                  (Bree.Extensions.Approvals.ours?(action) && :approval) ||
+                 (Bree.Network.Approvals.ours?(action) && :network) ||
                  SlackAction.for(connection, payload, action) do
             :extension -> Bree.Extensions.Interactions.receive(connection, payload, action)
             :approval -> Bree.Extensions.Approvals.click(connection, payload, action)
+            :network -> Bree.Network.Approvals.click(connection, payload, action)
             nil -> Logger.info("slack action #{action["action_id"]} ignored")
             job -> Jobs.enqueue(job)
           end

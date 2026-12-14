@@ -437,38 +437,68 @@ defmodule Bree.Agents do
 
   @doc """
   Writes the egress policy of each of the organization's agents that has a
-  sandbox again, after a grant to agents changed (ADR 0025). Their gateway
-  resolves values at each request, and the core checks the grant then too.
+  sandbox again, after a grant to agents (ADR 0025) or the organization's
+  network (ADR 0033) changed. Their gateway resolves values at each request,
+  and the core checks the grant then too.
   """
   def refresh_egress(org_id) do
-    org = Repo.get!(Organization, org_id)
-
-    agents =
+    Repo.with_org(org_id, fn ->
       Repo.all(
         from a in Agent,
           where:
             a.org_id == ^org_id and not is_nil(a.actor_name) and
               a.status not in ["failed", "deleted"]
       )
+    end)
+    |> Enum.each(&refresh_agent_egress/1)
+  end
 
-    for agent <- agents do
+  @doc """
+  Writes one agent's egress policy again. An environment request the ceiling
+  no longer covers is left out, and said so on the activity feed: a running
+  sandbox can't fail its build after the fact, but it mustn't keep the access.
+  """
+  def refresh_agent_egress(%Agent{actor_name: nil}), do: :ok
+
+  def refresh_agent_egress(%Agent{} = agent) do
+    Repo.with_org(agent.org_id, fn ->
+      org = Repo.get!(Organization, agent.org_id)
+      repo = Bree.Agents.Provisioner.repository(agent)
+
       result =
-        with {:ok, _kind, rules} <-
-               Bree.Agents.Provisioner.rules(agent, Bree.Agents.Provisioner.repository(agent)) do
-          Bree.Substrate.put_egress_policy(org.atespace, agent.actor_name, rules)
+        with {:ok, _kind, composed} <- Bree.Agents.Provisioner.policy(agent, repo, strict: false),
+             {:ok, _} <-
+               Bree.Substrate.put_egress_policy(org.atespace, agent.actor_name, composed.rules) do
+          {:ok, composed}
         end
 
       case result do
-        {:ok, _} ->
+        {:ok, %{refused: []}} ->
           :ok
 
-        error ->
-          Logger.warning("couldn't update an agent's egress policy: #{inspect(error)}",
+        {:ok, %{refused: refused}} ->
+          hosts = Enum.map(refused, &(&1.host || &1.path))
+
+          Logger.warning("left environment requests out of an agent's egress policy",
             agent_id: agent.id,
-            org_id: org_id
+            org_id: agent.org_id,
+            hosts: hosts
+          )
+
+          Bree.Activity.publish(agent.org_id, "network.refused", %{
+            agent_id: agent.id,
+            actor: agent.actor_name,
+            environment: hd(refused).environment,
+            hosts: hosts
+          })
+
+        error ->
+          Logger.error("couldn't update an agent's egress policy: #{inspect(error)}",
+            agent_id: agent.id,
+            org_id: agent.org_id
           )
       end
-    end
+    end)
 
     :ok
   end

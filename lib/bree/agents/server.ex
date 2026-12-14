@@ -1026,7 +1026,7 @@ defmodule Bree.Agents.Server do
     Logger.info("moving to build #{move["build_id"]}")
 
     step(state, :move, fn ->
-      {move, Bree.Workspaces.move(agent, org, move, fn -> Provisioner.plan(agent) end)}
+      {move, Bree.Workspaces.move(agent, org, move, &Provisioner.plan(agent, build: &1))}
     end)
   end
 

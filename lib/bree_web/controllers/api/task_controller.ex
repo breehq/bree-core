@@ -71,6 +71,19 @@ defmodule BreeWeb.Api.TaskController do
     with {:ok, task} <- fetch(conn, id), do: json(conn, Tasks.environment(task, branch: true))
   end
 
+  @doc "What the task's sandbox may reach on the network, and why (ADR 0033)."
+  def network(conn, %{"id" => id}) do
+    with {:ok, task} <- fetch(conn, id) do
+      case Bree.Network.effective(Tasks.agent!(task)) do
+        {:ok, view} ->
+          json(conn, %{task_id: task.id, network: view})
+
+        {:error, message} ->
+          conn |> put_status(409) |> json(%{error: "unavailable", message: message})
+      end
+    end
+  end
+
   def message(conn, %{"id" => id} = params) do
     with {:ok, task} <- fetch(conn, id) do
       case Tasks.message(task, conn.assigns.scope.principal, params["body"] || "", "human") do

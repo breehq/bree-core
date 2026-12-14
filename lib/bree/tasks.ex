@@ -409,6 +409,7 @@ defmodule Bree.Tasks do
           )
 
           Jobs.enqueue(Bree.Jobs.DeleteSandbox.for(task))
+          Bree.Network.Requests.task_ended(task)
 
           Logger.info("task expired: #{reason}",
             org_id: task.org_id,
@@ -590,7 +591,9 @@ defmodule Bree.Tasks do
   def cancel(%Task{} = task, %Principal{} = principal) do
     _ = Agents.stop(agent!(task), principal)
     Audit.record!(task.org_id, "task.cancelled", principal_id: principal.id, subject: task)
-    {:ok, set_status(task, "cancelled")}
+    task = set_status(task, "cancelled")
+    Bree.Network.Requests.task_ended(task)
+    {:ok, task}
   end
 
   @doc """
@@ -652,6 +655,25 @@ defmodule Bree.Tasks do
       cursor: events |> List.last() |> then(&((&1 && &1.seq) || after_seq)),
       lines: events |> Enum.map(&describe(&1.payload)) |> Enum.reject(&is_nil/1) |> merge_text()
     }
+  end
+
+  @doc """
+  The last `count` lines of an agent's activity, in the words of `progress/2`:
+  what it said, the tools it used and the messages it took in.
+  """
+  def recent_lines(agent_id, count) do
+    Repo.all(
+      from e in Bree.Agents.Event,
+        where: e.agent_id == ^agent_id,
+        order_by: [desc: e.seq],
+        limit: 300
+    )
+    |> Enum.reverse()
+    |> Enum.map(&describe(&1.payload))
+    |> Enum.reject(&is_nil/1)
+    |> merge_text()
+    |> Enum.take(-count)
+    |> Enum.map(&tail(&1, 400))
   end
 
   defp describe(%{"type" => "acp", "message" => message} = event) do

@@ -116,6 +116,15 @@ defmodule BreeWeb.Router do
     get "/event-types", ExtensionController, :event_types
     get "/event-samples", ExtensionController, :event_samples
     get "/tasks/:id/environment", TaskController, :environment
+    get "/tasks/:id/network", TaskController, :network
+    get "/network", NetworkController, :show
+    patch "/network", NetworkController, :update
+    post "/network/rules", NetworkController, :add_rule
+    delete "/network/rules/:id", NetworkController, :remove_rule
+    get "/network/requests", NetworkController, :requests
+    get "/network/requests/:id", NetworkController, :request
+    post "/network/requests/:id/approve", NetworkController, :approve
+    post "/network/requests/:id/decline", NetworkController, :decline
   end
 
   # Extension workers' actions (ADR 0030), authenticated by a delivery's lease token.
