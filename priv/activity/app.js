@@ -767,6 +767,10 @@
         case "hosting_disabled":
           feed("🏠", `Extensions stopped deploying from the repository${by}`);
           break;
+        case "worker_replaced":
+          feed("♻️", `<b>${name}</b>'s worker was replaced`, esc(e.reason || ""));
+          caption("♻️", `Bree is replacing ${e.extension}'s worker`, "A worker holds nothing of its own, so a lost sandbox is rebuilt from the same build. The delivery is retried once it's ready.");
+          break;
         case "worker_failed":
           feed("❌", `A worker for <b>${name}</b> failed to start`, esc(e.reason || ""));
           break;

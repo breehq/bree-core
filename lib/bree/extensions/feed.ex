@@ -108,7 +108,8 @@ defmodule Bree.Extensions.Feed do
   end
 
   @lifecycle ~w(registered approved declined merged_live deployed paused resumed actor_parked
-                actor_unparked hosting_configured hosting_disabled worker_failed)
+                actor_unparked hosting_configured hosting_disabled worker_failed
+                worker_replaced)
 
   @doc "An extension's audited change, for the ones worth watching."
   def audited(org_id, "extension." <> action, subject, opts) when action in @lifecycle do

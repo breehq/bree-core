@@ -661,14 +661,21 @@ defmodule Bree.Extensions.Hosting do
         org = Repo.get!(Organization, version.org_id)
         touch(worker)
 
-        Runner.proxy(
-          {org.atespace, worker.actor_name},
-          :post,
-          port(version),
-          "/#{version.manifest["name"]}#{path}",
-          body,
-          timeout_ms
-        )
+        case Runner.proxy(
+               {org.atespace, worker.actor_name},
+               :post,
+               port(version),
+               "/#{version.manifest["name"]}#{path}",
+               body,
+               timeout_ms
+             ) do
+          {:error, _} = error ->
+            replace_if_lost(worker, version, org)
+            error
+
+          answer ->
+            answer
+        end
 
       %HostedWorker{status: status, error: error} ->
         {:error,
@@ -679,6 +686,67 @@ defmodule Bree.Extensions.Hosting do
       nil ->
         {:error, %{message: "the extension's version has no worker"}}
     end
+  end
+
+  # A worker's sandbox holds nothing of its own: one that crashed or is gone
+  # is replaced by a fresh one from the same build, under a new name.
+  defp replace_if_lost(worker, version, org) do
+    case Substrate.get_actor(org.atespace, worker.actor_name) do
+      {:ok, %{state: :crashed} = a} ->
+        replace(
+          worker,
+          version,
+          org,
+          "its sandbox crashed: #{a.crash_message || "no reason given"}"
+        )
+
+      {:error, %Substrate.Error{code: :not_found}} ->
+        replace(worker, version, org, "its sandbox is gone")
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp replace(worker, version, org, reason) do
+    {n, _} =
+      Repo.update_all(
+        from(w in HostedWorker,
+          where: w.id == ^worker.id and w.actor_name == ^worker.actor_name and w.status == "ready"
+        ),
+        set: [
+          actor_name: actor_name("xw"),
+          status: "starting",
+          error: reason,
+          suspended_at: nil,
+          updated_at: now()
+        ]
+      )
+
+    if n == 1 do
+      fresh = Repo.get!(HostedWorker, worker.id)
+      Jobs.enqueue(Jobs.ExtensionWorkerStart.for(fresh))
+
+      Audit.record!(org.id, "extension.worker_replaced",
+        subject: version,
+        outcome: "error",
+        data: %{actor: worker.actor_name, replacement: fresh.actor_name, reason: reason}
+      )
+
+      Logger.warning(
+        "extension worker #{worker.actor_name} replaced by #{fresh.actor_name}: #{reason}",
+        org_id: org.id,
+        extension: version.manifest["name"]
+      )
+
+      case Substrate.delete_actor(org.atespace, worker.actor_name) do
+        {:ok, _} -> :ok
+        {:error, %Substrate.Error{code: :not_found}} -> :ok
+        {:error, e} -> Logger.warning("deleting #{worker.actor_name} failed: #{message(e)}")
+      end
+    end
+
+    :ok
   end
 
   defp port(%Version{build_id: id}) do

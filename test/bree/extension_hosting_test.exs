@@ -415,6 +415,62 @@ defmodule Bree.ExtensionHostingTest do
     end
   end
 
+  describe "a lost worker" do
+    test "whose sandbox crashed is replaced from the same build, and serves again", ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v} = Extensions.approve(ctx.scope, version("review-loop").id)
+      old = worker_of(v).actor_name
+
+      stub(Bree.RunnerMock, :proxy, fn
+        {"acme", ^old}, _, _, _, _, _ -> {:error, %{status: 500, message: "no answer"}}
+        t, m, port, path, body, ms -> Bree.FakeRunner.proxy(t, m, port, path, body, ms)
+      end)
+
+      stub(Bree.SubstrateMock, :get_actor, fn "acme", ^old ->
+        {:ok, %{name: old, state: :crashed, crash_message: "snapshot lost"}}
+      end)
+
+      assert {:error, _} = Hosting.call(v, "/handle", "{}", 1_000)
+      assert_received {:deleted, ^old}
+
+      w = worker_of(v)
+      assert w.status == "starting"
+      assert w.error =~ "snapshot lost"
+      refute w.actor_name == old
+
+      drain()
+      w = worker_of(v)
+      assert w.status == "ready"
+      name = w.actor_name
+      assert_received {:forked, ^name, "warm-v1"}
+
+      assert {:ok, %{status: 200}} =
+               Hosting.call(v, "/handle", Jason.encode!(%{"delivery" => %{}}), 1_000)
+    end
+
+    test "that's only slow is left alone", ctx do
+      configure(ctx)
+      built(ctx, "v1", %{"review-loop" => manifest()})
+      pushed(ctx, "v1", "ada")
+      {:ok, v} = Extensions.approve(ctx.scope, version("review-loop").id)
+      old = worker_of(v).actor_name
+
+      expect(Bree.RunnerMock, :proxy, fn _, _, _, _, _, _ ->
+        {:error, %{status: 504, message: "timeout"}}
+      end)
+
+      expect(Bree.SubstrateMock, :get_actor, fn "acme", ^old ->
+        {:ok, %{name: old, state: :running}}
+      end)
+
+      assert {:error, _} = Hosting.call(v, "/handle", "{}", 1_000)
+      assert %{status: "ready", actor_name: ^old} = worker_of(v)
+      refute_received {:deleted, ^old}
+    end
+  end
+
   describe "the sweep" do
     test "suspends idle workers, retires those of versions no longer live and deletes their sandboxes",
          ctx do
