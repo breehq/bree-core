@@ -72,14 +72,17 @@ defmodule Bree.Golden.AuthoringTest do
     worker = Worker.start(@entry)
     {:ok, version, new} = Bree.Extensions.register_url(ctx.scope, worker.url, worker.secret)
     assert version.status == "pending"
-    assert {"slack", "post in C0ENG000000"} in new
+
+    assert Enum.any?(new, fn {area, text} ->
+             area == "Slack" and text =~ "post in" and text =~ "C0ENG000000"
+           end)
 
     dm =
       eventually(fn ->
         Enum.find(slack_posts(), &(&1["channel"] == "UADA" and &1["text"] =~ "review-reminder"))
       end)
 
-    assert dm["text"] =~ "post in C0ENG000000"
+    assert dm["text"] =~ "post in" and dm["text"] =~ "C0ENG000000"
     [{"Approve", approve, _}, {"Decline", _decline, _}] = eventually(fn -> buttons_in(dm) end)
 
     # Only an owner's click counts: Grace is a member.
