@@ -53,15 +53,15 @@ defmodule Bree.Network.Requests do
            {:ok, allow} <- allow(args),
            {:ok, reason} <- reason(args["reason"]),
            :ok <- not_allowed_yet(agent, repo, allow),
+           nil <- pending_same(agent, allow),
            :ok <- within_limits(agent) do
-        case pending_same(agent, allow) do
-          %Request{} = r ->
-            {:ok,
-             "You already asked for #{hosts_text(r)}; it's waiting for #{approvers_text(r)}."}
+        insert(org, agent, principal, repo, allow, reason)
+      else
+        %Request{} = r ->
+          {:ok, "You already asked for #{hosts_text(r)}; it's waiting for #{approvers_text(r)}."}
 
-          nil ->
-            insert(org, agent, principal, repo, allow, reason)
-        end
+        error ->
+          error
       end
     end)
   end
