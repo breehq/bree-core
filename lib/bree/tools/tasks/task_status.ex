@@ -9,11 +9,21 @@ defmodule Bree.Tools.Tasks.TaskStatus do
   @impl true
   def description,
     do:
-      "A task's status and the task agent's latest output. Without task_id, lists this conversation's tasks."
+      "Task status: a task's status and the task agent's latest output. Without task_id, lists this conversation's tasks."
 
   @impl true
   def input_schema,
     do: %{"type" => "object", "properties" => %{"task_id" => %{"type" => "string"}}}
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :tasks,
+      when: "When someone asks how a task is going.",
+      keywords: ["status", "progress", "result", "how is it going"],
+      cli: ["bree tasks show <id>"],
+      api: ["GET /api/v0/tasks/:id"]
+    }
 
   @impl true
   def agents, do: [:front]

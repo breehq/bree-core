@@ -17,6 +17,9 @@ defmodule Bree.TestTools.FrontOnly do
     }
 
   @impl true
+  def catalog, do: %{section: :help, when: "In tests."}
+
+  @impl true
   def agents, do: [:front]
 
   @impl true

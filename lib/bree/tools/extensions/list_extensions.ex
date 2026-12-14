@@ -11,10 +11,25 @@ defmodule Bree.Tools.Extensions.ListExtensions do
   @impl true
   def description,
     do:
-      "Lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, its recent versions with their workers, how many of its workflow instances are parked, its workflow instances by status with the state they hold against its limits, and how long each type's idle workflow instances are kept. Also the extensions repository Bree deploys from, and its last deploy."
+      "Extensions: lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, its recent versions with their workers, how many of its workflow instances are parked, its workflow instances by status with the state they hold against its limits, and how long each type's idle workflow instances are kept. Also the extensions repository Bree deploys from, and its last deploy."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :extensions,
+      when:
+        "To see which extensions are installed, what they do and whether their versions are live.",
+      keywords: ["installed", "versions", "workers", "deploy", "hosting", "approval"],
+      cli: ["bree extensions list", "bree extensions show <name>", "bree extensions hosting"],
+      api: [
+        "GET /api/v0/extensions",
+        "GET /api/v0/extensions/:name",
+        "GET /api/v0/extension-hosting"
+      ]
+    }
 
   @impl true
   def agents, do: [:front, :task]

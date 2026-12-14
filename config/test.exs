@@ -32,7 +32,8 @@ config :bree, Bree.Secrets.Keyring,
 config :bree, Bree.Auth.Providers.GitHub,
   req_options: [plug: {Req.Test, Bree.Auth.Providers.GitHub}]
 
-config :bree, Bree.Tools, tools: [Bree.Tools.Whoami, Bree.Tools.Respond, Bree.TestTools.FrontOnly]
+config :bree, Bree.Tools,
+  tools: [Bree.Tools.Help, Bree.Tools.Whoami, Bree.Tools.Respond, Bree.TestTools.FrontOnly]
 
 # The private half is in test/support/sandbox_jwt.ex.
 config :bree, Bree.SandboxAuth,

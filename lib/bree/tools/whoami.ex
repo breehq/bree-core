@@ -6,10 +6,19 @@ defmodule Bree.Tools.Whoami do
   def name, do: "whoami"
 
   @impl true
-  def description, do: "Returns this agent's kind and ID."
+  def description, do: "Who am I: this agent's kind (front or task) and ID."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :help,
+      when: "To check whether you're a front or a task agent before you act.",
+      keywords: ["who am i", "identity", "agent kind"],
+      always_load: true
+    }
 
   @impl true
   def agents, do: [:front, :task]

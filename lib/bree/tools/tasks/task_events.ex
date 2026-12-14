@@ -9,7 +9,7 @@ defmodule Bree.Tools.Tasks.TaskEvents do
   @impl true
   def description,
     do:
-      "What a task agent has been doing: its messages, tool calls and runs, after `cursor`. " <>
+      "Task events: what a task agent has been doing: its messages, tool calls and runs, after `cursor`. " <>
         "Pass the returned cursor next time to see only what's new."
 
   @impl true
@@ -18,6 +18,16 @@ defmodule Bree.Tools.Tasks.TaskEvents do
       "type" => "object",
       "properties" => %{"task_id" => %{"type" => "string"}, "cursor" => %{"type" => "integer"}},
       "required" => ["task_id"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :tasks,
+      when: "To follow a task's work live, step by step.",
+      keywords: ["watch", "follow", "live", "progress", "what is it doing"],
+      cli: ["bree tasks watch <id>"],
+      api: ["GET /api/v0/tasks/:id/events"]
     }
 
   @impl true

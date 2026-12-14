@@ -9,7 +9,7 @@ defmodule Bree.Tools.Environments.MoveToEnvironment do
   @impl true
   def description,
     do:
-      "Moves you into a new sandbox of a ready build when your current work ends. Your session comes with you, " <>
+      "Environment move: moves you into a new sandbox of a ready build when your current work ends. Your session comes with you, " <>
         "and so do the repository (with unpushed commits and the index) and every tracked file as it is. Files git " <>
         "doesn't track or ignores come only if you list them in carry. Processes don't move. Finish what you're " <>
         "doing and end your turn after calling this; the core messages you in the new sandbox."
@@ -23,6 +23,14 @@ defmodule Bree.Tools.Environments.MoveToEnvironment do
         "carry" => %{"type" => "array", "items" => %{"type" => "string"}}
       },
       "required" => ["build_id"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :environments,
+      when: "When a build you asked for is ready, to work in it.",
+      keywords: ["environment", "switch", "move", "new sandbox", "rebuild"]
     }
 
   @impl true

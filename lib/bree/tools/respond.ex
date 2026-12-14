@@ -8,7 +8,7 @@ defmodule Bree.Tools.Respond do
   @impl true
   def description,
     do:
-      "Give your answer, once, when you've decided. `answer` must match the JSON Schema in your instructions."
+      "Answer: give your answer, once, when you've decided. `answer` must match the JSON Schema in your instructions."
 
   @impl true
   def input_schema,
@@ -16,6 +16,15 @@ defmodule Bree.Tools.Respond do
       "type" => "object",
       "properties" => %{"answer" => %{"type" => "object"}},
       "required" => ["answer"]
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :answers,
+      when: "When an extension asked you for one judgment and you've decided.",
+      keywords: ["answer", "judgment", "decide", "finish", "done"],
+      always_load: true
     }
 
   @impl true

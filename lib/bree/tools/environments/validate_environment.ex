@@ -9,12 +9,22 @@ defmodule Bree.Tools.Environments.ValidateEnvironment do
   @impl true
   def description,
     do:
-      "Checks the environment definitions in your workspace's .bree/environments/ as they are now, without building. " <>
+      "Environment validation: checks the environment definitions in your workspace's .bree/environments/ as they are now, without building. " <>
         "Without environment, checks all of them."
 
   @impl true
   def input_schema,
     do: %{"type" => "object", "properties" => %{"environment" => %{"type" => "string"}}}
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :environments,
+      when: "After editing .bree/environments/, before building.",
+      keywords: ["environment", ".bree", "definition", "check", "lint", "yaml"],
+      cli: ["bree environments validate"],
+      api: ["POST /api/v0/environments/validate"]
+    }
 
   @impl true
   def agents, do: [:task]

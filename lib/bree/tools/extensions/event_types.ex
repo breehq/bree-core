@@ -8,10 +8,20 @@ defmodule Bree.Tools.Extensions.EventTypes do
   @impl true
   def description,
     do:
-      "Lists the event types this organization has received recently (source, type, actions, how many), among those you may see. Use it to find what an extension can subscribe to."
+      "Event types: lists the event types this organization has received recently (source, type, actions, how many), among those you may see. Use it to find what an extension can subscribe to."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :extensions,
+      when: "To find what an extension can subscribe to.",
+      keywords: ["events", "webhooks", "subscribe", "subscriptions"],
+      cli: ["bree events types"],
+      api: ["GET /api/v0/event-types"]
+    }
 
   @impl true
   def agents, do: [:front, :task]

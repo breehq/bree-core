@@ -8,7 +8,7 @@ defmodule Bree.Tools.Slack.Channels do
   @impl true
   def description,
     do:
-      "Lists the channels of the organization's Slack workspace: each one's name, id (C…), whether it's private, and whether Bree is in it (bree_member; Bree must be invited to a channel to post or listen there). Use it to turn a name like #pr-reviews into the id an extension's permissions.slack and ctx.slack calls need. Private channels are listed only when the person you act for is in them."
+      "Slack channels: lists the channels of the organization's Slack workspace: each one's name, id (C…), whether it's private, and whether Bree is in it (bree_member; Bree must be invited to a channel to post or listen there). Use it to turn a name like #pr-reviews into the id an extension's permissions.slack and ctx.slack calls need. Private channels are listed only when the person you act for is in them."
 
   @impl true
   def input_schema,
@@ -21,6 +21,17 @@ defmodule Bree.Tools.Slack.Channels do
             "Only channels whose name contains this, ignoring case and a leading #."
         }
       }
+    }
+
+  @impl true
+  def catalog,
+    do: %{
+      section: :slack,
+      when: "To turn a Slack channel's name into its id, or check whether Bree is in a channel.",
+      keywords: ["channel", "channel id", "invite", "post"],
+      needs: [:slack],
+      cli: ["bree slack channels"],
+      api: ["GET /api/v0/slack/channels"]
     }
 
   @impl true

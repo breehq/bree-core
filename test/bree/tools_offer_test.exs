@@ -9,8 +9,8 @@ defmodule Bree.ToolsOfferTest do
   test "a tool is offered to the kinds of agent it names" do
     assert Tool.offered?(Bree.Tools.Git.OpenPullRequest, ctx("task"))
     refute Tool.offered?(Bree.Tools.Git.OpenPullRequest, ctx("front"))
-    assert Tool.offered?(Bree.Tools.Tasks.StartTask, ctx("front"))
-    refute Tool.offered?(Bree.Tools.Tasks.StartTask, ctx("task"))
+    assert Tool.offered?(Bree.Tools.Tasks.ListTasks, ctx("front"))
+    refute Tool.offered?(Bree.Tools.Tasks.ListTasks, ctx("task"))
 
     assert Tool.offered?(Bree.Tools.Whoami, ctx("front")) and
              Tool.offered?(Bree.Tools.Whoami, ctx("task"))
