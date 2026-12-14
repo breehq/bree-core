@@ -94,12 +94,35 @@ defmodule Bree.Extensions.Manifest do
              "workflow instance type #{inspect(type)} must be lowercase letters, digits and underscores"
            ),
          {:ok, subs} <- each(a["subscriptions"] || [], &subscription(type, &1)),
-         :ok <- unique(Enum.map(subs, & &1["id"]), "subscription id in #{type}") do
-      {:ok, %{"type" => type, "subscriptions" => subs}}
+         :ok <- unique(Enum.map(subs, & &1["id"]), "subscription id in #{type}"),
+         {:ok, idle} <- idle_expiry(a["idle_expiry_days"], type) do
+      {:ok,
+       %{"type" => type, "subscriptions" => subs}
+       |> then(&if(idle, do: Map.put(&1, "idle_expiry_days", idle), else: &1))}
     end
   end
 
   defp instance(_), do: {:error, "a workflow instance needs a type"}
+
+  @max_idle_expiry_days 365
+
+  defp idle_expiry(nil, _type), do: {:ok, nil}
+
+  defp idle_expiry(days, _type)
+       when is_integer(days) and days >= 1 and days <= @max_idle_expiry_days,
+       do: {:ok, days}
+
+  defp idle_expiry(_, type),
+    do:
+      {:error,
+       "workflow instance type #{type}: idle_expiry_days is a whole number of days from 1 to #{@max_idle_expiry_days}"}
+
+  @doc "Each workflow instance type's declared idle period in days, by type."
+  @spec idle_expiry(map | nil) :: %{String.t() => pos_integer}
+  def idle_expiry(%{"workflow_instances" => instances}),
+    do: for(%{"idle_expiry_days" => d, "type" => t} <- instances, into: %{}, do: {t, d})
+
+  def idle_expiry(_), do: %{}
 
   defp subscription(instance, %{"id" => id, "source" => source, "type" => type, "key" => key} = s)
        when is_binary(id) and is_binary(type) do
@@ -594,8 +617,9 @@ defmodule Bree.Extensions.Manifest do
   @doc """
   Everything an owner approves about a version, as `{area, detail}` lines:
   its permissions, the tools it offers agents (their descriptions are prompt
-  text), its public connector endpoints, and what people outside the
-  organization can start.
+  text), its public connector endpoints, what people outside the
+  organization can start, and how long it keeps idle workflow instances
+  where it declares its own period.
   """
   @spec approval(map, (String.t() -> String.t())) :: [{String.t(), String.t()}]
   def approval(manifest, channel \\ & &1) do
@@ -618,8 +642,16 @@ defmodule Bree.Extensions.Manifest do
          "people outside the organization can start a #{a["type"]} with #{s["source"]} #{s["type"]}"}
       end
 
-    describe(manifest["permissions"], channel) ++ tools ++ connectors ++ starters
+    retention =
+      for a <- manifest["workflow_instances"] || [], days = a["idle_expiry_days"], days != nil do
+        {"Retention", "keeps idle #{a["type"]} workflow instances for #{days_text(days)}"}
+      end
+
+    describe(manifest["permissions"], channel) ++ tools ++ connectors ++ starters ++ retention
   end
+
+  defp days_text(1), do: "1 day"
+  defp days_text(n), do: "#{n} days"
 
   @doc "What `wanted` (a manifest) asks an owner to approve beyond `granted` (one, or nil)."
   def new_approval(wanted, granted, channel \\ & &1)

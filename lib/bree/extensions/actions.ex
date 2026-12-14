@@ -11,7 +11,16 @@ defmodule Bree.Extensions.Actions do
   import Ecto.Query
   alias Bree.{Audit, Repo}
   alias Bree.Accounts.Principal
-  alias Bree.Extensions.{WorkflowInstance, Deliveries, Extension, Journal, Router, Version}
+
+  alias Bree.Extensions.{
+    WorkflowInstance,
+    Deliveries,
+    Extension,
+    Journal,
+    Limits,
+    Router,
+    Version
+  }
 
   @effects ~w(tasks.start tasks.message tasks.stop tasks.cancel agents.run slack.post slack.update slack.dm slack.handoff
     workflow_instances.emit keys.claim keys.release activity.publish)
@@ -357,11 +366,19 @@ defmodule Bree.Extensions.Actions do
          "this event is #{ctx.hops} steps from anything a person did; emits stop here"}
 
       true ->
+        existing = Router.instance_for(ctx.extension.id, type, key)
+        refusal = (existing == nil and args["create"] == true) && Limits.refusal(ctx.extension)
+
         instance =
-          Router.instance_for(ctx.extension.id, type, key) ||
-            (args["create"] == true && Router.create_instance(ctx.extension, type, key)) || nil
+          existing ||
+            (args["create"] == true && !refusal &&
+               Router.create_instance(ctx.extension, type, key)) || nil
 
         case instance do
+          nil when is_binary(refusal) ->
+            Limits.refused(ctx.extension, type, key, refusal)
+            {:error, "limited", refusal}
+
           nil ->
             {:error, "not_found",
              "no #{type} workflow instance holds #{key}; pass create: true to start one"}

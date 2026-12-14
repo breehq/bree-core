@@ -1,7 +1,8 @@
 defmodule Bree.Extensions.Delivery do
   @moduledoc """
   One thing for a workflow instance to handle: an event its subscription or wait matched,
-  a timer, a wait's deadline, or an event another workflow instance emitted. `dedupe`
+  a timer, a wait's deadline, an event another workflow instance emitted, or
+  the final delivery before an idle workflow instance ends (`idle`). `dedupe`
   makes routing it twice harmless.
   """
   use Bree.Schema
@@ -32,6 +33,6 @@ defmodule Bree.Extensions.Delivery do
     timestamps()
   end
 
-  def kinds, do: ~w(event wait wait_expired timer emitted installed)
+  def kinds, do: ~w(event wait wait_expired timer emitted installed idle)
   def statuses, do: ~w(pending done failed skipped)
 end

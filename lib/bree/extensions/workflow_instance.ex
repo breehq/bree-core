@@ -2,7 +2,8 @@ defmodule Bree.Extensions.WorkflowInstance do
   @moduledoc """
   A workflow instance (ADR 0030): an extension's state for one entity, with one
   delivery at a time under a lease. `created` is false until its first
-  handler accepts it.
+  handler accepts it. It's idle from `last_delivery_at` while nothing is
+  queued, waited for or leased (ADR 0034); `state_bytes` is its state's size.
   """
   use Bree.Schema
 
@@ -26,6 +27,8 @@ defmodule Bree.Extensions.WorkflowInstance do
     field :parked_reason, :string
     field :parked_at, :utc_datetime_usec
     field :done_at, :utc_datetime_usec
+    field :last_delivery_at, :utc_datetime_usec, read_after_writes: true
+    field :state_bytes, :integer, default: 0
     timestamps()
   end
 

@@ -11,7 +11,7 @@ defmodule Bree.Tools.Extensions.ListExtensions do
   @impl true
   def description,
     do:
-      "Lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, its recent versions with their workers, and how many of its workflow instances are parked. Also the extensions repository Bree deploys from, and its last deploy."
+      "Lists the organization's extensions: status, what each subscribes to, its tools and schedules, the permissions it was approved for, its recent versions with their workers, how many of its workflow instances are parked, its workflow instances by status with the state they hold against its limits, and how long each type's idle workflow instances are kept. Also the extensions repository Bree deploys from, and its last deploy."
 
   @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
@@ -54,10 +54,23 @@ defmodule Bree.Tools.Extensions.ListExtensions do
                  Enum.map(Manifest.describe(v.permissions, label), fn {a, d} -> "#{a}: #{d}" end),
              "versions" => versions(e),
              "parked_workflow_instances" =>
-               length(Extensions.workflow_instances(e, %{status: "parked"}))
+               length(Extensions.workflow_instances(e, %{status: "parked"})),
+             "holdings" => holdings(e)
            }
          end
      }}
+  end
+
+  defp holdings(e) do
+    u = Extensions.usage(e)
+
+    %{
+      "workflow_instances" => u.workflow_instances,
+      "state_bytes" => u.state_bytes,
+      "level" => u.level,
+      "limits" => Map.drop(u.limits, [:defaults]),
+      "idle_expiry_days" => Map.new(u.idle_expiry, &{&1.workflow_instance_type, &1.days})
+    }
   end
 
   defp hosting(scope) do

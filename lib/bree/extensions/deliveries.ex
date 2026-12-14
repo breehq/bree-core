@@ -407,7 +407,7 @@ defmodule Bree.Extensions.Deliveries do
     do: {:ok, Events.synthetic("bree", "wait.expired", %{"wait" => name}, at: at)}
 
   defp event_for(%Delivery{kind: kind, payload: %{"event" => event}}, _)
-       when kind in ["emitted", "schedule", "installed", "agent_run", "interaction"],
+       when kind in ["emitted", "schedule", "installed", "agent_run", "interaction", "idle"],
        do: {:ok, event}
 
   defp event_for(%Delivery{kind: kind}, _), do: {:error, "a #{kind} delivery has no event"}
@@ -459,6 +459,7 @@ defmodule Bree.Extensions.Deliveries do
     if waiting? do
       Repo.update!(
         Ecto.Changeset.change(instance,
+          last_delivery_at: Bree.Clock.now(),
           lease_expires_at: nil,
           lease_token_hash: nil,
           lease_delivery_id: nil
@@ -473,7 +474,57 @@ defmodule Bree.Extensions.Deliveries do
   end
 
   defp commit(%WorkflowInstance{} = instance, lease, %{done: true} = result) do
+    end_instance(instance, lease, result, Bree.Clock.now())
+  end
+
+  defp commit(%WorkflowInstance{} = instance, lease, result) do
     now = Bree.Clock.now()
+
+    with :ok <- apply_waits(instance, lease, result, now),
+         :ok <- apply_timers(instance, lease, result, now) do
+      if lease.delivery.kind == "idle" and nothing_left?(instance, lease.delivery) do
+        end_instance(instance, lease, %{result | done: true}, now)
+        Bree.Extensions.Idle.expired(instance, lease)
+      else
+        finish_delivery(lease, result, now)
+
+        Repo.update!(
+          Ecto.Changeset.change(instance,
+            created: true,
+            state: if(result.keep_state, do: instance.state, else: result.state),
+            state_version:
+              if(result.keep_state, do: instance.state_version, else: result.state_version),
+            state_bytes:
+              if(result.keep_state, do: instance.state_bytes, else: result.state_bytes),
+            written_by_id:
+              if(result.keep_state, do: instance.written_by_id, else: lease.version.id),
+            last_delivery_at: now,
+            lease_expires_at: nil,
+            lease_token_hash: nil,
+            lease_delivery_id: nil
+          )
+        )
+      end
+
+      :ok
+    else
+      {:error, message} -> Repo.rollback(message)
+    end
+  end
+
+  # After an idle delivery: nothing to wait for and nothing else queued.
+  defp nothing_left?(instance, delivery) do
+    not (Repo.exists?(from w in Wait, where: w.workflow_instance_id == ^instance.id) or
+           Repo.exists?(from t in Timer, where: t.workflow_instance_id == ^instance.id) or
+           Repo.exists?(
+             from d in Delivery,
+               where:
+                 d.workflow_instance_id == ^instance.id and d.status == "pending" and
+                   d.id != ^delivery.id
+           ))
+  end
+
+  defp end_instance(instance, lease, result, now) do
     finish_delivery(lease, result, now)
 
     Repo.delete_all(
@@ -499,8 +550,10 @@ defmodule Bree.Extensions.Deliveries do
         status: "done",
         created: true,
         done_at: now,
+        last_delivery_at: now,
         state: result.state || instance.state,
         state_version: result.state_version || instance.state_version,
+        state_bytes: if(result.state, do: result.state_bytes, else: instance.state_bytes),
         written_by_id: lease.version.id,
         lease_expires_at: nil,
         lease_token_hash: nil,
@@ -509,33 +562,6 @@ defmodule Bree.Extensions.Deliveries do
     )
 
     :ok
-  end
-
-  defp commit(%WorkflowInstance{} = instance, lease, result) do
-    now = Bree.Clock.now()
-
-    with :ok <- apply_waits(instance, lease, result, now),
-         :ok <- apply_timers(instance, lease, result, now) do
-      finish_delivery(lease, result, now)
-
-      Repo.update!(
-        Ecto.Changeset.change(instance,
-          created: true,
-          state: if(result.keep_state, do: instance.state, else: result.state),
-          state_version:
-            if(result.keep_state, do: instance.state_version, else: result.state_version),
-          written_by_id:
-            if(result.keep_state, do: instance.written_by_id, else: lease.version.id),
-          lease_expires_at: nil,
-          lease_token_hash: nil,
-          lease_delivery_id: nil
-        )
-      )
-
-      :ok
-    else
-      {:error, message} -> Repo.rollback(message)
-    end
   end
 
   defp finish_delivery(lease, result, now) do
@@ -680,11 +706,12 @@ defmodule Bree.Extensions.Deliveries do
   defp validate(answer, lease) do
     state = Map.get(answer, "state")
     keep = not Map.has_key?(answer, "state") or is_nil(state)
+    state_bytes = if is_map(state), do: byte_size(Jason.encode!(state)), else: 0
 
     with :ok <- check(keep or is_map(state), "state must be an object"),
          :ok <-
            check(
-             keep or byte_size(Jason.encode!(state)) <= @max_state_bytes,
+             keep or state_bytes <= @max_state_bytes,
              "state is larger than #{@max_state_bytes} bytes"
            ),
          {:ok, waits} <- waits(answer["waits"] || []),
@@ -695,6 +722,7 @@ defmodule Bree.Extensions.Deliveries do
        %{
          keep_state: keep,
          state: state,
+         state_bytes: state_bytes,
          state_version: answer["state_version"] || lease.version.manifest["state_version"],
          waits: waits,
          timers: timers,

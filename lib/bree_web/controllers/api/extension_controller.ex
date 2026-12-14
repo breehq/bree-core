@@ -33,6 +33,8 @@ defmodule BreeWeb.Api.ExtensionController do
               :pause,
               :resume,
               :unpark,
+              :limits,
+              :prune,
               :hosting_set,
               :hosting_off
             ]
@@ -82,7 +84,60 @@ defmodule BreeWeb.Api.ExtensionController do
               manifest: v && v.manifest,
               parked: Enum.map(Extensions.workflow_instances(e, %{status: "parked"}), &instance/1)
             })
+            |> Map.merge(holdings(e))
         })
+    end
+  end
+
+  # What the extension holds against its ceilings, and its idle periods (ADR 0034).
+  defp holdings(e) do
+    u = Extensions.usage(e)
+
+    %{
+      limits: u.limits,
+      idle_expiry: u.idle_expiry,
+      usage: Map.drop(u, [:limits, :idle_expiry])
+    }
+  end
+
+  def limits(conn, %{"name" => name} = params) do
+    case Extensions.Limits.put(
+           conn.assigns.scope,
+           name,
+           Map.take(params, ["max_workflow_instances", "max_state_bytes"])
+         ) do
+      {:ok, _e} ->
+        show(conn, %{"name" => name})
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no extension #{name}")
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(
+          conn,
+          403,
+          "forbidden",
+          "only an owner can change an extension's limits"
+        )
+
+      {:error, message} when is_binary(message) ->
+        Errors.send_error(conn, 422, "invalid", message)
+    end
+  end
+
+  def prune(conn, %{"name" => name} = params) do
+    case Extensions.Idle.prune(conn.assigns.scope, name, params["idle_over_seconds"]) do
+      {:ok, n} ->
+        json(conn, %{pruned: n})
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no extension #{name}")
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(conn, 403, "forbidden", "only an owner can prune workflow instances")
+
+      {:error, message} when is_binary(message) ->
+        Errors.send_error(conn, 422, "invalid", message)
     end
   end
 

@@ -2,7 +2,8 @@ defmodule Bree.Extensions do
   @moduledoc """
   Organizations' extensions (ADR 0030): registering a version, approving what
   it needs, activating it, pausing, and what owners inspect: workflow instances,
-  deliveries and parked workflow instances.
+  deliveries, parked workflow instances, and what an extension holds against
+  its ceilings (ADR 0034).
 
   Approval is by an owner, of an exact version. Nothing here is reachable by
   an agent's identity: the API routes that call these require a person's
@@ -337,6 +338,103 @@ defmodule Bree.Extensions do
     end
   end
 
+  @doc "The organization's extension settings (ADR 0034), its defaults when unset."
+  def settings(org_id) do
+    Repo.with_org(org_id, fn -> Repo.get(Bree.Extensions.Settings, org_id) end) ||
+      %Bree.Extensions.Settings{org_id: org_id}
+  end
+
+  @doc "The organization's extension settings in effect."
+  def settings_in_effect(org_id),
+    do: org_id |> settings() |> Bree.Extensions.Settings.effective()
+
+  @doc "Changes the organization's extension settings, for an owner. A nil value restores the default."
+  def put_settings(%Scope{org: org, principal: %{role: "owner"} = principal}, attrs) do
+    Repo.with_org(org.id, fn ->
+      changeset = Bree.Extensions.Settings.changeset(settings(org.id), attrs)
+
+      save =
+        if Ecto.get_meta(changeset.data, :state) == :loaded,
+          do: &Repo.update/1,
+          else: &Repo.insert/1
+
+      with {:ok, saved} <- save.(changeset) do
+        Audit.record!(org.id, "extension.settings_changed",
+          principal_id: principal.id,
+          data: %{
+            idle_expiry_days: saved.idle_expiry_days,
+            effective: Bree.Extensions.Settings.effective(saved)
+          }
+        )
+
+        Logger.info("extension settings changed", org_id: org.id, principal_id: principal.id)
+        {:ok, saved}
+      end
+    end)
+  end
+
+  def put_settings(_scope, _attrs), do: {:error, :not_an_owner}
+
+  @doc """
+  What the extension holds (ADR 0034): its workflow instances by status, the
+  bytes of state its live ones hold, the largest and the one idle longest,
+  its ceilings and how close it is to them, and each type's idle period.
+  """
+  def usage(%Extension{} = e) do
+    alias Bree.Extensions.{Idle, Limits}
+
+    by_status =
+      Repo.all(
+        from a in WorkflowInstance,
+          where: a.extension_id == ^e.id and a.created == true,
+          group_by: a.status,
+          select: {a.status, count(a.id)}
+      )
+      |> Map.new()
+
+    largest =
+      Repo.one(
+        from a in WorkflowInstance,
+          where: a.extension_id == ^e.id and a.status != "done",
+          order_by: [desc: a.state_bytes],
+          limit: 1
+      )
+
+    totals = Limits.usage(e)
+    limits = Limits.effective(e)
+    version = active_version(e)
+
+    %{
+      workflow_instances: Map.new(WorkflowInstance.statuses(), &{&1, by_status[&1] || 0}),
+      live: totals.live,
+      state_bytes: totals.state_bytes,
+      largest:
+        largest &&
+          %{
+            id: largest.id,
+            type: largest.type,
+            key: largest.key,
+            state_bytes: largest.state_bytes
+          },
+      oldest_idle:
+        case Idle.oldest(e) do
+          nil -> nil
+          a -> %{id: a.id, type: a.type, key: a.key, idle_since: a.last_delivery_at}
+        end,
+      level: Limits.level(totals, limits),
+      limits:
+        Map.put(limits, :defaults, %{
+          max_workflow_instances: is_nil(e.max_workflow_instances),
+          max_state_bytes: is_nil(e.max_state_bytes)
+        }),
+      idle_expiry:
+        if(version,
+          do: Idle.periods(version, settings_in_effect(e.org_id).idle_expiry_days),
+          else: []
+        )
+    }
+  end
+
   @doc "The organization's extensions, with their active versions."
   def list(%Scope{org: org}) do
     Repo.all(from e in Extension, where: e.org_id == ^org.id, order_by: e.name)
@@ -407,7 +505,8 @@ defmodule Bree.Extensions do
               Ecto.Changeset.change(instance,
                 status: "active",
                 parked_reason: nil,
-                parked_at: nil
+                parked_at: nil,
+                last_delivery_at: Bree.Clock.now()
               )
             )
 
