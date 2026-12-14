@@ -140,6 +140,8 @@
     const a = agentByActor(name);
     if (a) return label(a);
     if (S.warm.has(name)) return "the environment builder";
+    if (name?.startsWith("xw-")) return "an extension worker";
+    if (name?.startsWith("xd-")) return "the sandbox that lists extensions";
     return kindOf(name) === "front" ? "a front agent" : kindOf(name) === "task" ? "a task agent" : "a sandbox";
   }
 
@@ -147,6 +149,8 @@
     const a = agentByActor(name);
     if (a) return a.kind === "task" ? "Task · " + trim(title(a), 22) : "Front agent";
     if (S.warm.has(name)) return "Environment builder";
+    if (name?.startsWith("xw-")) return "Extension worker";
+    if (name?.startsWith("xd-")) return "Extension lister";
     return kindOf(name) === "front" ? "Front agent" : kindOf(name) === "task" ? "Task agent" : "Sandbox";
   };
 
