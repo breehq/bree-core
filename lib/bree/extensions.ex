@@ -282,6 +282,7 @@ defmodule Bree.Extensions do
       )
 
     Bree.Extensions.Schedules.sync(extension, v)
+    Bree.Extensions.Feed.live(extension, v)
 
     Logger.info("extension #{extension.name} is live",
       org_id: v.org_id,

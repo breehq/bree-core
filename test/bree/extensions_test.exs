@@ -267,6 +267,79 @@ defmodule Bree.ExtensionsTest do
     end
   end
 
+  describe "the activity feed" do
+    setup ctx do
+      Phoenix.PubSub.subscribe(Bree.PubSub, Bree.Activity.topic(ctx.org.id))
+      :ok
+    end
+
+    test "follows an event from routing through its delivery, and the snapshot has it", ctx do
+      install(ctx, manifest(), fn _ -> %{"state" => %{"ok" => true}} end)
+      assert_received {:activity, %{kind: "extension.live", extension: "review-loop"}}
+
+      github(ctx, "pull_request", pull_request("opened", 7))
+      route_and_run(ctx)
+
+      assert_received {:activity,
+                       %{
+                         kind: "extension.event",
+                         type: "pull_request",
+                         action: "opened",
+                         actors: 1
+                       }}
+
+      assert_received {:activity, %{kind: "extension.queued", actor: "pr:555#7"}}
+
+      assert_received {:activity,
+                       %{
+                         kind: "extension.delivery",
+                         phase: "started",
+                         actor: "pr:555#7",
+                         event: "github pull_request.opened"
+                       }}
+
+      assert_received {:activity,
+                       %{kind: "extension.delivery", phase: "done", calls: 0, state_changed: true}}
+
+      snap = Bree.Extensions.Feed.snapshot(ctx.org.id, DateTime.add(DateTime.utc_now(), -60))
+      assert [%{name: "review-loop", status: "active", pending: []}] = snap.extensions
+      assert [%{key: "pr:555#7", status: "active", busy: false}] = snap.actors
+      assert [%{status: "done", type: "pull_request", action: "opened"}] = snap.deliveries
+    end
+
+    test "shows retries, parking and an owner unparking", ctx do
+      Application.put_env(
+        :bree,
+        Bree.Extensions.Deliveries,
+        Keyword.put(Application.get_env(:bree, Bree.Extensions.Deliveries), :max_attempts, 2)
+      )
+
+      on_exit(fn ->
+        Application.put_env(
+          :bree,
+          Bree.Extensions.Deliveries,
+          Keyword.delete(Application.get_env(:bree, Bree.Extensions.Deliveries), :max_attempts)
+        )
+      end)
+
+      install(ctx, manifest(), fn _ -> {:status, 500, "boom"} end)
+      github(ctx, "pull_request", pull_request("opened", 1))
+      Router.route(ctx.org.id)
+      a = Repo.one!(Actor)
+      for _ <- 1..2, do: Deliveries.run(ctx.org.id, a.id)
+
+      assert_received {:activity, %{kind: "extension.delivery", phase: "retry", error: error}}
+      assert error =~ "boom"
+      assert_received {:activity, %{kind: "extension.lifecycle", action: "actor_parked"}}
+      assert_received {:activity, %{kind: "extension.delivery", phase: "parked"}}
+
+      {:ok, _} = Extensions.unpark(ctx.scope, a.id, skip: true)
+
+      assert_received {:activity,
+                       %{kind: "extension.lifecycle", action: "actor_unparked", actor: "pr:555#1"}}
+    end
+  end
+
   describe "waits and timers" do
     test "a wait is met by a later event, including one that arrived while its handler ran",
          ctx do

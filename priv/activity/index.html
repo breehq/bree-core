@@ -22,6 +22,10 @@
       <div class="stat"><span class="stat-n" id="stat-awake">0</span><span class="stat-l">agents awake</span></div>
       <div class="stat"><span class="stat-n ice" id="stat-frozen">0</span><span class="stat-l">frozen in snapshots</span></div>
       <div class="stat"><span class="stat-n" id="stat-wake">–</span><span class="stat-l">last wake-up</span></div>
+      <div class="views" role="tablist">
+        <button class="view on" data-view="overview" role="tab">Overview</button>
+        <button class="view" data-view="extensions" role="tab">Extensions</button>
+      </div>
       <button class="btn" id="clear" title="Clear the stage before a demo">Clear stage</button>
       <div class="live" id="live"><span class="dot"></span><span id="live-text">connecting</span></div>
     </div>
@@ -62,6 +66,7 @@
           <li data-duty="tasks"><span class="duty-dot"></span>Starts tasks and tracks them</li>
           <li data-duty="builds"><span class="duty-dot"></span>Builds a running copy of your app</li>
           <li data-duty="policy"><span class="duty-dot"></span>Checks every push against your rules</li>
+          <li data-duty="ext"><span class="duty-dot"></span>Runs your team's extensions and journals what they do</li>
         </ul>
         <div class="gateways">
           <div class="gateway" id="gw-git"><span class="lock">🔐</span><div><b>Git gateway</b><span>adds GitHub credentials at the boundary</span></div></div>
@@ -94,11 +99,40 @@
         <div class="panel-head"><h3>Environments</h3><span class="panel-note">a running copy of your app, built once, snapshotted</span></div>
         <div class="builds" id="builds"><div class="empty">No environment builds yet.</div></div>
       </section>
+      <section class="panel">
+        <div class="panel-head"><h3>Extensions</h3><span class="panel-note">workflows your team wrote</span><button class="link" data-view="extensions">Details</button></div>
+        <div class="xsum" id="xsum"><div class="empty">No extensions yet.</div></div>
+      </section>
     </div>
   </main>
 
+  <main class="xstage" id="xstage">
+    <section class="panel">
+      <div class="panel-head"><h3>Extensions</h3><span class="panel-note">versions and approvals</span></div>
+      <div class="xlist" id="xlist"><div class="empty">No extensions yet.</div></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h3>Actors</h3><span class="panel-note">one per pull request, incident or issue; click one for its state</span></div>
+      <div class="xactors" id="xactors"><div class="empty">No actors yet.</div></div>
+    </section>
+    <section class="panel">
+      <div class="xstate" id="xstate" hidden><div class="xstate-title" id="xstate-title"></div><pre id="xstate-body"></pre></div>
+      <div class="panel-head"><h3>Deliveries</h3><span class="panel-note" id="xdeliv-note">each event an actor handled; click one for its calls</span></div>
+      <div class="xdeliv" id="xdeliv"><div class="empty">No deliveries yet.</div></div>
+    </section>
+  </main>
+
   <aside class="feed">
-    <div class="feed-head"><h3>Timeline</h3></div>
+    <div class="feed-head"><h3>Timeline</h3>
+      <div class="filters" id="filters">
+        <button class="chip on" data-cat="">All</button>
+        <button class="chip" data-cat="slack">Slack</button>
+        <button class="chip" data-cat="agents">Agents</button>
+        <button class="chip" data-cat="builds">Builds</button>
+        <button class="chip" data-cat="git">Git</button>
+        <button class="chip" data-cat="ext">Extensions</button>
+      </div>
+    </div>
     <ol class="feed-list" id="feed"></ol>
   </aside>
 

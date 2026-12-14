@@ -21,6 +21,10 @@
     doing: new Map(), // agent id -> text
     lastWake: null,
     nodeHit: null,
+    cat: "",
+    filter: "",
+    view: location.hash === "#extensions" ? "extensions" : "overview",
+    x: { exts: new Map(), actors: new Map(), deliv: new Map(), calls: new Map(), events: new Map(), focus: null, open: new Set() },
     clearedAt: Number(localStorage.getItem(clearKey) || 0),
   };
 
@@ -37,6 +41,7 @@
         return;
       }
       const { access_token, name } = await t.json();
+      S.token = access_token;
       $("org").textContent = name;
       document.title = name + " · Bree, behind the curtain";
 
@@ -97,6 +102,7 @@
     S.agents = new Map(
       (s.agents || []).map((a) => [a.id, { ...a, seenAt: a.run ? parseAt(a.run.started_at) : 0 }]),
     );
+    applyExtSnapshot(s.extensions || {});
     renderAll();
   }
 
@@ -154,8 +160,12 @@
 
   // ---------- events ----------
 
+  const catOf = (k) =>
+    /^(slack|conversation)\./.test(k) ? "slack" : k === "build" ? "builds" : /^gateway\./.test(k) ? "git" : /^extension\./.test(k) ? "ext" : "agents";
+
   function applyEvent(e) {
     hitNode(e.node);
+    S.cat = catOf(e.kind);
     const fn = HANDLERS[e.kind];
     if (fn) fn(e);
     renderAll();
@@ -398,6 +408,8 @@
   function feed(icon, html, small = "", cls = "") {
     const li = document.createElement("li");
     li.className = cls;
+    li.dataset.cat = S.cat;
+    if (S.filter && S.filter !== S.cat) li.hidden = true;
     const t = new Date();
     li.innerHTML =
       `<span class="t">${t.toLocaleTimeString([], { hour12: false })}</span><span class="i">${icon}</span>` +
@@ -445,6 +457,8 @@
     renderAgents();
     renderBuilds();
     renderStats();
+    renderExtSummary();
+    if (S.view === "extensions") renderXStage();
   }
 
   let chatKey = "";
@@ -569,6 +583,364 @@
     $("stat-wake").textContent = S.lastWake == null ? "–" : ms(S.lastWake);
   }
 
+  // ---------- extensions ----------
+
+  const X = S.x;
+  const extName = (id, fallback) => X.exts.get(id)?.name || fallback || "an extension";
+
+  function applyExtSnapshot(s) {
+    X.exts = new Map((s.extensions || []).map((e) => [e.id, { ...e, pending: e.pending || [] }]));
+    X.actors = new Map(
+      (s.actors || []).map((a) => [a.id, { ...a, at: parseAt(a.updated_at), timers: (a.timers || []).filter((t) => t.kind !== "schedule") }]),
+    );
+    X.deliv = new Map();
+    for (const d of [...(s.deliveries || [])].reverse()) {
+      const sum = d.summary || {};
+      X.deliv.set(d.id, {
+        id: d.id, extension_id: d.extension_id, actor_id: d.actor_id, actor: d.actor, kind: d.kind, name: d.name, seq: d.seq,
+        event: d.source ? `${d.source} ${d.type}${d.action ? "." + d.action : ""}` : null,
+        status: d.status === "pending" && d.started_at && d.error ? "retry" : d.status, attempt: d.attempts, error: d.error,
+        calls: sum.calls, waits: sum.waits, timers: sum.timers, done: sum.done,
+        at: parseAt(d.finished_at || d.started_at) || 0,
+        ms: d.finished_at && d.started_at ? parseAt(d.finished_at) - parseAt(d.started_at) : null,
+      });
+    }
+  }
+
+  function xactor(e) {
+    if (!e.actor_id) return null;
+    let a = X.actors.get(e.actor_id);
+    if (!a) {
+      a = { id: e.actor_id, extension_id: e.extension_id, type: e.actor_type, key: e.actor, status: "active", waits: [], timers: [] };
+      X.actors.set(e.actor_id, a);
+    }
+    a.at = Date.now();
+    return a;
+  }
+
+  function what(d) {
+    if (d.event) return d.event;
+    return (
+      {
+        timer: `timer “${d.name}”`,
+        wait_expired: `wait “${d.name}” expired`,
+        wait: `wait “${d.name}” matched`,
+        task: "a task update",
+        agent_run: "an agent's answer",
+        interaction: "a button click",
+        emit: "an event from another actor",
+        schedule: `schedule “${d.name}”`,
+      }[d.kind] || d.kind || "an event"
+    );
+  }
+
+  const KIND_FEED = {
+    timer: ["⏰", (e) => `Timer <b>${esc(e.name)}</b> fired`],
+    wait_expired: ["⌛", (e) => `Wait <b>${esc(e.name)}</b> ran out of time`],
+    wait: ["🔔", (e) => `Wait <b>${esc(e.name)}</b> matched an event`],
+    schedule: ["🗓", (e) => `Schedule <b>${esc(e.name)}</b> ticked`],
+  };
+
+  Object.assign(HANDLERS, {
+    "extension.event"(e) {
+      X.events.set(e.seq, e);
+      const t = `${e.source} ${e.type}${e.action ? "." + e.action : ""}`;
+      feed("📨", `<b>${esc(t)}</b> went to ${e.actors} extension actor${e.actors === 1 ? "" : "s"}`, `event #${e.seq}`);
+      duty("ext"); lit("zone-core");
+    },
+
+    "extension.queued"(e) {
+      const a = xactor(e);
+      if (a && a.status === "done") a.status = "active";
+      const k = KIND_FEED[e.kind];
+      if (k) feed(k[0], k[1](e), `${esc(extName(e.extension_id))} · ${esc(e.actor)}`);
+    },
+
+    "extension.delivery"(e) {
+      const a = xactor(e);
+      let d = X.deliv.get(e.delivery_id);
+      if (!d) {
+        d = { id: e.delivery_id, extension_id: e.extension_id, actor_id: e.actor_id, actor: e.actor, kind: e.kind };
+        X.deliv.set(e.delivery_id, d);
+      }
+      Object.assign(d, { attempt: e.attempt, at: Date.now() });
+      if (e.name) d.name = e.name;
+      if (e.seq != null) d.seq = e.seq;
+      if (e.event) d.event = e.event;
+      const ext = e.extension;
+      duty("ext");
+
+      if (e.phase === "started") {
+        d.status = "running"; d.startedAt = Date.now(); d.error = null;
+        if (a) a.busy = true;
+        feed("⚙️", `<b>${esc(ext)}</b> is handling ${esc(what(d))}`, `actor ${esc(e.actor)}${e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}`);
+        caption("⚙️", `${ext} is handling ${what(d)}`, "The extension's worker runs in its own sandbox. Everything it does goes through the core, which journals each effect so a retry can't repeat it.");
+        lit("zone-core");
+        return;
+      }
+      if (a) a.busy = false;
+      d.ms = e.ms;
+      if (e.phase === "done") {
+        Object.assign(d, { status: "done", calls: e.calls, waits: e.waits, timers: e.timers, done: e.done });
+        if (a && e.done) a.status = "done";
+        const bits = [`${e.calls || 0} call${e.calls === 1 ? "" : "s"}`];
+        if (e.waits?.length) bits.push("waiting for " + e.waits.join(", "));
+        if (e.timers?.length) bits.push("timer " + e.timers.join(", "));
+        if (e.done) bits.push("actor finished");
+        feed("✅", `<b>${esc(ext)}</b> handled it in <b>${ms(e.ms)}</b>`, esc(bits.join(" · ")));
+      } else if (e.phase === "retry") {
+        Object.assign(d, { status: "retry", error: e.error });
+        const at = parseAt(e.next_at);
+        feed("🔁", `<b>${esc(ext)}</b> failed; it tries again in ${ago(Date.now() - (at - Date.now()))}`, esc(trim(e.error, 160)));
+      } else if (e.phase === "parked") {
+        Object.assign(d, { status: "parked", error: e.error });
+        const seen = a && Date.now() - (a.parkedAt || 0) < 3000;
+        if (a) { a.status = "parked"; a.parked_reason = e.error; a.parkedAt = Date.now(); }
+        if (!seen) feed("🅿️", `<b>${esc(ext)}</b> parked actor <code>${esc(e.actor)}</code>`, esc(trim(e.error, 160)));
+        caption("🅿️", `${ext} stopped on ${e.actor}`, "After its retries, the actor parks. Later events queue behind it until an owner retries or skips the event. Bree never skips one silently.");
+      } else if (e.phase === "stale") {
+        d.status = "stale";
+        feed("⌛", `<b>${esc(ext)}</b> answered after its lease moved on`, "the answer was discarded");
+      }
+    },
+
+    "extension.call"(e) {
+      if (e.delivery_id) {
+        const list = X.calls.get(e.delivery_id) || [];
+        list.push({ action: e.action, detail: e.detail, ok: e.ok, code: e.code, at: Date.now() });
+        X.calls.set(e.delivery_id, list.slice(-50));
+      }
+      duty("ext");
+      feed(e.ok ? "↗️" : "⛔", `<b>${esc(e.extension)}</b> ${e.ok ? "called" : "was refused"} <code>${esc(e.action)}</code>`,
+        esc([e.detail, e.ok ? "" : e.code].filter(Boolean).join(" · ")));
+    },
+
+    "extension.lifecycle"(e) {
+      const x = e.extension_id && X.exts.get(e.extension_id);
+      const by = e.by ? ` by ${esc(e.by)}` : "";
+      const name = esc(e.extension || "");
+      switch (e.action) {
+        case "registered":
+          if (x && e.status === "pending" && !x.pending.some((p) => p.id === e.version_id)) x.pending.push({ id: e.version_id, digest: e.digest });
+          if (!x && e.extension_id) X.exts.set(e.extension_id, { id: e.extension_id, name: e.extension, status: "active", pending: e.status === "pending" ? [{ id: e.version_id, digest: e.digest }] : [] });
+          feed("📦", `New version of <b>${name}</b>: <code>${esc(e.digest)}</code>`, e.status === "pending" ? "waiting for an owner's approval" : "");
+          if (e.status === "pending") caption("📦", `${e.extension} has a version waiting for approval`, "It's new or asks for more than the live version, so an owner approves exactly what's new before it runs.");
+          break;
+        case "approved":
+          feed("👍", `<b>${name}</b> <code>${esc(e.digest)}</code> approved${by}`);
+          break;
+        case "declined":
+          if (x) x.pending = x.pending.filter((p) => p.id !== e.version_id);
+          feed("👎", `<b>${name}</b> <code>${esc(e.digest)}</code> declined${by}`);
+          break;
+        case "merged_live":
+          feed("🚀", `<b>${name}</b> <code>${esc(e.digest)}</code> upgraded on its own`, "it asks for nothing new, and a member pushed it");
+          break;
+        case "deployed":
+          feed("🏗", "The extensions repository was deployed", "each changed extension gets a new version");
+          break;
+        case "paused":
+          if (x) { x.status = "paused"; x.paused_reason = e.reason; }
+          feed("⏸", `<b>${name}</b> paused${by}`, esc(e.reason || ""));
+          break;
+        case "resumed":
+          if (x) { x.status = "active"; x.paused_reason = null; }
+          feed("▶️", `<b>${name}</b> resumed${by}`);
+          break;
+        case "actor_parked": {
+          const a = xactor(e);
+          if (a && Date.now() - (a.parkedAt || 0) > 3000) {
+            a.status = "parked"; a.parked_reason = e.reason; a.parkedAt = Date.now();
+            feed("🅿️", `<b>${name}</b> parked actor <code>${esc(e.actor)}</code>`, esc(trim(e.reason, 160)));
+          }
+          break;
+        }
+        case "actor_unparked": {
+          const a = xactor(e);
+          if (a) { a.status = "active"; a.parked_reason = null; }
+          feed("🔓", `<b>${name}</b> actor <code>${esc(e.actor)}</code> unparked${by}`);
+          break;
+        }
+        case "hosting_configured":
+          feed("🏠", `Extensions now deploy from the organization's repository${by}`);
+          break;
+        case "hosting_disabled":
+          feed("🏠", `Extensions stopped deploying from the repository${by}`);
+          break;
+        case "worker_failed":
+          feed("❌", `A worker for <b>${name}</b> failed to start`, esc(e.reason || ""));
+          break;
+      }
+      duty("ext");
+    },
+
+    "extension.live"(e) {
+      let x = X.exts.get(e.extension_id);
+      if (!x) { x = { id: e.extension_id, name: e.extension, pending: [] }; X.exts.set(e.extension_id, x); }
+      Object.assign(x, { status: "active", paused_reason: null, digest: e.digest, origin: e.origin });
+      x.pending = x.pending.filter((p) => p.id !== e.version_id);
+      feed("🟢", `<b>${esc(e.extension)}</b> <code>${esc(e.digest)}</code> is live`);
+      caption("🟢", `${e.extension} ${e.digest} is live`, "Each actor moves to the new version at its next delivery.");
+    },
+
+    "extension.activity"(e) {
+      feed("📣", `<b>${esc(e.extension)}</b>: ${esc(trim(e.text, 200))}`, `actor ${esc(e.actor)}`);
+    },
+
+    "extension.agent_run"(e) {
+      feed("🤖", `<b>${esc(e.extension)}</b> asked an agent for a judgment: <b>${esc(e.name)}</b>`, `actor ${esc(e.actor)}`);
+      caption("🤖", `${e.extension} asked a short-lived agent: ${e.name}`, "It runs in its own sandbox with only the tools the extension chose, and answers in a fixed shape.");
+    },
+  });
+
+  const xvisible = (t) => !S.clearedAt || (t || 0) > S.clearedAt;
+
+  function actorState(a) {
+    if (a.status === "parked") return ["parked", "parked"];
+    if (a.status === "done") return ["done", "finished"];
+    if (a.busy) return ["running", "handling"];
+    if (a.waits?.length || a.timers?.length) return ["suspended", "waiting"];
+    return ["unknown", "idle"];
+  }
+
+  const until = (t) => {
+    const d = parseAt(t) - Date.now();
+    if (!t || isNaN(d)) return "";
+    return d <= 0 ? "due" : "in " + ago(Date.now() - d);
+  };
+
+  function renderExtSummary() {
+    const exts = [...X.exts.values()];
+    if (!exts.length) { $("xsum").innerHTML = `<div class="empty">No extensions yet.</div>`; return; }
+    const actors = [...X.actors.values()];
+    const recent = [...X.deliv.values()].filter((d) => xvisible(d.at)).sort((a, b) => b.at - a.at).slice(0, 4);
+    $("xsum").innerHTML =
+      exts.map((x) => {
+        const mine = actors.filter((a) => a.extension_id === x.id);
+        const n = (s) => mine.filter((a) => actorState(a)[1] === s).length;
+        const st = x.status === "paused" ? `<span class="pill parked">paused</span>` : x.pending?.length ? `<span class="pill resuming">needs approval</span>` : `<span class="pill running">live</span>`;
+        return `<div class="xrow"><span class="xname">${esc(x.name)}</span>${st}<span class="xcounts">${n("handling")} handling · ${n("waiting")} waiting${n("parked") ? ` · <b class="bad">${n("parked")} parked</b>` : ""}</span></div>`;
+      }).join("") +
+      (recent.length ? `<div class="xrecent">${recent.map((d) => `<div>${statusDot(d.status)} ${esc(trim(what(d), 30))} <span class="dim">· ${esc(trim(d.actor || extName(d.extension_id), 22))}${d.ms != null ? " · " + ms(d.ms) : ""}</span></div>`).join("")}</div>` : "");
+  }
+
+  const statusDot = (s) => `<span class="sd ${esc(s)}"></span>`;
+
+  function renderXStage() {
+    const exts = [...X.exts.values()];
+    $("xlist").innerHTML = exts.length
+      ? exts.map((x) => {
+          const st = x.status === "paused" ? `<span class="pill parked">paused</span>` : `<span class="pill running">live</span>`;
+          const pend = (x.pending || []).map((p) => `<div class="xpend">Waiting for approval: <code>${esc(p.digest)}</code></div>`).join("");
+          return `<div class="xcard"><div class="a-top"><span class="xname">${esc(x.name)}</span>${st}</div>
+            <div class="a-meta"><span>live <code>${esc(x.digest || "none")}</code>${x.origin ? ` · ${esc(x.origin === "build" ? "hosted" : "by URL")}` : ""}</span></div>
+            ${x.paused_reason ? `<div class="xerr">${esc(x.paused_reason)}</div>` : ""}${pend}</div>`;
+        }).join("")
+      : `<div class="empty">No extensions yet.</div>`;
+
+    const rank = (a) => ({ parked: 4, handling: 3, waiting: 2, idle: 1, finished: 0 })[actorState(a)[1]];
+    const actors = [...X.actors.values()].filter((a) => xvisible(a.at) || ["parked", "handling"].includes(actorState(a)[1]))
+      .sort((a, b) => rank(b) - rank(a) || (b.at || 0) - (a.at || 0)).slice(0, 40);
+    $("xactors").innerHTML = actors.length
+      ? actors.map((a) => {
+          const [cls, word] = actorState(a);
+          const last = [...X.deliv.values()].filter((d) => d.actor_id === a.id).sort((x, y) => y.at - x.at)[0];
+          const waits = (a.waits || []).map((w) => `<span class="tag">wait ${esc(w.name)}${w.deadline_at ? ` · ${until(w.deadline_at)}` : ""}</span>`);
+          const timers = (a.timers || []).map((t) => `<span class="tag">timer ${esc(t.name)} · ${until(t.fire_at)}</span>`);
+          return `<div class="xcard actor ${X.focus === a.id ? "focus" : ""}" data-actor="${esc(a.id)}">
+            <div class="a-top"><span class="a-role">${esc(extName(a.extension_id))} · ${esc(a.type || "")}</span><span class="pill ${cls}">${word}</span></div>
+            <div class="a-name"><code>${esc(a.key)}</code></div>
+            ${waits.length || timers.length ? `<div class="tags">${waits.join("")}${timers.join("")}</div>` : ""}
+            ${a.parked_reason ? `<div class="xerr">${esc(trim(a.parked_reason, 200))}</div>` : ""}
+            ${last ? `<div class="a-doing">${statusDot(last.status)} last: ${esc(trim(what(last), 40))} · ${ago(last.at)} ago</div>` : ""}
+          </div>`;
+        }).join("")
+      : `<div class="empty">No actors yet.</div>`;
+
+    const focus = X.focus && X.actors.get(X.focus);
+    const det = focus && X.detail?.id === focus.id ? X.detail : null;
+    $("xstate").hidden = !focus;
+    if (focus) {
+      const json = det ? JSON.stringify(det.state ?? null, null, 2) : "loading…";
+      if ($("xstate-body").textContent !== json) $("xstate-body").textContent = json;
+      $("xstate-title").innerHTML = `State of <code>${esc(focus.key)}</code>${det?.status ? ` · ${esc(det.status)}` : ""}`;
+    }
+    $("xdeliv-note").innerHTML = focus
+      ? `for <code>${esc(focus.key)}</code> · <button class="link" id="xunfocus">show all</button>`
+      : "each event an actor handled; click one for its calls";
+    const list = [...X.deliv.values()].filter((d) => (!X.focus || d.actor_id === X.focus) && xvisible(d.at))
+      .sort((a, b) => b.at - a.at).slice(0, 60);
+    $("xdeliv").innerHTML = list.length
+      ? list.map((d) => {
+          const open = X.open.has(d.id);
+          const calls = X.calls.get(d.id) || [];
+          const run = d.status === "running" ? ms(Date.now() - (d.startedAt || d.at)) : d.ms != null ? ms(d.ms) : "";
+          const detail = open
+            ? `<div class="xdetail">${calls.length ? calls.map((c) => `<div>${c.ok ? "↗" : "⛔"} <code>${esc(c.action)}</code> ${esc(c.detail || "")}${c.ok ? "" : ` <b class="bad">${esc(c.code)}</b>`}</div>`).join("") : `<div class="dim">${d.calls ? `${d.calls} calls, made before this page opened` : "no calls"}</div>`}
+                ${d.waits?.length ? `<div>waits: ${esc(d.waits.join(", "))}</div>` : ""}${d.timers?.length ? `<div>timers: ${esc(d.timers.join(", "))}</div>` : ""}
+                ${d.done ? `<div>the actor finished</div>` : ""}${d.error ? `<div class="xerr">${esc(trim(d.error, 400))}</div>` : ""}</div>`
+            : "";
+          return `<div class="xd ${open ? "open" : ""}" data-deliv="${esc(d.id)}">
+            <div class="xd-row">${statusDot(d.status)}<span class="xd-t">${new Date(d.at).toLocaleTimeString([], { hour12: false })}</span>
+            <span class="xd-what"><b>${esc(extName(d.extension_id))}</b> · ${esc(what(d))}<small>${esc(d.actor || "")}${d.attempt > 1 ? ` · attempt ${d.attempt}` : ""}</small></span>
+            <span class="xd-ms">${run}</span><span class="xd-calls">${calls.length || d.calls || 0} calls</span></div>${detail}</div>`;
+        }).join("")
+      : `<div class="empty">No deliveries yet.</div>`;
+  }
+
+  async function loadActor(id) {
+    try {
+      const r = await fetch("/api/v0/extension-actors/" + encodeURIComponent(id), {
+        headers: { authorization: "Bearer " + S.token, "bree-org": org, accept: "application/json" },
+      });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const { actor, deliveries } = await r.json();
+      X.detail = { id, state: actor.state, status: actor.status };
+      for (const d of deliveries || []) {
+        if (!X.calls.has(d.id) && d.calls?.length)
+          X.calls.set(d.id, d.calls.map((c) => ({ action: c.action, ok: c.status === "done", detail: c.request?.path || c.request?.url?.split("?")[0] || c.request?.title || c.request?.name || "" })));
+      }
+    } catch (e) {
+      X.detail = { id, state: "couldn't load the actor: " + e.message };
+    }
+    renderXStage();
+  }
+
+  function setView(v) {
+    S.view = v;
+    document.body.classList.toggle("view-ext", v === "extensions");
+    document.querySelectorAll(".view").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
+    history.replaceState(null, "", v === "extensions" ? "#extensions" : location.pathname + location.search);
+    renderAll();
+  }
+
+  document.addEventListener("click", (ev) => {
+    const view = ev.target.closest("[data-view]");
+    if (view) return setView(view.dataset.view);
+    const chip = ev.target.closest(".chip");
+    if (chip) {
+      S.filter = chip.dataset.cat;
+      document.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c === chip));
+      for (const li of $("feed").children) li.hidden = !!S.filter && li.dataset.cat !== S.filter;
+      return;
+    }
+    if (ev.target.id === "xunfocus") { X.focus = null; return renderXStage(); }
+    const card = ev.target.closest("[data-actor]");
+    if (card) {
+      X.focus = X.focus === card.dataset.actor ? null : card.dataset.actor;
+      if (X.focus) loadActor(X.focus);
+      return renderXStage();
+    }
+    const row = ev.target.closest("[data-deliv]");
+    if (row) {
+      const id = row.dataset.deliv;
+      X.open.has(id) ? X.open.delete(id) : X.open.add(id);
+      renderXStage();
+    }
+  });
+
+  setView(S.view);
+
   // ---------- controls ----------
 
   $("clear").addEventListener("click", () => {
@@ -586,6 +958,7 @@
     renderFloor();
     renderAgents();
     renderNodes();
+    if (S.view === "extensions") renderXStage();
   }, 1000);
 
   if (!org) {
