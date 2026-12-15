@@ -101,13 +101,13 @@ defmodule Bree.Fixtures do
     end)
   end
 
-  @doc "Links `user`'s GitHub account `login`; its token is `ghu_<login>`."
-  def link_github!(user, login) do
+  @doc "Links `user`'s GitHub account `login` (account id `subject`, else the login); its token is `ghu_<login>`."
+  def link_github!(user, login, subject \\ nil) do
     {:ok, _} =
       Bree.Git.link(
         user.id,
         Bree.GitProviders.GitHub,
-        %{provider: "github", subject: login, login: login, name: nil, emails: []},
+        %{provider: "github", subject: subject || login, login: login, name: nil, emails: []},
         %{access: "ghu_" <> login, access_expires_at: nil, refresh: nil, refresh_expires_at: nil}
       )
 

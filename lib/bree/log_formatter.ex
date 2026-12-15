@@ -11,7 +11,8 @@ defmodule Bree.LogFormatter do
            tree template warm_tag image trace_id git_app provider event delivery
            team_id channel thread_ts slack_message slack_post message_id conversation_id
            job worker queue attempt claim epoch instance wait_reason waited_ms agent_kind
-           error_code repository pull_request expired_reason)a
+           error_code repository pull_request expired_reason github_thread github_mention github_post
+           number)a
 
   def format(%{level: level, msg: msg, meta: meta} = event, _config) do
     line(level, msg, meta)

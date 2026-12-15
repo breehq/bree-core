@@ -6,7 +6,12 @@ defmodule Bree.GitWebhooks do
   installation no organization connected is ignored before anything is written:
   anyone can install a public app. A push to a branch of a connected repository
   builds the environments it changed; a pull request closed, merged or
-  reopened moves its tasks' expiry (ADR 0032).
+  reopened moves its tasks' expiry (ADR 0032); a mention of Bree in an issue
+  or pull request is recorded for its thread (ADR 0036).
+
+  An installation uninstalled or suspended, or a repository taken out of it,
+  changes the connection's or the repository's status. A connection that
+  isn't active takes nothing else from its deliveries.
   """
   require Logger
   import Ecto.Query
@@ -40,8 +45,7 @@ defmodule Bree.GitWebhooks do
           from c in Connection,
             where:
               c.provider == ^provider.id() and c.host == ^provider.host() and
-                c.external_id == ^external_id,
-            select: c.id
+                c.external_id == ^external_id
         )
       end)
     else
@@ -70,10 +74,16 @@ defmodule Bree.GitWebhooks do
             )
 
           if count == 1 do
-            enqueue(provider, connection, id, event, payload)
+            Bree.Git.access_changed(connection, provider.access_changed(event, payload), id)
 
-            if provider.id() == "github",
-              do: Bree.Events.GitHub.record(connection, id, event, payload)
+            if connection.status == "active" do
+              enqueue(provider, connection.id, id, event, payload)
+
+              if provider.id() == "github" do
+                Bree.Events.GitHub.record(connection.id, id, event, payload)
+                Bree.GitHub.Threads.record(connection, id, event, payload)
+              end
+            end
           end
 
           {:ok, count == 1}
@@ -111,7 +121,7 @@ defmodule Bree.GitWebhooks do
       from r in Repository,
         where:
           r.provider == ^provider.id() and r.external_id == ^external_id and
-            r.connection_id == ^connection
+            r.connection_id == ^connection and r.status == "active"
     )
   end
 

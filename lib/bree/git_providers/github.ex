@@ -245,6 +245,25 @@ defmodule Bree.GitProviders.GitHub do
 
   def pull_request_changed(_event, _payload), do: :ignore
 
+  @impl true
+  def access_changed("installation", %{"action" => action}) do
+    case action do
+      "deleted" -> {:connection, "removed"}
+      "suspend" -> {:connection, "suspended"}
+      "unsuspend" -> {:connection, "active"}
+      _ -> :ignore
+    end
+  end
+
+  def access_changed("installation_repositories", %{
+        "action" => "removed",
+        "repositories_removed" => removed
+      })
+      when is_list(removed),
+      do: {:repositories_removed, for(%{"id" => id} <- removed, do: to_string(id))}
+
+  def access_changed(_event, _payload), do: :ignore
+
   defp secret do
     case App.webhook_secret() do
       {:ok, secret} -> {:ok, secret}

@@ -15,6 +15,7 @@ defmodule Bree.ClusterTest do
   @moduletag timeout: 120_000
   @moduletag :capture_log
   @slug "cluster-test"
+  @delivery "c1a5e7e2-0000-4000-8000-000000000036"
 
   setup :set_mox_global
 
@@ -92,9 +93,27 @@ defmodule Bree.ClusterTest do
       |> Postgrex.start_link()
 
     Postgrex.query!(conn, "SELECT set_config('bree.system', 'on', false)", [])
+
+    Postgrex.query!(
+      conn,
+      "DELETE FROM oban_jobs WHERE args->>'org_id' IN (SELECT id::text FROM organizations WHERE slug = $1)",
+      [@slug]
+    )
+
     Postgrex.query!(conn, "DELETE FROM organizations WHERE slug = $1", [@slug])
+    Postgrex.query!(conn, "DELETE FROM git_apps WHERE slug = 'bree-test'", [])
+
+    Postgrex.query!(conn, "DELETE FROM git_webhook_deliveries WHERE delivery_id = $1", [@delivery])
+
+    Postgrex.query!(conn, "DELETE FROM instance_secrets WHERE name LIKE 'git.github.%'", [])
     Postgrex.query!(conn, "DELETE FROM slack_apps WHERE app_id = 'A-CLUSTER'", [])
     Postgrex.query!(conn, "DELETE FROM instance_secrets WHERE name LIKE 'slack.%'", [])
+
+    Postgrex.query!(
+      conn,
+      "DELETE FROM audit_events WHERE org_id IS NULL AND user_id IN (SELECT user_id FROM user_emails WHERE email LIKE $1)",
+      ["%@#{@slug}.test"]
+    )
 
     Postgrex.query!(
       conn,
@@ -299,6 +318,110 @@ defmodule Bree.ClusterTest do
 
     assert streamed =~ ~r/^Thinking\.\n\nsteered: From Grace/
     wait_until(fn -> not Agents.busy?(front.id) end)
+  end
+
+  test "one node at a time takes in a GitHub thread's mentions, and its reply is posted once",
+       ctx do
+    url = Bree.TestGitHub.serve()
+    github = [api_url: url, redeliver_after_ms: nil]
+    previous = Application.get_env(:bree, Bree.GitProviders.GitHub)
+    Application.put_env(:bree, Bree.GitProviders.GitHub, github)
+    on_exit(fn -> Application.put_env(:bree, Bree.GitProviders.GitHub, previous) end)
+
+    start_supervised!({Bree.TestGitHub, self()})
+    Bree.TestGitHub.writers(["grace"])
+    Bree.TestGitHub.issue(12, title: "Login is broken")
+
+    {user, owner} = Bree.Fixtures.member!(ctx.org, "grace", "owner")
+    repo = Bree.Fixtures.github!(ctx.org, owner)
+    Bree.Fixtures.link_github!(user, "grace", "1001")
+    ctx = cluster(ctx, [{Bree.GitProviders.GitHub, github}], app: true)
+
+    grace = Bree.TestGitHub.user("grace", 1001)
+
+    :accepted =
+      Bree.GitWebhooks.receive(
+        Bree.GitProviders.GitHub,
+        %{id: @delivery, event: "issue_comment"},
+        Jason.encode!(%{
+          "action" => "created",
+          "installation" => %{"id" => 7},
+          "repository" => %{"id" => 555},
+          "sender" => grace,
+          "issue" => %{"number" => 12},
+          "comment" => %{
+            "id" => 1,
+            "body" => "@bree-test what's wrong?",
+            "user" => grace,
+            "created_at" => DateTime.to_iso8601(DateTime.utc_now())
+          }
+        })
+      )
+
+    job = %Oban.Job{
+      args: %{"org_id" => ctx.org.id, "repository_id" => repo.id, "number" => 12}
+    }
+
+    # While the peer holds the thread, a job here waits.
+    {:ok, holder} =
+      :peer.call(ctx.peer, Bree.TestGitHub, :hold, [ctx.org.id, repo.id, 12], 60_000)
+
+    assert Claims.owner_node("github_thread", "#{repo.id}/12") == ctx.node
+    assert {:snooze, _} = Bree.Jobs.GitHubMentions.perform(job)
+    assert %{status: "received", attempts: 0} = Repo.one!(Bree.GitHub.Mention)
+
+    send(holder, :release)
+    wait_until(fn -> Claims.owner_node("github_thread", "#{repo.id}/12") == nil end)
+
+    # The peer takes it in; the same job here finds nothing left to do.
+    assert :ok = :peer.call(ctx.peer, Bree.Jobs.GitHubMentions, :perform, [job], 30_000)
+    assert :ok = Bree.Jobs.GitHubMentions.perform(job)
+    assert %{status: "routed"} = Repo.one!(Bree.GitHub.Mention)
+    thread = Repo.one!(Bree.GitHub.Thread)
+    front = Bree.GitHub.Threads.front_agent(thread)
+
+    # Whichever node runs the reply's job, it's posted once.
+    wait_until(fn -> Repo.one(from p in Bree.GitHub.Post, where: p.kind == "reply") != nil end)
+
+    post_job =
+      Bree.Jobs.GitHubPost.for(ctx.org.id, "reply", Repo.one!(Bree.GitHub.Post).subject_id)
+
+    args = Jason.decode!(Jason.encode!(post_job.changes.args))
+
+    task =
+      Task.async(fn ->
+        Bree.Jobs.GitHubPost.perform(%Oban.Job{args: args, attempt: 1, max_attempts: 5})
+      end)
+
+    remote =
+      :peer.call(
+        ctx.peer,
+        Bree.Jobs.GitHubPost,
+        :perform,
+        [%Oban.Job{args: args, attempt: 1, max_attempts: 5}],
+        30_000
+      )
+
+    results = [Task.await(task), remote]
+    assert Enum.all?(results, &(&1 == :ok or match?({:snooze, _}, &1)))
+    wait_until(fn -> match?(%{status: "posted"}, Repo.one(Bree.GitHub.Post)) end)
+
+    replies =
+      for {:github, "POST", "/repositories/555/issues/12/comments", %{"body" => b}} <-
+            drain_github(),
+          do: b
+
+    assert [reply] = replies
+    assert reply =~ "echo: From Grace"
+    wait_until(fn -> not Agents.busy?(front.id) end)
+  end
+
+  defp drain_github(acc \\ []) do
+    receive do
+      {:github, _, _, _} = call -> drain_github([call | acc])
+    after
+      200 -> Enum.reverse(acc)
+    end
   end
 
   test "an eviction is the agent's: handed the agent mid-wait, a node suspends it when the wait is over, not its own",

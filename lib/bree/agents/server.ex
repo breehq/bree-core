@@ -780,7 +780,7 @@ defmodule Bree.Agents.Server do
 
   defp message_failed(message, agent) do
     Bree.Tasks.message_failed(agent, message)
-    Bree.Slack.Threads.message_failed(agent, message)
+    Bree.Surfaces.message_failed(agent, message)
   end
 
   # Commits are by the person the agent acts for, at the task's repository's provider; without one, git refuses to commit.
@@ -981,7 +981,7 @@ defmodule Bree.Agents.Server do
     Logger.info("run #{status} (#{stop_reason || error})", run_id: run.id)
     Bree.Tasks.run_ended(state.agent, run)
     Bree.Extensions.AgentRuns.run_ended(state.agent, run)
-    Bree.Slack.Threads.run_ended(state.agent, run)
+    Bree.Surfaces.run_ended(state.agent, run)
     {%{state | run: nil, restarted: false}, run}
   end
 
@@ -1276,7 +1276,7 @@ defmodule Bree.Agents.Server do
         run = Agents.end_run!(state.run, status: "failed", error: lost)
         Bree.Tasks.run_ended(agent, run)
         Bree.Extensions.AgentRuns.run_ended(agent, run)
-        Bree.Slack.Threads.run_ended(agent, run)
+        Bree.Surfaces.run_ended(agent, run)
         %{state | run: nil, restarted: false}
       else
         state

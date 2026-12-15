@@ -165,7 +165,7 @@
   // ---------- events ----------
 
   const catOf = (k) =>
-    /^(slack|conversation)\./.test(k) ? "slack" : k === "build" ? "builds" : /^gateway\./.test(k) ? "git" : /^extension\./.test(k) ? "ext" : /^network\./.test(k) ? "network" : "agents";
+    /^(slack|github|conversation)\./.test(k) ? "slack" : k === "build" ? "builds" : /^gateway\./.test(k) ? "git" : /^extension\./.test(k) ? "ext" : /^network\./.test(k) ? "network" : "agents";
 
   function applyEvent(e) {
     hitNode(e.node);
@@ -182,6 +182,22 @@
       feed("💬", `<b>${esc(e.from)}</b> wrote to Bree in Slack`, `“${esc(trim(e.text, 140))}”`);
       caption("💬", `${e.from} asked Bree something in Slack`, "Slack sends it to Bree's core, which checks who it's from and hands it to this conversation's agent.");
       lit("zone-slack"); pulse("wire-1"); duty("route"); lit("zone-core");
+    },
+
+    "github.message"(e) {
+      S.chat.push({ who: e.from + " · on GitHub", text: e.text, kind: "human", at: Date.now() });
+      if (e.conversation_id) S.convs.set(e.conversation_id, { id: e.conversation_id, title: e.conversation });
+      feed("💬", `<b>${esc(e.from)}</b> mentioned Bree on ${esc(e.repository)}#${esc(String(e.number))}`, `“${esc(trim(e.text, 140))}”`);
+      caption("💬", `${e.from} asked Bree something on GitHub`, "GitHub sends the mention to Bree's core, which checks the author can write to the repository and is a member, then hands it to this conversation's agent.");
+      lit("zone-slack"); pulse("wire-1"); duty("route"); lit("zone-core");
+    },
+
+    "github.reply"(e) {
+      S.chat.push({ who: "Bree", text: "Replied on GitHub", kind: "bree", at: Date.now() });
+      S.doing.delete(e.agent_id);
+      feed("✉️", `Bree posted its reply on ${esc(e.repository)}#${esc(String(e.number))}`);
+      caption("✉️", "Bree's reply is on GitHub", "The core posts what the agent wrote as Bree's app, then the agent's sandbox can freeze until the next message.");
+      pulse("wire-1", true); lit("zone-slack");
     },
 
     "conversation.message"(e) {

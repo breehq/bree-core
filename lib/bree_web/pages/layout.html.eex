@@ -25,7 +25,13 @@
   .brand span { color: var(--accent); }
   main { flex: 1; display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px 40px; }
   .card { width: 100%; max-width: 440px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 28px; }
+  .card.wide { max-width: 720px; }
   h1 { font-size: 20px; margin: 0 0 8px; font-weight: 620; }
+  h2 { font-size: 15px; margin: 24px 0 10px; font-weight: 600; }
+  a { color: var(--accent); }
+  .item { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 0 0 10px; }
+  .item p { margin: 4px 0 0; }
+  .item .row { margin-top: 10px; }
   p { margin: 0 0 14px; color: var(--muted); }
   p.lead { color: var(--text); }
   .code { font: 600 26px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em; background: var(--code); border-radius: 8px; padding: 14px; text-align: center; margin: 8px 0 18px; }
@@ -39,6 +45,9 @@
   button, a.button { display: inline-block; text-align: center; text-decoration: none; font: inherit; font-weight: 560; border-radius: 8px; padding: 10px 14px; cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--text); width: 100%; }
   button.primary, a.button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   button.danger { color: var(--danger); }
+  .actions { display: flex; gap: 8px; margin-top: 10px; }
+  button.small { width: auto; padding: 5px 12px; font-size: 13px; font-weight: 500; }
+  .item.closed { opacity: 0.7; }
   .stack > * + * { margin-top: 10px; }
   .note { font-size: 13px; border-left: 3px solid var(--accent); padding: 8px 12px; background: var(--code); border-radius: 0 8px 8px 0; color: var(--text); margin: 0 0 18px; }
   .error { border-left-color: var(--danger); }
@@ -54,7 +63,7 @@
   <div class="brand">bree<span>.</span></div>
   <button id="theme" type="button" aria-label="Switch between light and dark">Light</button>
 </header>
-<main><div class="card"><%= @inner %></div></main>
+<main><div class="card<%= if @wide do %> wide<% end %>"><%= @inner %></div></main>
 <script nonce="<%= @nonce %>">
   (function () {
     var b = document.getElementById("theme"), d = document.documentElement;

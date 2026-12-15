@@ -128,6 +128,7 @@ defmodule Bree.TestCluster do
     children = [
       Bree.Repo.Postgres,
       {Phoenix.PubSub, name: Bree.PubSub},
+      {Registry, keys: :unique, name: Bree.GitHub.Locks},
       %{
         id: :owning,
         type: :supervisor,

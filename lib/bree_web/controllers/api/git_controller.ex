@@ -94,6 +94,11 @@ defmodule BreeWeb.Api.GitController do
   defp describe(:not_found),
     do: {404, "not_found", "no such repository, or the connection can't see it"}
 
+  defp describe(:suspended),
+    do:
+      {409, "suspended",
+       "Bree's app installation on that account is suspended; an owner of the account can unsuspend it"}
+
   defp describe(:not_connected), do: {409, "not_connected", "the repository's connection is gone"}
   defp describe(%{message: message}), do: {502, "builder", message}
   defp describe(message) when is_binary(message), do: {502, "provider", message}

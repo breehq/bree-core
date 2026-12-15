@@ -442,6 +442,35 @@ defmodule Bree.GitProviders.GitHub.App do
     end
   end
 
+  @doc """
+  A request with a user or installation token: `{:ok, body, headers}` for
+  any 2xx, `{:error, :not_found}` for 404, else `{:error, message}`.
+  """
+  def api(method, token, path, body \\ nil) do
+    req()
+    |> Req.request(
+      [
+        method: method,
+        url: api_url() <> path,
+        headers: [authorization: "Bearer " <> token, accept: "application/vnd.github+json"]
+      ] ++ if(body, do: [json: body], else: [])
+    )
+    |> case do
+      {:ok, %{status: s, body: body, headers: headers}} when s in 200..299 ->
+        {:ok, body, headers}
+
+      {:ok, %{status: 404}} ->
+        {:error, :not_found}
+
+      {:ok, %{status: s, body: body}} ->
+        {:error,
+         "GitHub answered #{s} for #{method |> to_string() |> String.upcase()} #{path}: #{message(body)}#{errors(body)}"}
+
+      {:error, e} ->
+        {:error, "couldn't reach GitHub: #{Exception.message(e)}"}
+    end
+  end
+
   defp errors(%{"errors" => [_ | _] = errors}),
     do: " (" <> Enum.map_join(errors, "; ", &(&1["message"] || inspect(&1))) <> ")"
 

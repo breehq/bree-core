@@ -34,6 +34,7 @@ defmodule Bree.Application do
         {Phoenix.PubSub, name: Bree.PubSub},
         Bree.Substrate,
         {Registry, keys: :unique, name: Bree.Activity.Registry},
+        {Registry, keys: :unique, name: Bree.GitHub.Locks},
         {DynamicSupervisor, name: Bree.Activity.Watchers, strategy: :one_for_one},
         Bree.SandboxAuth,
         Bree.Extensions.TokenCache,
