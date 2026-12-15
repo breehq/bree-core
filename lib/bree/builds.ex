@@ -33,6 +33,7 @@ defmodule Bree.Builds do
         opts
       ) do
     with {:ok, repo} <- Bree.Git.get_repository(org.id, path),
+         :ok <- Bree.Git.check_active(repo),
          {:ok, fetched} <- Bree.Git.fetch(repo, ref),
          {:ok, name} <- pick_environment(fetched.environments, environment),
          true <- name != nil || {:error, :no_environments} do
@@ -561,6 +562,7 @@ defmodule Bree.Builds do
             if report?(build), do: Jobs.enqueue(BuildReport.for(build))
             if follow?(build), do: Jobs.enqueue(FollowBranch.for(build))
             Bree.Extensions.Hosting.build_finished(build)
+            waiting_tasks(build)
             {:ok, {:ok, build}}
           else
             :stopped -> {:ok, :stopped}
@@ -569,6 +571,17 @@ defmodule Bree.Builds do
 
       result
     end)
+  end
+
+  # Tasks whose workspace starts from the build stop waiting for it.
+  defp waiting_tasks(%Build{id: id, org_id: org_id}) do
+    for task_id <-
+          Repo.all(
+            from t in Bree.Tasks.Task,
+              where: t.org_id == ^org_id and t.build_id == ^id and t.status == "working",
+              select: t.id
+          ),
+        do: Bree.Surfaces.task_waiting_changed(task_id)
   end
 
   # A task's agent hears how a build it asked for ended; not one an owner approved.

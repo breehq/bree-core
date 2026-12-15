@@ -3,6 +3,10 @@ defmodule Bree.Git do
   Organizations' git: people's linked provider accounts, connections and
   repositories (ADR 0017). Provider specifics are behind `Bree.GitProvider`;
   which provider a repository is at comes from the repository, never a default.
+
+  A connection the provider suspended or removed, and a repository taken out
+  of one, stay listed with their status, and nothing starts on them
+  (ADR 0036): `check_active/1` says why, and what fixes it.
   """
   import Ecto.Query
   require Logger
@@ -128,11 +132,13 @@ defmodule Bree.Git do
                 external_id: found.external_id,
                 path: found.path,
                 default_branch: found.default_branch,
+                status: "active",
                 inserted_at: now,
                 updated_at: now
               }
             ],
-            on_conflict: {:replace, [:connection_id, :path, :default_branch, :updated_at]},
+            on_conflict:
+              {:replace, [:connection_id, :path, :default_branch, :status, :updated_at]},
             conflict_target: [:org_id, :provider, :host, :external_id],
             returning: true
           )
@@ -149,6 +155,107 @@ defmodule Bree.Git do
   end
 
   def repositories(%Scope{org: org}), do: list_repositories(org.id)
+
+  ## Losing access (ADR 0036)
+
+  @doc """
+  Applies what a delivery through `connection` says about access, inside the
+  webhook's transaction: the connection's new status, or repositories taken
+  out of it. A removed connection stays removed, and its repositories too.
+  """
+  def access_changed(connection, change, delivery_id)
+
+  def access_changed(%Connection{status: "removed"}, _change, _delivery_id), do: :ok
+
+  def access_changed(%Connection{status: status}, {:connection, status}, _delivery_id), do: :ok
+
+  def access_changed(%Connection{} = connection, {:connection, status}, delivery_id) do
+    updated = connection |> Ecto.Changeset.change(status: status) |> Repo.update!()
+
+    Audit.record!(connection.org_id, "git.connection_#{status}",
+      subject: updated,
+      data: %{
+        provider: connection.provider,
+        account: connection.account,
+        external_id: connection.external_id,
+        from: connection.status,
+        delivery: delivery_id
+      }
+    )
+
+    Logger.warning("git connection #{connection.account} is #{status} now",
+      org_id: connection.org_id,
+      provider: connection.provider,
+      delivery: delivery_id
+    )
+
+    if status == "removed" do
+      Repo.all(
+        from r in Repository, where: r.connection_id == ^connection.id and r.status == "active"
+      )
+      |> Enum.each(&repository_removed(&1, "the app was uninstalled", delivery_id))
+    end
+
+    :ok
+  end
+
+  def access_changed(%Connection{} = connection, {:repositories_removed, ids}, delivery_id) do
+    Repo.all(
+      from r in Repository,
+        where:
+          r.connection_id == ^connection.id and r.external_id in ^ids and r.status == "active"
+    )
+    |> Enum.each(&repository_removed(&1, "taken out of the app's installation", delivery_id))
+  end
+
+  def access_changed(_connection, :ignore, _delivery_id), do: :ok
+
+  defp repository_removed(repo, why, delivery_id) do
+    repo |> Ecto.Changeset.change(status: "removed") |> Repo.update!()
+
+    Audit.record!(repo.org_id, "git.repository_removed",
+      subject: repo,
+      data: %{provider: repo.provider, path: repo.path, reason: why, delivery: delivery_id}
+    )
+
+    Logger.warning("git repository #{repo.path} removed: #{why}",
+      org_id: repo.org_id,
+      repository: repo.path,
+      delivery: delivery_id
+    )
+  end
+
+  @doc """
+  `:ok` when Bree can work in the repository, else why not and what fixes
+  it: its connection was removed or suspended, or the repository was taken
+  out of it.
+  """
+  @spec check_active(Repository.t()) :: :ok | {:error, String.t()}
+  def check_active(%Repository{} = repo) do
+    connection = Repo.with_org(repo.org_id, fn -> Repo.get(Connection, repo.connection_id) end)
+
+    cond do
+      connection == nil or connection.status == "removed" ->
+        account = (connection && connection.account) || "its account"
+
+        {:error,
+         "#{repo.path} can't be used: Bree's app was uninstalled from #{account} at #{repo.host}. " <>
+           "An owner can install it again, then run: bree git connect #{repo.provider}, and bree git repos add #{repo.path}"}
+
+      repo.status == "removed" ->
+        {:error,
+         "#{repo.path} can't be used: it was taken out of Bree's app installation at #{repo.host}. " <>
+           "An owner can give the app access to it again, then run: bree git repos add #{repo.path}"}
+
+      connection.status == "suspended" ->
+        {:error,
+         "#{repo.path} can't be used while Bree's app installation on #{connection.account} at #{repo.host} is suspended. " <>
+           "An owner of #{connection.account} can unsuspend it in its GitHub settings."}
+
+      true ->
+        :ok
+    end
+  end
 
   def list_repositories(org_id),
     do:
@@ -237,7 +344,8 @@ defmodule Bree.Git do
   end
 
   defp fetch_ref(%Repository{} = repo, ref) do
-    with {:ok, provider} <- provider(repo.provider),
+    with :ok <- check_active(repo),
+         {:ok, provider} <- provider(repo.provider),
          %Connection{} = connection <-
            Repo.with_org(repo.org_id, fn -> Repo.get(Connection, repo.connection_id) end) ||
              {:error, :not_connected},
@@ -371,11 +479,13 @@ defmodule Bree.Git do
 
     matches =
       for c <- connections(scope),
+          c.status != "removed",
           host == nil or c.host == host,
           String.downcase(c.account) == String.downcase(owner),
           do: c
 
     case matches do
+      [%Connection{status: "suspended"}] -> {:error, :suspended}
       [c] -> with {:ok, p} <- provider(c.provider), do: {:ok, c, p}
       [] -> {:error, :no_connection}
       _ -> {:error, :ambiguous}

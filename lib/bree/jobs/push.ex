@@ -33,14 +33,29 @@ defmodule Bree.Jobs.Push do
         repo ->
           meta = [org_id: repo.org_id, repository: repo.path, branch: branch]
 
-          with :ok <- build(repo, branch, meta) do
+          with :ok <- active(repo, meta),
+               :ok <- build(repo, branch, meta) do
             case Bree.Extensions.Hosting.pushed(repo, branch, job.args["delivery"]) do
               :ok -> :ok
               {:error, e} -> {:error, "recording #{repo.path}'s head failed: #{inspect(e)}"}
             end
+          else
+            :skip -> :ok
+            error -> error
           end
       end
     end)
+  end
+
+  defp active(repo, meta) do
+    case Bree.Git.check_active(repo) do
+      :ok ->
+        :ok
+
+      {:error, why} ->
+        Logger.info("push: nothing is built: #{why}", meta)
+        :skip
+    end
   end
 
   defp build(repo, branch, meta) do

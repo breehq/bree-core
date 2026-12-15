@@ -104,7 +104,7 @@ defmodule BreeWeb.Api.JSON do
       ])
 
   def render(%Bree.Git.Connection{} = c),
-    do: Map.take(c, [:id, :provider, :host, :external_id, :account, :inserted_at])
+    do: Map.take(c, [:id, :provider, :host, :external_id, :account, :status, :inserted_at])
 
   def render(%Bree.Git.Repository{} = r),
     do:
@@ -115,6 +115,7 @@ defmodule BreeWeb.Api.JSON do
         :path,
         :default_branch,
         :push_branches,
+        :status,
         :connection_id,
         :inserted_at
       ])

@@ -38,6 +38,13 @@ defmodule Bree.GitProvider do
   @callback pull_request_changed(event :: String.t(), payload :: map) ::
               {:ok, %{repository: String.t(), number: pos_integer}} | :ignore
 
+  @doc """
+  What a verified delivery says about Bree's access (ADR 0036): the
+  connection's new status, the repositories taken out of it, or `:ignore`.
+  """
+  @callback access_changed(event :: String.t(), payload :: map) ::
+              {:connection, String.t()} | {:repositories_removed, [String.t()]} | :ignore
+
   @type tokens :: Bree.Git.UserTokens.tokens()
   @type account :: %{external_id: String.t(), account: String.t()}
   @type repository :: %{external_id: String.t(), path: String.t(), default_branch: String.t()}

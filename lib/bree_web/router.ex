@@ -197,6 +197,13 @@ defmodule BreeWeb.Router do
 
     get "/activity", ActivityPageController, :show
     get "/activity/token", ActivityPageController, :token
+    get "/conversations/:id", ConversationPageController, :show
+
+    post "/conversations/:id/approvals/:approval_id/:decision",
+         ConversationPageController,
+         :decide
+
+    post "/conversations/:id/tasks/:task_id/:action", ConversationPageController, :task
     get "/device", DeviceController, :show
     post "/device", DeviceController, :lookup
     post "/device/approve", DeviceController, :approve

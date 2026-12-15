@@ -1,0 +1,40 @@
+defmodule Bree.Surfaces do
+  @moduledoc """
+  Where conversations happen, told what the rest of the core did: Slack
+  threads (ADR 0024) and issues and pull requests on GitHub (ADR 0036).
+  Each surface checks whether the conversation is one of its own.
+  """
+  alias Bree.{GitHub, Repo, Slack}
+
+  @doc "A front agent's run ended: its reply goes where its conversation is."
+  def run_ended(agent, run) do
+    Slack.Threads.run_ended(agent, run)
+    GitHub.Threads.run_ended(agent, run)
+  end
+
+  @doc "A message never reached its front agent: its conversation hears why."
+  def message_failed(agent, message) do
+    Slack.Threads.message_failed(agent, message)
+    GitHub.Threads.message_failed(agent, message)
+  end
+
+  @doc "A task changed: where its conversation is, its status follows."
+  def task_changed(task) do
+    Slack.Threads.task_changed(task)
+    GitHub.Threads.task_changed(task)
+  end
+
+  @doc """
+  What a task waits for changed (its build ended, an approval was asked or
+  decided): status comments on GitHub show it; Slack's cards follow builds
+  themselves and don't show approvals.
+  """
+  def task_waiting_changed(nil), do: :ok
+
+  def task_waiting_changed(task_id) when is_binary(task_id) do
+    case Repo.get(Bree.Tasks.Task, task_id) do
+      nil -> :ok
+      task -> GitHub.Threads.task_changed(task)
+    end
+  end
+end

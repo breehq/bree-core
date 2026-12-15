@@ -53,6 +53,7 @@ defmodule Bree.Approvals do
     if Keyword.get(opts, :ask, true),
       do: Repo.after_commit(fn -> Bree.Approvals.Slack.ask(approval) end)
 
+    Bree.Surfaces.task_waiting_changed(approval.task_id)
     approval
   end
 
@@ -168,6 +169,7 @@ defmodule Bree.Approvals do
       Phoenix.PubSub.broadcast(Bree.PubSub, topic(a.id), {:approval_closed, a.id, status})
     end)
 
+    Bree.Surfaces.task_waiting_changed(a.task_id)
     a
   end
 

@@ -29,7 +29,7 @@ config :bree, Oban,
     {Oban.Plugins.Cron,
      crontab:
        for(
-         what <- ~w(builds runtimes slack tasks approvals),
+         what <- ~w(builds runtimes slack github tasks approvals),
          do: {"* * * * *", Bree.Jobs.Sweep, args: %{what: what}}
        ) ++ [{"* * * * *", Bree.Jobs.ExtensionTimers, args: %{sweep: true}}]}
   ]

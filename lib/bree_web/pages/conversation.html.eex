@@ -1,0 +1,65 @@
+<h1><%= @conversation.title || "Conversation" %></h1>
+<p class="lead"><%= @org.name %><%= case @where do %><% {label, nil} -> %> · in <%= label %><% {label, url} -> %> · on GitHub: <a href="<%= url %>"><%= label %></a><% nil -> %><% end %></p>
+<%= case @notice do %>
+  <% {:ok, text} -> %><div class="note"><%= text %></div>
+  <% {:error, text} -> %><div class="note error"><%= text %></div>
+  <% nil -> %>
+<% end %>
+
+<h2>Waiting for approval</h2>
+<%= if @approvals == [] do %>
+  <p>Nothing here waits for you.</p>
+<% end %>
+<%= for a <- @approvals do %>
+  <div class="item">
+    <strong><%= a.title %></strong>
+    <%= if a.summary not in [nil, ""] do %><p><%= a.summary %></p><% end %>
+    <p class="muted">For <%= a.for || "someone" %><%= if a.task_id do %> · task <code><%= a.task_id %></code><% end %><%= if a.expires_at do %> · until <%= Calendar.strftime(a.expires_at, "%Y-%m-%d %H:%M UTC") %><% end %></p>
+    <%= if a.may_decide do %>
+      <div class="row">
+        <%= for option <- a.options do %>
+          <form method="post" action="/conversations/<%= @conversation.id %>/approvals/<%= a.id %>/approve">
+            <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+            <input type="hidden" name="option" value="<%= option %>">
+            <button class="primary" type="submit">Approve<%= if length(a.options) > 1 do %> (<%= option %>)<% end %></button>
+          </form>
+        <% end %>
+        <form method="post" action="/conversations/<%= @conversation.id %>/approvals/<%= a.id %>/decline">
+          <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+          <button class="danger" type="submit">Decline</button>
+        </form>
+      </div>
+    <% else %>
+      <p class="muted">Someone else decides this.</p>
+    <% end %>
+  </div>
+<% end %>
+<%= if @others > 0 do %>
+  <p class="muted"><%= if @others == 1 do %>1 more approval waits<% else %><%= @others %> more approvals wait<% end %> for other people.</p>
+<% end %>
+
+<h2>Tasks</h2>
+<%= if @tasks == [] do %>
+  <p>No tasks yet.</p>
+<% end %>
+<%= for t <- @tasks do %>
+  <div class="item">
+    <strong><%= t.task.title %></strong> · <%= t.task.status %>
+    <p class="muted"><code><%= t.repository %></code><%= if t.task.branch do %> on <code><%= t.task.branch %></code><% end %><%= if t.task.pull_request_url do %> · <a href="<%= t.task.pull_request_url %>">pull request #<%= t.task.pull_request %></a><% end %></p>
+    <p class="muted">Follow it with <code>bree tasks show <%= t.task.id %></code></p>
+    <%= if t.stoppable do %>
+      <div class="row">
+        <%= if t.task.status == "working" do %>
+          <form method="post" action="/conversations/<%= @conversation.id %>/tasks/<%= t.task.id %>/stop">
+            <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+            <button type="submit">Stop</button>
+          </form>
+        <% end %>
+        <form method="post" action="/conversations/<%= @conversation.id %>/tasks/<%= t.task.id %>/cancel">
+          <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+          <button class="danger" type="submit">Cancel</button>
+        </form>
+      </div>
+    <% end %>
+  </div>
+<% end %>

@@ -43,6 +43,7 @@ defmodule Bree.Tasks do
 
     with true <- changeset.valid? || {:error, changeset},
          {:ok, repo} <- repository(org.id, attrs[:repository]),
+         :ok <- Git.check_active(repo),
          :ok <- Git.check_readable(repo, principal),
          {:ok, base} <- base(repo, principal, attrs),
          :ok <- no_existing(org.id, principal, origin, repo, base, attrs[:new] == true),
@@ -136,7 +137,7 @@ defmodule Bree.Tasks do
     {:ok, _} =
       Agents.send_message(agent!(task), principal, task.intent, source, conversation: origin)
 
-    Bree.Slack.Threads.task_changed(task)
+    Bree.Surfaces.task_changed(task)
     Bree.Events.Tasks.emit(task, "task.started")
     {:ok, task}
   end
@@ -324,7 +325,7 @@ defmodule Bree.Tasks do
       |> Ecto.Changeset.change(branch: head, pull_request: number, pull_request_url: url)
       |> Repo.update!()
 
-    Bree.Slack.Threads.task_changed(task)
+    Bree.Surfaces.task_changed(task)
     Bree.Events.Tasks.emit(task, "task.pull_request_opened", %{"number" => number, "url" => url})
     task
   end
@@ -859,7 +860,7 @@ defmodule Bree.Tasks do
   # Its workspace is set up: where the task shows its status, it's working.
   def provisioned(%Agent{kind: "task"} = agent) do
     case Repo.get_by(Task, agent_id: agent.id) do
-      %Task{} = task -> Bree.Slack.Threads.task_changed(task)
+      %Task{} = task -> Bree.Surfaces.task_changed(task)
       nil -> :ok
     end
   end
@@ -941,7 +942,7 @@ defmodule Bree.Tasks do
         :ok
     end
 
-    Bree.Slack.Threads.task_changed(task)
+    Bree.Surfaces.task_changed(task)
 
     Bree.Activity.publish(
       task.org_id,
