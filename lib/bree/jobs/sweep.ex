@@ -7,7 +7,8 @@ defmodule Bree.Jobs.Sweep do
     * `slack` messages not yet handled, and replies not yet posted;
     * `github` mentions not yet taken in, and comments not yet posted (ADR 0036);
     * `tasks` due to expire, and sandboxes of ended tasks (ADR 0032).
-    * `approvals` nobody decided in time (ADR 0035).
+    * `approvals` nobody decided in time (ADR 0035), and tool call results
+      kept for retries.
   """
   use Oban.Worker,
     queue: :sweeps,
@@ -25,5 +26,9 @@ defmodule Bree.Jobs.Sweep do
   defp sweep("slack"), do: Bree.Slack.Sweeper.sweep()
   defp sweep("github"), do: Bree.GitHub.Sweeper.sweep()
   defp sweep("tasks"), do: Bree.Tasks.Expiry.sweep()
-  defp sweep("approvals"), do: Bree.Approvals.expire_due()
+
+  defp sweep("approvals") do
+    Bree.Approvals.expire_due()
+    Bree.Tools.Approvals.forget_results()
+  end
 end

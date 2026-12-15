@@ -201,6 +201,10 @@ defmodule Bree.TestCluster do
     :ok
   end
 
+  @doc "Runs on the peer: a call of a tool, as the core's MCP server makes it."
+  def call_tool(ctx, name, args),
+    do: Bree.Repo.with_org(ctx.org.id, fn -> Bree.Tools.call(ctx, name, args) end)
+
   @doc false
   def as(epoch, function, args) do
     Bree.Runner.put_epoch(epoch)

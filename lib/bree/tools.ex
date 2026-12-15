@@ -55,7 +55,7 @@ defmodule Bree.Tools do
         tool ->
           with :ok <- validate(spec(tool).input_schema, args),
                {:ok, info} <- decide(ctx, tool, args) do
-            {run(tool, ctx, args), Map.put(info, :ran, true)}
+            execute(tool, ctx, args, info)
           else
             {:refused, message, info} -> {{:error, message}, info}
             {:error, message} -> {{:error, message}, %{}}
@@ -80,14 +80,29 @@ defmodule Bree.Tools do
 
       {:ask, decision} ->
         case Bree.Tools.Approvals.ask(ctx, spec(tool), args, decision) do
-          {:ok, approval} ->
-            {:ok, %{policy: "ask", approval_id: approval && approval.id}}
+          {:ok, approval, :grant} ->
+            {:ok, %{policy: "ask", approval_id: approval.id}}
 
-          {:error, message, approval} ->
-            {:refused, message, %{policy: "ask", approval_id: approval && approval.id}}
+          {:ok, approval, how} ->
+            {:ok, asked(approval, how) |> Map.put(:once, approval)}
+
+          {:error, message, approval, how} ->
+            {:refused, message, asked(approval, how)}
         end
     end
   end
+
+  defp asked(approval, :joined), do: %{policy: "ask", approval_id: approval.id, joined: true}
+  defp asked(approval, _how), do: %{policy: "ask", approval_id: approval.id}
+
+  # An asked call runs once for its approval; a retry that joined it gets that run's result.
+  defp execute(tool, ctx, args, %{once: approval} = info) do
+    {result, ran?} = Bree.Tools.Approvals.run_once(approval, fn -> run(tool, ctx, args) end)
+    info = info |> Map.delete(:once) |> Map.put(:ran, true)
+    {result, if(ran?, do: info, else: Map.put(info, :reused, true))}
+  end
+
+  defp execute(tool, ctx, args, info), do: {run(tool, ctx, args), Map.put(info, :ran, true)}
 
   defp run(%{call: fun} = tool, ctx, args) do
     case fun.(ctx, args) do
@@ -142,7 +157,7 @@ defmodule Bree.Tools do
       data:
         %{tool: name, outcome: outcome, arguments: audited_args(args)}
         |> Map.merge(extra)
-        |> Map.merge(Map.take(info, [:policy, :approval_id, :duration_ms]))
+        |> Map.merge(Map.take(info, [:policy, :approval_id, :duration_ms, :joined, :reused]))
         |> Map.merge(server(name))
     )
   end

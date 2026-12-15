@@ -216,7 +216,7 @@ defmodule Bree.Approvals do
           receive do
             {:approval_closed, id, _} when id == a.id -> wait(a)
           after
-            min(left, config(:poll_ms, 3_000)) -> wait(a)
+            min(left, poll_ms()) -> wait(a)
           end
         end
 
@@ -224,6 +224,9 @@ defmodule Bree.Approvals do
         closed
     end
   end
+
+  @doc false
+  def poll_ms, do: config(:poll_ms, 3_000)
 
   ## Endings
 
