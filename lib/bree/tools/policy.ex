@@ -46,6 +46,7 @@ defmodule Bree.Tools.Policy do
 
   def surfaces, do: @surfaces
   def default_timeout, do: @default_timeout
+  def max_timeout, do: @max_timeout
 
   @type decision :: %{
           outcome: String.t(),

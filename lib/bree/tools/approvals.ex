@@ -9,6 +9,16 @@ defmodule Bree.Tools.Approvals do
   the agent acts for nobody. They may approve the call once, or for the rest
   of the agent's session: later calls of the same tool by the same agent
   then go ahead without asking, while the policy still says `ask`.
+
+  A retry of the same call (same agent, person, tool and arguments) while
+  its approval is pending, or within a few minutes of its decision, attaches
+  to that approval instead of asking again: it waits on the same decision,
+  gets the same decline, or gets the result of the one run. Asking takes a
+  database lock on the call's key, and the approved call is claimed in the
+  database before it runs, so this holds across core nodes.
+
+  Config (`:bree, Bree.Tools.Approvals`): `run_wait_ms` (5 minutes), how long
+  a retry waits for the run another caller claimed.
   """
   @behaviour Bree.Approvals.Kind
 
@@ -17,41 +27,52 @@ defmodule Bree.Tools.Approvals do
   alias Bree.{Approvals, Audit, Repo}
   alias Bree.Accounts.Principal
   alias Bree.Approvals.Approval
-  alias Bree.Tools.Context
+  alias Bree.Tools.{Ask, Context}
 
   @max_shown 2_000
+  @retry_window_s 300
+  @lock_namespace 30_035
 
   @doc """
-  Asks for the call and waits for the decision: `{:ok, approval}` to go
-  ahead, or `{:error, message_for_the_agent, approval}`.
+  How long a harness should wait for one call of Bree's tools: the longest
+  an approval can wait, then time for the call to run.
+  """
+  def longest_call_s, do: Bree.Tools.Policy.max_timeout() + 600
+
+  @doc """
+  Asks for the call, or attaches to the same call's approval, and waits for
+  the decision: `{:ok, approval, how}` to go ahead, or
+  `{:error, message_for_the_agent, approval, how}`. `how` is `:asked`,
+  `:joined` or `:grant` (approved for the session, which runs every call);
+  an asked or joined call runs through `run_once/2`.
   """
   def ask(%Context{} = ctx, %{name: name} = spec, args, decision) do
-    case session_grant(ctx, name) do
-      %Approval{} = grant ->
-        {:ok, grant}
+    case attach_or_create(ctx, spec, args, decision) do
+      {:grant, grant} ->
+        {:ok, grant, :grant}
 
-      nil ->
-        approval = create(ctx, spec, args, decision)
-
+      {how, approval} ->
         case Approvals.await(approval) do
           %Approval{status: "approved"} = a ->
-            {:ok, a}
+            {:ok, a, how}
 
           %Approval{status: "declined"} = a ->
             by = Repo.with_org(a.org_id, fn -> Repo.get(Principal, a.decided_by_id) end)
 
             {:error,
              "#{(by && by.name) || "Someone"} declined your call of #{name}, so it didn't run. " <>
-               "Carry on without it, or say in your reply what you couldn't do.", a}
+               "Carry on without it, or say in your reply what you couldn't do.", a, how}
 
           %Approval{status: "expired"} = a ->
+            timeout = a.details["timeout_seconds"] || decision.timeout_seconds
+
             {:error,
-             "Nobody approved your call of #{name} within #{minutes(decision.timeout_seconds)}, " <>
+             "Nobody approved your call of #{name} within #{minutes(timeout)}, " <>
                "so it was declined and didn't run. Carry on without it, or say in your reply what you're waiting for.",
-             a}
+             a, how}
 
           %Approval{} = a ->
-            {:error, "Your call of #{name} didn't run: its approval is #{a.status}.", a}
+            {:error, "Your call of #{name} didn't run: its approval is #{a.status}.", a, how}
         end
     end
   end
@@ -59,79 +80,259 @@ defmodule Bree.Tools.Approvals do
   defp minutes(s) when s < 120, do: "#{s} seconds"
   defp minutes(s), do: "#{div(s, 60)} minutes"
 
-  defp session_grant(ctx, name) do
-    Repo.with_org(ctx.org.id, fn ->
-      Repo.one(
-        from a in Approval,
-          where:
-            a.agent_id == ^ctx.agent.id and a.kind == "tool_call" and a.status == "approved" and
-              a.decision == "session" and fragment("?->>'tool'", a.details) == ^name,
-          limit: 1
-      )
+  defp attach_or_create(%Context{org: org} = ctx, spec, args, decision) do
+    key = call_key(ctx, spec.name, args)
+
+    Repo.with_org(org.id, fn ->
+      {:ok, found} =
+        Repo.transact(fn ->
+          Repo.query!("SELECT pg_advisory_xact_lock($1, hashtext($2))", [@lock_namespace, key])
+
+          case joinable(ctx, key) do
+            %Approval{} = a ->
+              joined!(ctx, a)
+              {:ok, {:joined, a}}
+
+            nil ->
+              case session_grant(ctx, spec.name) do
+                %Approval{} = grant -> {:ok, {:grant, grant}}
+                nil -> {:ok, {:asked, create(ctx, spec, args, decision, key)}}
+              end
+          end
+        end)
+
+      found
     end)
   end
 
-  defp create(%Context{agent: agent, org: org, principal: principal} = ctx, spec, args, decision) do
+  @doc """
+  The call's identity: the agent, the person it acts for, the tool and its
+  arguments as canonical JSON (object keys sorted), hashed.
+  """
+  def call_key(%Context{agent: agent, principal: principal}, name, args) do
+    [agent.id, (principal && principal.id) || "", name, Jason.encode!(canonical(args))]
+    |> Enum.join("\n")
+    |> then(&:crypto.hash(:sha256, &1))
+    |> Base.encode16(case: :lower)
+  end
+
+  defp canonical(map) when is_map(map) and not is_struct(map) do
+    map
+    |> Enum.map(fn {k, v} -> {to_string(k), canonical(v)} end)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Jason.OrderedObject.new()
+  end
+
+  defp canonical(list) when is_list(list), do: Enum.map(list, &canonical/1)
+  defp canonical(other), do: other
+
+  defp joinable(ctx, key) do
+    now = DateTime.utc_now()
+    since = DateTime.add(now, -@retry_window_s)
+
+    Repo.one(
+      from a in Approval,
+        join: t in Ask,
+        on: t.id == a.id,
+        where:
+          a.agent_id == ^ctx.agent.id and a.kind == "tool_call" and t.call_key == ^key and
+            ((a.status == "pending" and a.expires_at > ^now) or
+               (a.status in ["approved", "declined"] and a.decided_at > ^since)),
+        order_by: [desc: a.inserted_at],
+        limit: 1
+    )
+  end
+
+  defp joined!(%Context{agent: agent, org: org, principal: principal}, a) do
+    Audit.record!(org.id, "tool.approval_joined",
+      agent_id: agent.id,
+      principal_id: principal && principal.id,
+      subject: a,
+      data: %{tool: a.details["tool"], server: a.details["server"], status: a.status}
+    )
+
+    Logger.info("tool call joined its approval",
+      org_id: org.id,
+      agent_id: agent.id,
+      task_id: a.task_id,
+      approval_id: a.id,
+      tool: a.details["tool"],
+      status: a.status
+    )
+  end
+
+  defp session_grant(ctx, name) do
+    Repo.one(
+      from a in Approval,
+        where:
+          a.agent_id == ^ctx.agent.id and a.kind == "tool_call" and a.status == "approved" and
+            a.decision == "session" and fragment("?->>'tool'", a.details) == ^name,
+        limit: 1
+    )
+  end
+
+  defp create(
+         %Context{agent: agent, org: org, principal: principal} = ctx,
+         spec,
+         args,
+         decision,
+         key
+       ) do
     deciders =
       case {decision.approvers, principal} do
         {"person", %Principal{kind: "human"}} -> "person"
         _ -> "owners"
       end
 
-    task = Repo.with_org(org.id, fn -> Repo.get_by(Bree.Tasks.Task, agent_id: agent.id) end)
+    task = Repo.get_by(Bree.Tasks.Task, agent_id: agent.id)
     facts = Bree.Tools.Policy.facts(ctx)
     server = server(spec.name)
+    id = UUIDv7.generate()
 
-    Repo.with_org(org.id, fn ->
-      {:ok, approval} =
-        Repo.transact(fn ->
-          a =
-            Approvals.create!(%{
-              org_id: org.id,
-              kind: "tool_call",
-              title: "Call #{spec.name}",
-              summary: shown(spec.description),
-              details: %{
-                "tool" => spec.name,
-                "server" => server,
-                "arguments" => shown_args(args),
-                "rule_id" => decision.rule && decision.rule.id,
-                "timeout_seconds" => decision.timeout_seconds
+    a =
+      Approvals.create!(%{
+        id: id,
+        org_id: org.id,
+        kind: "tool_call",
+        title: "Call #{spec.name}",
+        summary: shown(spec.description),
+        details: %{
+          "tool" => spec.name,
+          "server" => server,
+          "arguments" => shown_args(args),
+          "rule_id" => decision.rule && decision.rule.id,
+          "timeout_seconds" => decision.timeout_seconds
+        },
+        context: %{
+          "agent_kind" => agent.kind,
+          "repository" => facts.repository,
+          "environment" => facts.environment,
+          "surface" => facts.surface,
+          "task" =>
+            task &&
+              %{
+                "id" => task.id,
+                "title" => task.title,
+                "intent" => String.slice(task.intent, 0, 1500)
               },
-              context: %{
-                "agent_kind" => agent.kind,
-                "repository" => facts.repository,
-                "environment" => facts.environment,
-                "surface" => facts.surface,
-                "task" =>
-                  task &&
-                    %{
-                      "id" => task.id,
-                      "title" => task.title,
-                      "intent" => String.slice(task.intent, 0, 1500)
-                    },
-                "recent" => Bree.Tasks.recent_lines(agent.id, 12)
-              },
-              agent_id: agent.id,
-              task_id: task && task.id,
-              conversation_id: agent.conversation_id || (task && task.conversation_id),
-              principal_id: principal && principal.id,
-              deciders: deciders,
-              expires_at: DateTime.add(DateTime.utc_now(), decision.timeout_seconds)
-            })
+          "recent" => Bree.Tasks.recent_lines(agent.id, 12)
+        },
+        agent_id: agent.id,
+        task_id: task && task.id,
+        conversation_id: agent.conversation_id || (task && task.conversation_id),
+        principal_id: principal && principal.id,
+        deciders: deciders,
+        expires_at: DateTime.add(DateTime.utc_now(), decision.timeout_seconds)
+      })
 
-          Audit.record!(org.id, "tool.approval_requested",
-            agent_id: agent.id,
-            principal_id: principal && principal.id,
-            subject: a,
-            data: %{tool: spec.name, server: server, deciders: deciders}
-          )
+    Repo.insert!(%Ask{id: id, org_id: org.id, call_key: key})
 
-          {:ok, a}
-        end)
+    Audit.record!(org.id, "tool.approval_requested",
+      agent_id: agent.id,
+      principal_id: principal && principal.id,
+      subject: a,
+      data: %{tool: spec.name, server: server, deciders: deciders}
+    )
 
-      approval
+    a
+  end
+
+  ## Running once
+
+  @doc """
+  Runs an approved call's `fun` once for its approval, whichever caller
+  claims it first. Returns `{result, true}` to the caller that ran it, and
+  `{result, false}` to the others, who get the stored result.
+  """
+  def run_once(%Approval{id: id, org_id: org_id} = a, fun) do
+    Phoenix.PubSub.subscribe(Bree.PubSub, run_topic(id))
+
+    try do
+      if claim(org_id, id) do
+        result = fun.()
+        finish(org_id, id, result)
+        {result, true}
+      else
+        deadline = System.monotonic_time(:millisecond) + config(:run_wait_ms, 300_000)
+        {await_run(a, deadline), false}
+      end
+    after
+      Phoenix.PubSub.unsubscribe(Bree.PubSub, run_topic(id))
+    end
+  end
+
+  defp run_topic(id), do: "tool_call_run:" <> id
+
+  defp claim(org_id, id) do
+    now = DateTime.utc_now()
+
+    {n, _} =
+      Repo.with_org(org_id, fn ->
+        Repo.update_all(
+          from(t in Ask, where: t.id == ^id and is_nil(t.run_status)),
+          set: [run_status: "running", started_at: now, updated_at: now]
+        )
+      end)
+
+    n == 1
+  end
+
+  defp finish(org_id, id, result) do
+    now = DateTime.utc_now()
+
+    Repo.with_org(org_id, fn ->
+      Repo.update_all(
+        from(t in Ask, where: t.id == ^id),
+        set: [
+          run_status: "done",
+          result: :erlang.term_to_binary(result, [:compressed]),
+          finished_at: now,
+          updated_at: now
+        ]
+      )
     end)
+
+    Phoenix.PubSub.broadcast(Bree.PubSub, run_topic(id), {:tool_call_ran, id})
+  end
+
+  defp await_run(%Approval{id: id, org_id: org_id} = a, deadline) do
+    case Repo.with_org(org_id, fn -> Repo.get(Ask, id) end) do
+      %Ask{run_status: "done", result: bin} when is_binary(bin) ->
+        :erlang.binary_to_term(bin, [:safe])
+
+      %Ask{run_status: "done"} ->
+        {:error,
+         "Your call of #{a.details["tool"]} already ran once for this approval, and its result is no longer kept."}
+
+      _ ->
+        left = deadline - System.monotonic_time(:millisecond)
+
+        if left <= 0 do
+          {:error,
+           "Your call of #{a.details["tool"]} was approved and an identical earlier call is running it, " <>
+             "but its result didn't arrive in time. Check whether it took effect before calling it again."}
+        else
+          receive do
+            {:tool_call_ran, ^id} -> await_run(a, deadline)
+          after
+            min(left, Approvals.poll_ms()) -> await_run(a, deadline)
+          end
+        end
+    end
+  end
+
+  @doc "Drops results kept for retries once no retry can attach. Run by the sweep."
+  def forget_results do
+    since = DateTime.add(DateTime.utc_now(), -2 * @retry_window_s)
+
+    Repo.system(fn ->
+      Repo.update_all(
+        from(t in Ask, where: not is_nil(t.result) and t.finished_at < ^since),
+        set: [result: nil]
+      )
+    end)
+
+    :ok
   end
 
   defp server(name) do
@@ -209,6 +410,9 @@ defmodule Bree.Tools.Approvals do
 
     :ok
   end
+
+  defp config(key, default),
+    do: Application.get_env(:bree, __MODULE__, []) |> Keyword.get(key, default)
 
   @impl true
   def recipients(%Approval{deciders: "person", principal_id: id}) when is_binary(id),

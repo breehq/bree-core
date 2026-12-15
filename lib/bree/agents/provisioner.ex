@@ -189,7 +189,8 @@ defmodule Bree.Agents.Provisioner do
       cwd: "/workspace",
       system_prompt: Instructions.system_prompt(agent, repo, task(agent)),
       builtin_tools: agent.kind != "front",
-      mcp_servers: mcp_servers(agent)
+      mcp_servers: mcp_servers(agent),
+      mcp_tool_timeout_s: Bree.Tools.Approvals.longest_call_s()
     }
   end
 

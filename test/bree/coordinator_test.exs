@@ -100,6 +100,7 @@ defmodule Bree.CoordinatorTest do
     assert %{
              system_prompt: "You are Bree" <> _,
              mcp_servers: [%{name: "bree"}],
+             mcp_tool_timeout_s: 4200,
              model_credential: "anthropic_oauth_token"
            } =
              Bree.FakeRunner.sessions()[front.sandbox_name]

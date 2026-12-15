@@ -234,7 +234,7 @@ defmodule Bree.ToolApprovalsTest do
     assert [_] = Repo.all(from e in Bree.Audit.Event, where: e.action == "tool.approved")
 
     # Once means once: the next call asks again.
-    call = call_async(ctx)
+    call = call_async(ctx, %{"text" => "hi again"})
     again = pending!(ctx)
     assert again.id != a.id
     {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), again.id, :decline)
@@ -426,6 +426,220 @@ defmodule Bree.ToolApprovalsTest do
     assert %{outcome: "allow"} = Enum.find(view.tools, &(&1.tool == "ext__add"))
     assert [%{name: "ext", auth: "none"}] = view.servers
     assert view.you.kind == "task"
+  end
+
+  defp tools_calls do
+    receive do
+      {:test_mcp, "tools/call", params, _} -> [params | tools_calls()]
+      {:test_mcp, _, _, _} -> tools_calls()
+      {:slack, _, _} -> tools_calls()
+    after
+      0 -> []
+    end
+  end
+
+  defp tool_approvals, do: Repo.all(from a in Approval, where: a.kind == "tool_call")
+
+  defp events(action), do: Repo.all(from e in Bree.Audit.Event, where: e.action == ^action)
+
+  describe "a retry of the same call" do
+    test "while it's pending waits on the same approval, and the tool runs once for both", ctx do
+      ask_rule!(ctx)
+      first = call_async(ctx, %{"text" => "hi"})
+      a = pending!(ctx)
+      retry = call_async(ctx, %{"text" => "hi"})
+      wait_for(fn -> List.first(events("tool.approval_joined")) end)
+
+      assert [%Approval{id: id}] = tool_approvals()
+      assert id == a.id
+
+      assert [%{subject_id: ^id, data: %{"tool" => "ext__echo", "status" => "pending"}}] =
+               events("tool.approval_joined")
+
+      flush()
+      {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), a.id, {:approve, "once"})
+
+      assert {:ok, r1} = Task.await(first)
+      assert {:ok, r2} = Task.await(retry)
+      assert texts(r1) == texts(r2)
+      assert List.last(texts(r1)) == "hi"
+      assert [_] = tools_calls()
+
+      calls = events("tool.call")
+      assert length(calls) == 2
+      assert Enum.all?(calls, &(&1.outcome == "ok" and &1.data["approval_id"] == a.id))
+      assert [%{data: %{"joined" => true}}] = Enum.filter(calls, & &1.data["joined"])
+      assert [_] = Enum.filter(calls, & &1.data["reused"])
+    end
+
+    test "after it was approved and ran gets its result without running it again", ctx do
+      ask_rule!(ctx)
+      first = call_async(ctx, %{"text" => "once"})
+      a = pending!(ctx)
+      {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), a.id, {:approve, "once"})
+      assert {:ok, result} = Task.await(first)
+      assert [_] = tools_calls()
+
+      assert {:ok, again} = Tools.call(ctx.ctx, "ext__echo", %{"text" => "once"})
+      assert texts(again) == texts(result)
+      assert [] = tools_calls()
+      assert [_] = tool_approvals()
+
+      assert [%{data: %{"status" => "approved"}}] = events("tool.approval_joined")
+
+      # Once its decision is a few minutes old, the same call is asked about again.
+      Repo.update!(
+        Ecto.Changeset.change(Repo.reload(a), decided_at: DateTime.add(DateTime.utc_now(), -600))
+      )
+
+      later = call_async(ctx, %{"text" => "once"})
+      new = pending!(ctx)
+      assert new.id != a.id
+      {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), new.id, :decline)
+      assert {:error, "Bob declined" <> _} = Task.await(later)
+    end
+
+    test "after it was declined gets the same decline", ctx do
+      ask_rule!(ctx)
+      first = call_async(ctx)
+      a = pending!(ctx)
+      {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), a.id, :decline)
+      assert {:error, message} = Task.await(first)
+      assert message =~ "Bob declined your call of ext__echo"
+
+      assert {:error, ^message} = Tools.call(ctx.ctx, "ext__echo", %{"text" => "hi"})
+      assert [_] = tool_approvals()
+      assert [] = tools_calls()
+
+      assert [%{outcome: "denied", data: %{"joined" => true}}] =
+               Enum.filter(events("tool.call"), & &1.data["joined"])
+    end
+
+    test "approved for the session gets the asked call's result; other calls run", ctx do
+      ask_rule!(ctx)
+      first = call_async(ctx, %{"text" => "a"})
+      a = pending!(ctx)
+      {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), a.id, {:approve, "session"})
+      assert {:ok, _} = Task.await(first)
+      assert [_] = tools_calls()
+
+      assert {:ok, _} = Tools.call(ctx.ctx, "ext__echo", %{"text" => "a"})
+      assert [] = tools_calls()
+
+      assert {:ok, _} = Tools.call(ctx.ctx, "ext__echo", %{"text" => "b"})
+      assert {:ok, _} = Tools.call(ctx.ctx, "ext__echo", %{"text" => "b"})
+      assert [_, _] = tools_calls()
+      assert [_] = tool_approvals()
+    end
+
+    test "whose first caller is gone runs once, for the retry", ctx do
+      # Only the broadcast wakes a waiting call, so the first is killed while it waits and holds no connection.
+      previous = Application.get_env(:bree, Bree.Approvals)
+      Application.put_env(:bree, Bree.Approvals, poll_ms: 60_000)
+      on_exit(fn -> Application.put_env(:bree, Bree.Approvals, previous) end)
+
+      ask_rule!(ctx)
+      first = call_async(ctx)
+      a = pending!(ctx)
+
+      wait_for(fn ->
+        match?(
+          [current_function: {Bree.Approvals, :wait, 1}, status: :waiting],
+          Process.info(first.pid, [:current_function, :status])
+        ) || nil
+      end)
+
+      Task.shutdown(first, :brutal_kill)
+
+      retry = call_async(ctx)
+      wait_for(fn -> List.first(events("tool.approval_joined")) end)
+      {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), a.id, {:approve, "once"})
+      assert {:ok, result} = Task.await(retry)
+      assert List.last(texts(result)) == "hi"
+      assert [_] = tools_calls()
+      assert %Bree.Tools.Ask{run_status: "done"} = Repo.get(Bree.Tools.Ask, a.id)
+    end
+
+    test "whose run another caller claimed and never finished is told the outcome is unknown",
+         ctx do
+      Application.put_env(:bree, Bree.Tools.Approvals, run_wait_ms: 100)
+      on_exit(fn -> Application.delete_env(:bree, Bree.Tools.Approvals) end)
+
+      ask_rule!(ctx)
+      call = call_async(ctx)
+      a = pending!(ctx)
+      Repo.update!(Ecto.Changeset.change(Repo.get!(Bree.Tools.Ask, a.id), run_status: "running"))
+      {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), a.id, {:approve, "once"})
+
+      assert {:error,
+              "Your call of ext__echo was approved and an identical earlier call is running it" <>
+                _} = Task.await(call)
+
+      assert [] = tools_calls()
+    end
+
+    test "is the same call whatever the order of its arguments' keys", ctx do
+      k1 =
+        Bree.Tools.Approvals.call_key(ctx.ctx, "t", %{"a" => 1, "b" => %{"y" => 2, "x" => [3]}})
+
+      k2 =
+        Bree.Tools.Approvals.call_key(ctx.ctx, "t", %{"b" => %{"x" => [3], "y" => 2}, "a" => 1})
+
+      assert k1 == k2
+
+      refute k1 ==
+               Bree.Tools.Approvals.call_key(ctx.ctx, "t", %{
+                 "a" => 2,
+                 "b" => %{"y" => 2, "x" => [3]}
+               })
+
+      refute k1 ==
+               Bree.Tools.Approvals.call_key(%{ctx.ctx | principal: ctx.cat}, "t", %{
+                 "a" => 1,
+                 "b" => %{"y" => 2, "x" => [3]}
+               })
+    end
+  end
+
+  test "calls with different arguments are asked about separately", ctx do
+    ask_rule!(ctx)
+    one = call_async(ctx, %{"text" => "one"})
+    a = pending!(ctx)
+    two = call_async(ctx, %{"text" => "two"})
+
+    b =
+      wait_for(fn ->
+        Repo.one(
+          from x in Approval,
+            where: x.kind == "tool_call" and x.status == "pending" and x.id != ^a.id
+        )
+      end)
+
+    assert b.details["arguments"] == %{"text" => "two"}
+    assert [] = events("tool.approval_joined")
+    {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), a.id, {:approve, "once"})
+    {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), b.id, {:approve, "once"})
+    assert {:ok, r1} = Task.await(one)
+    assert {:ok, r2} = Task.await(two)
+    assert List.last(texts(r1)) == "one" and List.last(texts(r2)) == "two"
+    assert [_, _] = tools_calls()
+  end
+
+  test "results kept for retries are dropped once no retry can attach", ctx do
+    ask_rule!(ctx)
+    call = call_async(ctx)
+    a = pending!(ctx)
+    {:ok, _} = Approvals.decide(Scope.new(ctx.org, ctx.bob), a.id, {:approve, "once"})
+    assert {:ok, _} = Task.await(call)
+
+    ask = Repo.get!(Bree.Tools.Ask, a.id)
+    assert is_binary(ask.result)
+    :ok = Bree.Tools.Approvals.forget_results()
+    assert is_binary(Repo.reload(ask).result)
+
+    Repo.update!(Ecto.Changeset.change(ask, finished_at: DateTime.add(DateTime.utc_now(), -900)))
+    :ok = Bree.Tools.Approvals.forget_results()
+    assert %{result: nil, run_status: "done"} = Repo.reload(ask)
   end
 
   defp assert_enqueued_close(a) do
