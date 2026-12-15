@@ -3,7 +3,8 @@ defmodule Bree.GitHub.Thread do
   An issue or a pull request that is a conversation (ADR 0036), once per
   repository and number. `kind` is `issue` or `pull_request`; `seen_at` is
   when the latest comment Bree took in was made, from which the next mention
-  catches up.
+  catches up. GitHub's times have whole seconds, so `seen_sources` lists what
+  Bree took in at `seen_at` itself (`kind:id`).
   """
   use Bree.Schema
 
@@ -17,6 +18,7 @@ defmodule Bree.GitHub.Thread do
     field :number, :integer
     field :kind, :string
     field :seen_at, :utc_datetime_usec
+    field :seen_sources, {:array, :string}, default: []
     timestamps()
   end
 end

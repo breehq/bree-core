@@ -95,7 +95,8 @@ defmodule Bree.GitHubConversationsTest do
         "id" => id,
         "body" => body,
         "user" => author,
-        "created_at" => opts[:at] || DateTime.to_iso8601(DateTime.utc_now()),
+        "created_at" =>
+          opts[:at] || DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
         "html_url" => "https://github.com/acme/api/issues/#{number}#issuecomment-#{id}"
       },
       "sender" => author
@@ -304,6 +305,57 @@ defmodule Bree.GitHubConversationsTest do
   end
 
   describe "a mention" do
+    test "catches up on comments made in the same second as the last mention" do
+      at = "2026-12-03T10:00:00Z"
+      bob = TestGitHub.user("bob", 1002)
+
+      TestGitHub.comment(12, %{
+        "id" => 9001,
+        "body" => "Before, same second.",
+        "user" => bob,
+        "created_at" => at
+      })
+
+      TestGitHub.comment(12, %{
+        "id" => 9002,
+        "body" => "@bree-test first",
+        "user" => ada(),
+        "created_at" => at
+      })
+
+      comment_event(12, ada(), "@bree-test first", id: 9002, at: at)
+      {_, _} = posted()
+      settle()
+
+      TestGitHub.comment(12, %{
+        "id" => 9003,
+        "body" => "After, same second.",
+        "user" => bob,
+        "created_at" => at
+      })
+
+      next = "2026-12-03T10:00:01Z"
+
+      TestGitHub.comment(12, %{
+        "id" => 9004,
+        "body" => "@bree-test second",
+        "user" => ada(),
+        "created_at" => next
+      })
+
+      comment_event(12, ada(), "@bree-test second", id: 9004, at: next)
+      {_, _} = posted()
+
+      thread = Repo.one!(Thread)
+      [first, second] = prompts(thread.conversation_id)
+      assert first =~ "Before, same second."
+      assert second =~ "After, same second."
+      refute second =~ "Before, same second."
+      refute second =~ "@bree-test first"
+      assert Repo.reload!(thread).seen_sources == ["issue_comment:9004"]
+      settle()
+    end
+
     test "starts the issue's conversation, catches up, and gets one reply", ctx do
       TestGitHub.comment(12, %{
         "body" => "Seen on 17.2 too.",
@@ -375,7 +427,7 @@ defmodule Bree.GitHubConversationsTest do
       TestGitHub.comment(12, %{
         "body" => "Still broken.",
         "user" => TestGitHub.user("bob", 1002),
-        "created_at" => DateTime.to_iso8601(DateTime.utc_now())
+        "created_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
       })
 
       Process.sleep(5)
@@ -405,7 +457,8 @@ defmodule Bree.GitHubConversationsTest do
           "path" => "lib/login.ex",
           "line" => 12,
           "diff_hunk" => "@@ -10,3 +10,3 @@\n-old\n+new",
-          "created_at" => DateTime.to_iso8601(DateTime.utc_now())
+          "created_at" =>
+            DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
         }
       })
 
@@ -463,7 +516,8 @@ defmodule Bree.GitHubConversationsTest do
           "title" => "New",
           "body" => "@bree-test triage this",
           "user" => ada(),
-          "created_at" => DateTime.to_iso8601(DateTime.utc_now())
+          "created_at" =>
+            DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
         }
       })
 

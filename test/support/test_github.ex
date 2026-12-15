@@ -274,7 +274,7 @@ defmodule Bree.TestGitHub do
       Map.merge(extra, %{
         "body" => text,
         "user" => user("bree-test[bot]", 4242, "Bot"),
-        "created_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+        "created_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
       })
     )
   end

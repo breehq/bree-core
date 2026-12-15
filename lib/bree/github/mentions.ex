@@ -189,7 +189,8 @@ defmodule Bree.GitHub.Mentions do
 
   defp time(at) when is_binary(at) do
     case DateTime.from_iso8601(at) do
-      {:ok, dt, _} -> {:ok, dt}
+      # GitHub's times have whole seconds; the column keeps microseconds.
+      {:ok, %DateTime{microsecond: {us, _}} = dt, _} -> {:ok, %{dt | microsecond: {us, 6}}}
       _ -> :error
     end
   end

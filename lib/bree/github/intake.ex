@@ -47,7 +47,11 @@ defmodule Bree.GitHub.Intake do
         ctx =
           repo
           |> Posting.context(number)
-          |> Map.merge(%{thread: Threads.get(repository_id, number), members: %{}})
+          |> Map.merge(%{
+            thread: Threads.get(repository_id, number),
+            members: %{},
+            caught_up: []
+          })
 
         Enum.reduce_while(mentions, {:ok, ctx}, fn m, {:ok, ctx} -> take_one(ctx, m) end)
         |> case do
@@ -233,7 +237,7 @@ defmodule Bree.GitHub.Intake do
         ctx = ensure_thread(ctx, scope, row, item)
         {:ok, conversation} = Conversations.get(scope, ctx.thread.conversation_id)
         {:ok, message} = Conversations.say(scope, conversation, body)
-        ctx = seen(ctx, row.source_created_at)
+        ctx = seen(ctx, row.source_created_at, [{row.source_kind, row.source_id} | ctx.caught_up])
 
         row =
           row
@@ -339,10 +343,42 @@ defmodule Bree.GitHub.Intake do
     %{ctx | thread: thread}
   end
 
-  defp seen(%{thread: thread} = ctx, at) do
-    if thread.seen_at == nil or DateTime.after?(at, thread.seen_at),
-      do: %{ctx | thread: thread |> Ecto.Changeset.change(seen_at: at) |> Repo.update!()},
+  # `sources` are what this mention took in; those made at `at` are remembered with it.
+  defp seen(%{thread: thread} = ctx, at, sources) do
+    keys = for {kind, id} <- sources, do: kind <> ":" <> id
+
+    changes =
+      cond do
+        thread.seen_at == nil or DateTime.after?(at, thread.seen_at) ->
+          [seen_at: at, seen_sources: keys]
+
+        DateTime.compare(at, thread.seen_at) == :eq ->
+          [seen_sources: Enum.uniq(thread.seen_sources ++ keys)]
+
+        true ->
+          nil
+      end
+
+    if changes,
+      do: %{ctx | thread: thread |> Ecto.Changeset.change(changes) |> Repo.update!()},
       else: ctx
+  end
+
+  defp id_order({_kind, id}) do
+    case Integer.parse(id) do
+      {n, ""} -> n
+      _ -> 0
+    end
+  end
+
+  defp new_since?(_item, nil), do: true
+
+  defp new_since?(%{at: at, source: {kind, id}}, %Thread{seen_at: seen, seen_sources: sources}) do
+    case DateTime.compare(at, seen) do
+      :gt -> true
+      :eq -> (kind <> ":" <> id) not in sources
+      :lt -> false
+    end
   end
 
   ## What the front agent reads
@@ -439,14 +475,25 @@ defmodule Bree.GitHub.Intake do
         |> Enum.filter(&(&1.body not in [nil, ""] or &1.kind == "review"))
         |> Enum.reject(&(String.downcase(&1.user["login"] || "") == own))
         |> Enum.reject(&(&1.source == {row.source_kind, row.source_id}))
-        |> Enum.filter(&(since == nil or DateTime.after?(&1.at, since)))
+        |> Enum.filter(&new_since?(&1, ctx.thread))
         |> Enum.filter(&(not DateTime.after?(&1.at, row.source_created_at)))
-        |> Enum.sort_by(& &1.at, DateTime)
-        |> context(ctx, row, since, mentioner, more?)
+        |> Enum.sort_by(&{DateTime.to_unix(&1.at, :microsecond), id_order(&1.source)})
+        |> then(fn items ->
+          at = row.source_created_at
+
+          ctx = %{
+            ctx
+            | caught_up: for(i <- items, DateTime.compare(i.at, at) == :eq, do: i.source)
+          }
+
+          context(items, ctx, row, since, mentioner, more?)
+        end)
 
       {:error, e} ->
         Logger.warning("reading a github thread's history failed: #{inspect(e)}", meta(ctx, row))
-        {ctx, "(Bree couldn't read what was said on this #{noun(row)} before this mention.)"}
+
+        {%{ctx | caught_up: []},
+         "(Bree couldn't read what was said on this #{noun(row)} before this mention.)"}
     end
   end
 
