@@ -1,8 +1,9 @@
 defmodule Bree.Jobs.GitHubPost do
   @moduledoc """
-  Posts what's owed to an issue or pull request (ADR 0036): a front agent
-  run's reply, or why a message never reached the agent. One per post,
-  holding the thread while it works.
+  Brings a post on an issue or pull request up to date (ADR 0036): creates
+  or edits a mention's comment, or says a ping, a failure or a reply once.
+  One waiting per post, holding the thread while it works; an edit is
+  enqueued a few seconds out, so changes close together make one edit.
   """
   use Oban.Worker,
     queue: :events,
@@ -16,14 +17,14 @@ defmodule Bree.Jobs.GitHubPost do
   alias Bree.{Jobs, Repo}
   alias Bree.GitHub.{Lock, Post, Posting}
 
-  def for(org_id, kind, subject_id),
-    do: new(%{org_id: org_id, kind: kind, subject_id: subject_id})
+  def for(org_id, kind, subject_id, opts \\ []),
+    do: new(%{org_id: org_id, kind: kind, subject_id: subject_id}, opts)
 
   @impl true
   def perform(%Oban.Job{args: %{"kind" => kind, "subject_id" => subject}} = job) do
     Jobs.in_org(job, fn ->
       case Repo.get_by(Post, kind: kind, subject_id: subject) do
-        %Post{status: s} = post when s in ["pending", "posting"] ->
+        %Post{kind: k, status: s} = post when k == "mention" or s in ["pending", "posting"] ->
           Lock.with_thread(post.org_id, post.repository_id, post.number, fn ->
             Posting.deliver(Repo.reload!(post), job.attempt >= job.max_attempts)
           end)

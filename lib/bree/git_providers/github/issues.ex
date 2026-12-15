@@ -81,15 +81,16 @@ defmodule Bree.GitProviders.GitHub.Issues do
     end
   end
 
-  @doc "A new comment on an issue or pull request; returns its id."
+  @doc "A new comment on an issue or pull request: `{:ok, id, url}`."
   def comment(c, number, body), do: created(c, "/issues/#{number}/comments", body)
 
   @doc "A reply in the review thread of `review_comment_id`, the thread's first comment."
   def reply(c, number, review_comment_id, body),
     do: created(c, "/pulls/#{number}/comments/#{review_comment_id}/replies", body)
 
-  def edit(c, comment_id, body) do
-    case App.api(:patch, c.token, c.base <> "/issues/comments/#{comment_id}", %{body: body}) do
+  @doc "Edits a comment: `{:issue_comment, id}` or `{:review_comment, id}`."
+  def edit(c, target, body) when elem(target, 0) in [:issue_comment, :review_comment] do
+    case App.api(:patch, c.token, c.base <> target_path(target), %{body: body}) do
       {:ok, _, _} -> :ok
       error -> error
     end
@@ -97,7 +98,7 @@ defmodule Bree.GitProviders.GitHub.Issues do
 
   defp created(c, path, body) do
     case App.api(:post, c.token, c.base <> path, %{body: body}) do
-      {:ok, %{"id" => id}, _} -> {:ok, to_string(id)}
+      {:ok, %{"id" => id} = comment, _} -> {:ok, to_string(id), comment["html_url"]}
       {:ok, _, _} -> {:error, "GitHub's answer has no comment id"}
       error -> error
     end

@@ -244,7 +244,11 @@ defmodule Bree.TestGitHub do
   defp answer(conn, "POST", "/issues/" <> rest, _p, _q, %{"body" => text}, _login, _s) do
     [n, "comments"] = String.split(rest, "/")
     id = own(:comments, String.to_integer(n), text)
-    json(conn, 201, %{id: id})
+
+    json(conn, 201, %{
+      id: id,
+      html_url: "https://github.com/acme/api/issues/#{n}#issuecomment-#{id}"
+    })
   end
 
   defp answer(conn, "POST", "/pulls/" <> rest, _p, _q, %{"body" => text}, _login, _s) do
@@ -255,10 +259,13 @@ defmodule Bree.TestGitHub do
         "in_reply_to_id" => String.to_integer(top)
       })
 
-    json(conn, 201, %{id: id})
+    json(conn, 201, %{id: id, html_url: "https://github.com/acme/api/pull/#{n}#discussion_r#{id}"})
   end
 
   defp answer(conn, "PATCH", "/issues/comments/" <> _id, _p, _q, _body, _login, _s),
+    do: json(conn, 200, %{})
+
+  defp answer(conn, "PATCH", "/pulls/comments/" <> _id, _p, _q, _body, _login, _s),
     do: json(conn, 200, %{})
 
   defp answer(conn, _method, _path, _p, _q, _body, _login, _s),

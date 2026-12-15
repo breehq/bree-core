@@ -5,7 +5,7 @@ defmodule Bree.GitHubConversationsTest do
   alias Bree.{Agents, Audit, Fixtures, GitWebhooks, Repo, Scope, Surfaces, TestGitHub}
   alias Bree.Git.{Connection, Repository}
   alias Bree.GitHub.{Mention, Mentions, Post, Posting, Text, Thread}
-  alias Bree.Jobs.{GitHubMentions, GitHubPost, GitHubTaskStatus}
+  alias Bree.Jobs.{GitHubMentions, GitHubPost}
 
   setup :set_mox_global
 
@@ -136,6 +136,14 @@ defmodule Bree.GitHubConversationsTest do
         {path, body}
     after
       timeout -> flunk("nothing was posted")
+    end
+  end
+
+  defp patched(timeout \\ 5_000) do
+    receive do
+      {:github, "PATCH", path, %{"body" => body}} -> {path, body}
+    after
+      timeout -> flunk("nothing was edited")
     end
   end
 
@@ -419,7 +427,11 @@ defmodule Bree.GitHubConversationsTest do
 
       settle()
       assert [%Mention{status: "routed", payload: nil, reaction_id: nil}] = Repo.all(Mention)
-      assert [%Post{kind: "reply", status: "posted"}] = Repo.all(Post)
+
+      assert [%Post{kind: "mention", status: "posted", comment_kind: "issue_comment"} = first] =
+               Repo.all(Post)
+
+      assert first.url == "https://github.com/acme/api/issues/12#issuecomment-#{first.comment_id}"
       assert [_] = audited("github.thread_started")
       assert [_] = audited("github.mention_routed")
       assert [_] = audited("github.posted")
@@ -433,9 +445,19 @@ defmodule Bree.GitHubConversationsTest do
 
       Process.sleep(5)
       comment_event(12, TestGitHub.user("bob", 1002), "@bree-test any news?")
-      {_, reply} = posted()
+      {path, reply} = posted()
+      assert path == "/repositories/555/issues/12/comments"
       assert reply =~ "From Bob"
+      refute reply =~ "From Ada"
       assert Repo.aggregate(Thread, :count) == 1
+
+      # A new mention is a new comment; the first is left as it was.
+      wait_until(fn ->
+        Repo.aggregate(from(p in Post, where: p.status == "posted"), :count) == 2
+      end)
+
+      assert [_, _] = Repo.all(from p in Post, where: p.kind == "mention", distinct: p.comment_id)
+      refute_received {:github, "PATCH", _, _}
 
       [_, second] = prompts(thread.conversation_id)
       assert second =~ "since you last read it"
@@ -678,12 +700,56 @@ defmodule Bree.GitHubConversationsTest do
       assert_receive {:github, "DELETE", "/repositories/555/issues/comments/" <> eyes, _}, 5_000
       assert String.ends_with?(eyes, "/reactions/77")
       assert_receive {:github, "POST", _, %{"content" => "confused"}}, 5_000
-      {_, text} = posted()
+
+      # It's said in the mention's comment, which already exists: an edit, not a new comment.
+      comment_id = Repo.get_by!(Post, kind: "mention").comment_id
+      {path, text} = patched()
+      assert path == "/repositories/555/issues/comments/#{comment_id}"
 
       assert text ==
                "I can't work in Acme yet: it has no model access. An owner adds it with `bree secrets set anthropic`."
 
-      _ = ctx
+      refute_received {:github, "POST", "/repositories/555/issues/12/comments", _}
+      assert %Post{status: "folded"} = Repo.get_by!(Post, kind: "failure")
+
+      # A mention with no comment yet gets one that says why.
+      flush_github()
+
+      {:ok, unsent} =
+        Repo.insert(%Bree.Conversations.Message{
+          org_id: ctx.org.id,
+          conversation_id: thread.conversation_id,
+          agent_id: front.id,
+          principal_id: ctx.ada.id,
+          source: "human",
+          body: "again",
+          status: "failed",
+          error: "the runtime failed",
+          error_code: "runtime_failed"
+        })
+
+      Repo.insert!(%Mention{
+        org_id: ctx.org.id,
+        connection_id: mention.connection_id,
+        repository_id: ctx.repo.id,
+        number: 12,
+        kind: "issue",
+        source_kind: "issue_comment",
+        source_id: "777",
+        source_created_at: DateTime.utc_now(),
+        author_id: "1001",
+        author_login: "ada",
+        delivery: "d-777",
+        status: "routed",
+        principal_id: ctx.ada.id,
+        message_id: unsent.id
+      })
+
+      Surfaces.message_failed(front, unsent)
+      {path, text} = posted()
+      assert path == "/repositories/555/issues/12/comments"
+      assert text =~ "its runtime failed to set up"
+      assert Repo.aggregate(from(p in Post, where: p.kind == "mention"), :count) == 2
     end
 
     test "a reply is posted once: a claim taken is left alone, one left mid-call is given up",
@@ -696,28 +762,42 @@ defmodule Bree.GitHubConversationsTest do
       wait_until(run_ended)
       run = run_ended.()
 
+      mention = Repo.one!(Mention)
+
+      wait_until(fn ->
+        match?(%Post{run_id: id} when id == run.id, Repo.get_by(Post, kind: "mention"))
+      end)
+
       context = Posting.context(ctx.repo, 12)
-      assert {:ok, %Post{status: "posting"}} = Posting.claim(context, "reply", run.id)
-      assert :taken = Posting.claim(context, "reply", run.id)
+      assert {:ok, %Post{status: "posting"}} = Posting.claim(context, "mention", mention.id)
+      assert :taken = Posting.claim(context, "mention", mention.id)
 
       job = %Oban.Job{
-        args: %{"org_id" => ctx.org.id, "kind" => "reply", "subject_id" => run.id},
+        args: %{"org_id" => ctx.org.id, "kind" => "mention", "subject_id" => mention.id},
         attempt: 1,
         max_attempts: 5
       }
 
       flush_github()
-      assert :ok = GitHubPost.perform(job)
+      assert {:snooze, _} = GitHubPost.perform(job)
       refute_received {:github, "POST", "/repositories/555/issues/12/comments", _}
-      assert %Post{status: "posting"} = Repo.get_by!(Post, kind: "reply", subject_id: run.id)
 
-      Repo.update_all(from(p in Post, where: p.subject_id == ^run.id),
+      assert %Post{status: "posting"} =
+               Repo.get_by!(Post, kind: "mention", subject_id: mention.id)
+
+      Repo.update_all(from(p in Post, where: p.subject_id == ^mention.id),
         set: [updated_at: DateTime.add(DateTime.utc_now(), -3600)]
       )
 
       assert :ok = GitHubPost.perform(job)
       refute_received {:github, "POST", "/repositories/555/issues/12/comments", _}
-      assert %Post{status: "abandoned"} = Repo.get_by!(Post, kind: "reply", subject_id: run.id)
+
+      assert %Post{status: "abandoned", owed_at: nil} =
+               Repo.get_by!(Post, kind: "mention", subject_id: mention.id)
+
+      # An abandoned comment is never created, and never edited.
+      assert :ok = GitHubPost.perform(job)
+      refute_received {:github, _, "/repositories/555/issues/" <> _, %{"body" => _}}
 
       # Two claims at once: one wins.
       other = Ecto.UUID.generate()
@@ -778,6 +858,30 @@ defmodule Bree.GitHubConversationsTest do
 
       assert id == ctx.repo.id
     end
+
+    test "the sweeper hands back comments owed an edit", ctx do
+      stop_supervised!(Bree.TestJobs)
+      mention_id = Ecto.UUID.generate()
+
+      Repo.insert!(%Post{
+        org_id: ctx.org.id,
+        repository_id: ctx.repo.id,
+        number: 12,
+        kind: "mention",
+        subject_id: mention_id,
+        status: "posted",
+        comment_id: "1",
+        comment_kind: "issue_comment",
+        owed_at: DateTime.add(DateTime.utc_now(), -60)
+      })
+
+      Bree.GitHub.Sweeper.sweep(30)
+
+      assert [%Oban.Job{args: %{"kind" => "mention", "subject_id" => ^mention_id}}] =
+               Repo.system(fn ->
+                 Repo.all(from j in Oban.Job, where: j.worker == "Bree.Jobs.GitHubPost")
+               end)
+    end
   end
 
   defp wait_until(fun, tries \\ 300) do
@@ -829,12 +933,13 @@ defmodule Bree.GitHubConversationsTest do
     end
   end
 
-  describe "a task's status comment" do
+  describe "a mention's comment" do
     setup ctx do
       comment_event(12, ada(), "@bree-test fix it")
-      posted()
+      {_, _} = posted()
       settle()
       thread = Repo.one!(Thread)
+      post = Repo.get_by!(Post, kind: "mention")
 
       task =
         Repo.insert!(%Bree.Tasks.Task{
@@ -851,24 +956,61 @@ defmodule Bree.GitHubConversationsTest do
           branch: "bree/fix-login"
         })
 
-      %{thread: thread, task: task}
+      flush_github()
+      %{thread: thread, task: task, post: post, front: Bree.GitHub.Threads.front_agent(thread)}
     end
 
-    test "is posted, then edited as the task changes, at most once every few seconds", ctx do
-      flush_github()
-      Surfaces.task_changed(ctx.task)
-      {path, text} = posted()
-      assert path == "/repositories/555/issues/12/comments"
-      assert text =~ "**Task: Fix login on @Safari** · ⚙️ Setting up its workspace"
-      assert text =~ "`acme/api` on branch `bree/fix-login`"
-      assert text =~ "`bree tasks show #{ctx.task.id}`"
+    # The core tells the front agent that the task's run ended, as `Bree.Tasks` does.
+    defp relay(ctx, task, text) do
+      now = DateTime.utc_now()
 
-      assert text =~
+      run =
+        Repo.insert!(%Agents.Run{
+          org_id: ctx.org.id,
+          agent_id: task.agent_id,
+          status: "completed",
+          started_at: now,
+          ended_at: now
+        })
+
+      {:ok, _} =
+        Agents.send_message(
+          ctx.front,
+          ctx.ada,
+          "Task \"#{task.title}\" (#{task.id}) completed. #{text}",
+          "core",
+          key: "run-ended:" <> run.id
+        )
+    end
+
+    # The reply, and the one status block after it.
+    defp parts(text) do
+      pieces = String.split(text, "\n\n---\n\n")
+      {pieces |> Enum.drop(-1) |> Enum.join("\n\n---\n\n"), List.last(pieces)}
+    end
+
+    defp mention_job(org_id, mention_id),
+      do: %Oban.Job{
+        args: %{"org_id" => org_id, "kind" => "mention", "subject_id" => mention_id},
+        attempt: 1,
+        max_attempts: 5
+      }
+
+    test "holds the reply, the task's status as it changes, and the task's result, in one comment",
+         ctx do
+      edit_path = "/repositories/555/issues/comments/#{ctx.post.comment_id}"
+      Surfaces.task_delegated(ctx.task, ctx.thread.conversation_id)
+
+      {path, text} = patched()
+      assert path == edit_path
+      {reply, block} = parts(text)
+      assert reply =~ "echo: From Ada"
+      assert block =~ "**Task: Fix login on @Safari** · ⚙️ Setting up its workspace"
+      assert block =~ "`acme/api` on branch `bree/fix-login`"
+      assert block =~ "`bree tasks show #{ctx.task.id}`"
+
+      assert block =~
                "[Conversation page](https://bree.test/conversations/#{ctx.thread.conversation_id})"
-
-      post = fn -> Repo.get_by(Post, kind: "task", subject_id: ctx.task.id) end
-      wait_until(fn -> match?(%Post{status: "posted"}, post.()) end)
-      %Post{comment_id: comment_id} = post.()
 
       # Waiting on a person: said, with the page, never the approval itself.
       Repo.insert!(%Bree.Approvals.Approval{
@@ -885,11 +1027,8 @@ defmodule Bree.GitHubConversationsTest do
       })
 
       Surfaces.task_waiting_changed(ctx.task.id)
-
-      assert_receive {:github, "PATCH", "/repositories/555/issues/comments/" <> ^comment_id,
-                      %{"body" => edited}},
-                     5_000
-
+      {^edit_path, edited} = patched()
+      assert edited =~ "echo: From Ada"
       assert edited =~ "✋ Waiting for approval"
       assert edited =~ "Waiting for a person's approval: decide on the conversation's page"
       refute edited =~ "private"
@@ -912,29 +1051,209 @@ defmodule Bree.GitHubConversationsTest do
         )
         |> Repo.update!()
 
-      job = %Oban.Job{args: %{"org_id" => ctx.org.id, "task_id" => task.id}}
-      assert {:snooze, s} = GitHubTaskStatus.perform(job)
+      Surfaces.task_changed(task)
+      job = mention_job(ctx.org.id, ctx.post.subject_id)
+      assert {:snooze, s} = GitHubPost.perform(job)
       assert s > 1
       refute_received {:github, "PATCH", _, _}
 
       Application.put_env(:bree, Posting, card_ms: 0)
-      assert :ok = GitHubTaskStatus.perform(job)
-      assert_received {:github, "PATCH", _, %{"body" => edited}}
+      assert :ok = GitHubPost.perform(job)
+      assert_received {:github, "PATCH", ^edit_path, %{"body" => edited}}
       assert edited =~ "✅ Done for now"
       assert edited =~ "[pull request #13](https://github.com/acme/api/pull/13)"
-      assert Repo.aggregate(Post, :count) == 2
-      assert [_] = audited("github.task_status_posted")
-      assert [_, _] = audited("github.task_status_edited")
+      assert %Post{owed_at: nil} = Repo.reload!(ctx.post)
+
+      # The task's result, relayed to the front agent, replaces the reply above the status.
+      start_supervised!(Bree.TestJobs)
+      relay(ctx, task, "All done.")
+      {^edit_path, edited} = patched()
+      {reply, block} = parts(edited)
+      assert reply =~ "echo: From Bree's core, for Ada:"
+      assert reply =~ "All done."
+      refute reply =~ "fix it"
+      assert block =~ "✅ Done for now"
+
+      # All of it was edits: one comment, no ping, as the reply was recent.
+      refute_received {:github, "POST", "/repositories/555/issues/12/comments", _}
+      assert [%Post{kind: "mention"}] = Repo.all(Post)
+      assert length(audited("github.edited")) >= 3
+      settle()
     end
 
-    test "changes are gathered: one job waits per task", ctx do
+    test "a task's result long after the reply also pings the person who asked", ctx do
+      Application.put_env(:bree, Posting, card_ms: 0, ping_after_ms: 1_000)
+      edit_path = "/repositories/555/issues/comments/#{ctx.post.comment_id}"
+      Surfaces.task_delegated(ctx.task, ctx.thread.conversation_id)
+      {^edit_path, _} = patched()
+
+      task =
+        ctx.task
+        |> Ecto.Changeset.change(
+          status: "idle",
+          pull_request: 13,
+          pull_request_url: "https://github.com/acme/api/pull/13"
+        )
+        |> Repo.update!()
+
+      Repo.update_all(from(p in Post, where: p.id == ^ctx.post.id),
+        set: [replied_at: DateTime.add(DateTime.utc_now(), -10)]
+      )
+
+      relay(ctx, task, "Opened a pull request.")
+      {^edit_path, edited} = patched()
+      assert edited =~ "Opened a pull request."
+
+      {path, ping} = posted()
+      assert path == "/repositories/555/issues/12/comments"
+
+      assert ping ==
+               ~s(@ada the task "Fix login on @Safari" finished, with pull request #13. ) <>
+                 "Details are in my comment: #{ctx.post.url}"
+
+      wait_until(fn -> match?(%Post{status: "posted"}, Repo.get_by(Post, kind: "ping")) end)
+      assert [_] = audited("github.pinged")
+
+      # The ping is said once.
+      ping_post = Repo.get_by!(Post, kind: "ping")
+
+      assert :ok =
+               GitHubPost.perform(%Oban.Job{
+                 args: %{
+                   "org_id" => ctx.org.id,
+                   "kind" => "ping",
+                   "subject_id" => ping_post.subject_id
+                 },
+                 attempt: 1,
+                 max_attempts: 5
+               })
+
+      refute_receive {:github, "POST", "/repositories/555/issues/12/comments", _}, 200
+      settle()
+    end
+
+    test "a task continued from a later mention shows in that mention's comment", ctx do
+      Surfaces.task_delegated(ctx.task, ctx.thread.conversation_id)
+      {_, _} = patched()
+
+      comment_event(12, TestGitHub.user("bob", 1002), "@bree-test keep going")
+      {_, second} = posted()
+      assert second =~ "From Bob"
+      settle()
+      later = Repo.one!(from p in Post, where: p.kind == "mention" and p.id != ^ctx.post.id)
+      wait_until(fn -> Repo.reload!(later).status == "posted" end)
+      later = Repo.reload!(later)
+      flush_github()
+
+      # The front agent continues the task while answering the later mention.
+      Surfaces.task_delegated(ctx.task, ctx.thread.conversation_id)
+      edits = Map.new([patched(), patched()])
+
+      moved = edits["/repositories/555/issues/comments/#{ctx.post.comment_id}"]
+      assert moved =~ "echo: From Ada"
+
+      assert moved =~
+               "**Task: Fix login on @Safari** · continued in [a later comment](#{later.url})"
+
+      refute moved =~ "bree tasks show"
+
+      shown = edits["/repositories/555/issues/comments/#{later.comment_id}"]
+      assert shown =~ "From Bob"
+      assert shown =~ "`bree tasks show #{ctx.task.id}`"
+
+      # Its changes, and its result, go to the later comment only.
+      task = ctx.task |> Ecto.Changeset.change(status: "idle") |> Repo.update!()
+      Surfaces.task_changed(task)
+      {path, _} = patched()
+      assert path == "/repositories/555/issues/comments/#{later.comment_id}"
+
+      relay(ctx, task, "Finished.")
+      {path, edited} = patched()
+      assert path == "/repositories/555/issues/comments/#{later.comment_id}"
+      assert edited =~ "Finished."
+      refute_receive {:github, "PATCH", _, _}, 200
+      settle()
+    end
+
+    test "changes are gathered: one job waits per comment", ctx do
+      Surfaces.task_delegated(ctx.task, ctx.thread.conversation_id)
+      {_, _} = patched()
       stop_supervised!(Bree.TestJobs)
       for _ <- 1..5, do: Surfaces.task_changed(ctx.task)
 
-      assert [_] =
+      assert [%Oban.Job{args: %{"kind" => "mention"}}] =
                Repo.system(fn ->
-                 Repo.all(from j in Oban.Job, where: j.worker == "Bree.Jobs.GitHubTaskStatus")
+                 Repo.all(
+                   from j in Oban.Job,
+                     where:
+                       j.worker == "Bree.Jobs.GitHubPost" and
+                         j.state in ["available", "scheduled"]
+                 )
                end)
+    end
+  end
+
+  describe "a mention's comment, otherwise" do
+    test "in a review thread is edited there", ctx do
+      deliver("pull_request_review_comment", %{
+        "action" => "created",
+        "pull_request" => %{"number" => 7},
+        "comment" => %{
+          "id" => 501,
+          "in_reply_to_id" => 500,
+          "body" => "@bree-test rename this",
+          "user" => ada(),
+          "path" => "lib/login.ex",
+          "line" => 12,
+          "diff_hunk" => "@@ -10,3 +10,3 @@",
+          "created_at" =>
+            DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+        }
+      })
+
+      {"/repositories/555/pulls/7/comments/500/replies", _} = posted()
+      settle()
+      thread = Repo.one!(Thread)
+      post = Repo.get_by!(Post, kind: "mention")
+      assert %Post{comment_kind: "review_comment"} = post
+      assert post.url =~ "#discussion_r#{post.comment_id}"
+
+      task =
+        Repo.insert!(%Bree.Tasks.Task{
+          org_id: ctx.org.id,
+          conversation_id: thread.conversation_id,
+          agent_id: Agents.create_agent!(ctx.org, nil, "task").id,
+          repository_id: ctx.repo.id,
+          requested_by_id: ctx.ada.id,
+          title: "Rename",
+          intent: "rename",
+          status: "working",
+          ref: "refs/heads/feature",
+          commit: String.duplicate("a", 40),
+          branch: "feature"
+        })
+
+      Surfaces.task_delegated(task, thread.conversation_id)
+      {path, text} = patched()
+      assert path == "/repositories/555/pulls/comments/#{post.comment_id}"
+      assert text =~ "**Task: Rename**"
+      refute_received {:github, "POST", "/repositories/555/issues/7/comments", _}
+    end
+
+    test "is cut to GitHub's limit in its reply, keeping its tasks' status whole" do
+      blocks = ["**Task: One** · ⏳ Working\nmore", "**Task: Two** · ✅ Done for now"]
+      reply = "Here:\n```\n" <> String.duplicate("x", 70_000)
+      text = Posting.compose(reply, blocks, @slug)
+
+      assert String.length(text) <= Text.limit()
+      [cut, rest] = String.split(text, "\n\n---\n\n")
+      assert cut =~ ~r/\n```\n\n_\(cut short/
+      assert rest == Enum.join(blocks, "\n\n")
+
+      assert Posting.compose("short", [], @slug) == "short"
+      assert Posting.compose(nil, blocks, @slug) == Enum.join(blocks, "\n\n")
+      assert Posting.compose(nil, [], @slug) == ""
+      assert Posting.compose("cc @acme/owners", [], @slug) == "cc @‍acme/owners"
     end
   end
 

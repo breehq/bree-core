@@ -380,11 +380,13 @@ defmodule Bree.ClusterTest do
     thread = Repo.one!(Bree.GitHub.Thread)
     front = Bree.GitHub.Threads.front_agent(thread)
 
-    # Whichever node runs the reply's job, it's posted once.
-    wait_until(fn -> Repo.one(from p in Bree.GitHub.Post, where: p.kind == "reply") != nil end)
+    # Whichever node runs the mention's comment job, it's posted once.
+    wait_until(fn ->
+      match?(%{run_id: id} when is_binary(id), Repo.one(Bree.GitHub.Post))
+    end)
 
     post_job =
-      Bree.Jobs.GitHubPost.for(ctx.org.id, "reply", Repo.one!(Bree.GitHub.Post).subject_id)
+      Bree.Jobs.GitHubPost.for(ctx.org.id, "mention", Repo.one!(Bree.GitHub.Post).subject_id)
 
     args = Jason.decode!(Jason.encode!(post_job.changes.args))
 
