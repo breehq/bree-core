@@ -17,6 +17,7 @@ defmodule Bree.Release do
   @doc "Issues a setup code (ADR 0011) and prints it; it retires unused ones."
   def setup_code do
     Application.load(@app)
+    {:ok, _} = Application.ensure_all_started(:tzdata)
 
     {:ok, code, _} =
       Ecto.Migrator.with_repo(Bree.Repo.Postgres, fn _ -> Bree.Auth.SetupCodes.issue() end)
