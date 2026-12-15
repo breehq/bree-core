@@ -42,6 +42,13 @@ defmodule Bree.Surfaces do
     GitHub.Threads.message_failed(agent, message)
   end
 
+  @doc """
+  A front agent in `conversation_id` started or continued a task: on GitHub,
+  its status moves to the comment of the mention being answered.
+  """
+  def task_delegated(task, conversation_id),
+    do: GitHub.Threads.task_delegated(task, conversation_id)
+
   @doc "A task changed: where its conversation is, its status follows."
   def task_changed(task) do
     Slack.Threads.task_changed(task)
@@ -50,7 +57,7 @@ defmodule Bree.Surfaces do
 
   @doc """
   What a task waits for changed (its build ended, an approval was asked or
-  decided): status comments on GitHub show it; Slack's cards follow builds
+  decided): mentions' comments on GitHub show it; Slack's cards follow builds
   themselves and don't show approvals.
   """
   def task_waiting_changed(nil), do: :ok

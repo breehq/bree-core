@@ -13,14 +13,16 @@ defmodule Bree.GitHub.Text do
   def limit, do: @limit
 
   @doc "The agent's Markdown, made safe to post as the app `slug`."
-  def outbound(markdown, slug) do
+  def outbound(markdown, slug), do: markdown |> neutralize(slug) |> cut(@limit)
+
+  @doc "Team mentions and mentions of the app `slug`, made into plain text."
+  def neutralize(markdown, slug) do
     markdown
     |> String.replace(
       ~r/(?<![\w@\/.-])@([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][\w.-]*)/u,
       "@" <> @zwj <> "\\1"
     )
     |> neutralize_self(slug)
-    |> truncate()
   end
 
   defp neutralize_self(text, slug) when is_binary(slug) and slug != "" do
@@ -33,11 +35,12 @@ defmodule Bree.GitHub.Text do
 
   defp neutralize_self(text, _slug), do: text
 
-  defp truncate(text) do
-    if String.length(text) <= @limit do
+  @doc "The text cut to `limit` characters, with an open code block closed and a note."
+  def cut(text, limit) do
+    if String.length(text) <= limit do
       text
     else
-      cut = String.slice(text, 0, @limit - String.length(@note) - 4)
+      cut = String.slice(text, 0, max(limit - String.length(@note) - 4, 0))
       fence = if rem(length(String.split(cut, "```")) - 1, 2) == 1, do: "\n```", else: ""
       cut <> fence <> @note
     end

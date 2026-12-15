@@ -137,6 +137,7 @@ defmodule Bree.Tasks do
     {:ok, _} =
       Agents.send_message(agent!(task), principal, task.intent, source, conversation: origin)
 
+    if front, do: Bree.Surfaces.task_delegated(task, origin)
     Bree.Surfaces.task_changed(task)
     Bree.Events.Tasks.emit(task, "task.started")
     {:ok, task}
@@ -529,6 +530,7 @@ defmodule Bree.Tasks do
                    conversation: conversation_id,
                    key: key
                  ) do
+            if source == "front_agent", do: Bree.Surfaces.task_delegated(task, conversation_id)
             set_status(task, "working")
             {:ok, message}
           end

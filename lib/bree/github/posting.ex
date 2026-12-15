@@ -1,26 +1,33 @@
 defmodule Bree.GitHub.Posting do
   @moduledoc """
-  What Bree posts on an issue or a pull request (ADR 0036), as its app: each
-  front agent run's reply, once, when the run ends; why a message never
-  reached the agent; and one status comment per task, edited as the task
-  changes, at most once every few seconds. Every post is claimed before
-  GitHub is called (`Bree.GitHub.Post`), and the caller holds the thread
-  (`Bree.GitHub.Lock`).
+  What Bree posts on an issue or a pull request (ADR 0036), as its app.
 
-  A reply to a mention in a review comment goes in that review thread;
-  anything else is a comment on the issue or pull request. Approvals are
-  never posted: a task waiting on one says so, with its conversation's page.
+  Each mention gets one comment (`kind: "mention"`), created when the front
+  agent's run for it ends and edited through its life, at most once every few
+  seconds: the latest reply to the mention, then a status block for each
+  task the mention started or continued. A task's outcome, relayed back to
+  the front agent, replaces the reply; when the reply it replaces is older
+  than `ping_after_ms`, a short new comment pings the person who asked,
+  since GitHub doesn't notify on edits. A message that never reached the
+  agent says why in its mention's comment.
+
+  Every comment is claimed before GitHub is called (`Bree.GitHub.Post`), so
+  it's created once, and the caller holds the thread (`Bree.GitHub.Lock`). A
+  mention in a review comment is answered in that review thread; anything
+  else is a comment on the issue or pull request. Approvals are never
+  posted: a task waiting on one says so, with its conversation's page.
   """
   import Ecto.Query
   require Logger
 
-  alias Bree.{Agents, Audit, Builds, Repo}
+  alias Bree.{Agents, Audit, Builds, Jobs, Repo}
   alias Bree.Accounts.Organization
   alias Bree.Approvals.Approval
   alias Bree.Conversations.Message
   alias Bree.Git.{Connection, Repository}
-  alias Bree.GitHub.{Mention, Post, Text, Thread, Threads}
+  alias Bree.GitHub.{Mention, Post, TaskBlock, Text, Threads}
   alias Bree.GitProviders.GitHub.{App, Issues}
+  alias Bree.Tasks.Task
 
   ## Context
 
@@ -75,7 +82,7 @@ defmodule Bree.GitHub.Posting do
         on_conflict:
           from(p in Post,
             update: [set: [status: "posting", updated_at: ^now]],
-            where: p.status == "pending"
+            where: p.status in ["pending", "empty"]
           ),
         conflict_target: [:kind, :subject_id],
         returning: true
@@ -123,9 +130,9 @@ defmodule Bree.GitHub.Posting do
     with {:ok, post} <- claim(ctx, kind, subject_id) do
       ctx = client(ctx)
 
-      case say(ctx, review_thread_id, text) do
-        {:ok, id} ->
-          {:ok, save(post, status: "posted", comment_id: id)}
+      case say(ctx, review_thread_id, out(ctx, text)) do
+        {:ok, comment} ->
+          {:ok, save(post, status: "posted", comment_id: comment.id, url: comment.url)}
 
         {:error, e} ->
           Logger.error("posting a github #{kind} comment failed: #{inspect(e)}",
@@ -142,12 +149,16 @@ defmodule Bree.GitHub.Posting do
   end
 
   # A review thread's reply, or else a comment on the issue or pull request.
-  defp say(ctx, nil, text), do: Issues.comment(ctx.client, ctx.number, out(ctx, text))
+  defp say(ctx, nil, text) do
+    with {:ok, id, url} <- Issues.comment(ctx.client, ctx.number, text),
+         do: {:ok, %{id: id, url: url, kind: "issue_comment"}}
+  end
 
   defp say(ctx, review_thread_id, text) do
-    case Issues.reply(ctx.client, ctx.number, review_thread_id, out(ctx, text)) do
+    case Issues.reply(ctx.client, ctx.number, review_thread_id, text) do
+      {:ok, id, url} -> {:ok, %{id: id, url: url, kind: "review_comment"}}
       {:error, :not_found} -> say(ctx, nil, text)
-      result -> result
+      error -> error
     end
   end
 
@@ -206,22 +217,371 @@ defmodule Bree.GitHub.Posting do
     :ok
   end
 
-  ## Replies and failures
+  ## Delivering
 
   @doc """
-  Posts what's owed for `{kind, subject}`: a run's reply or a failed
-  message's reason. `{:error, reason}` asks to be tried again; on the last
-  attempt (`last?`) a failed post is given up.
+  Brings the post for `{kind, subject}` up to date on GitHub: creates or
+  edits a mention's comment, or says a ping, a failure or a reply once.
+  `{:error, reason}` asks to be tried again; on the last attempt (`last?`) a
+  once-post is given up. `{:snooze, seconds}` when an edit must wait.
   """
   def deliver(%Post{} = post, last?) do
     repo = Repo.get!(Repository, post.repository_id)
     ctx = context(repo, post.number)
 
     case post.kind do
+      "mention" -> sync(ctx, post)
+      "ping" -> ping(ctx, post, last?)
       "reply" -> reply(ctx, post, last?)
       "failure" -> failure(ctx, post, last?)
+      _ -> :ok
     end
   end
+
+  ## A mention's comment
+
+  @doc """
+  Creates the mention's comment once its reply is ready, or edits it when
+  its text changed and the last edit was long enough ago (`force` doesn't
+  wait).
+  """
+  def sync(ctx, %Post{kind: "mention"} = post, force \\ false) do
+    started = DateTime.utc_now()
+
+    result =
+      case post.status do
+        s when s in ["pending", "empty"] ->
+          create(ctx, post)
+
+        "posting" when is_nil(post.comment_id) ->
+          if DateTime.diff(started, post.updated_at, :millisecond) > claim_ms() do
+            abandon("mention", post.subject_id, DateTime.add(started, -claim_ms(), :millisecond))
+            :ok
+          else
+            {:snooze, 2}
+          end
+
+        "posted" ->
+          edit(ctx, post, force)
+
+        _ ->
+          :ok
+      end
+
+    if result == :ok, do: settle(post, started)
+    result
+  end
+
+  # Nothing more is owed for what changed before `started`.
+  defp settle(post, started) do
+    Repo.update_all(
+      from(p in Post, where: p.id == ^post.id and p.owed_at <= ^started),
+      set: [owed_at: nil]
+    )
+  end
+
+  defp create(ctx, post) do
+    mention = Repo.get!(Mention, post.subject_id)
+    ready? = is_binary(post.run_id) or is_binary(post.message_id)
+    body = if ready?, do: render(ctx, post), else: ""
+
+    cond do
+      not ready? ->
+        :ok
+
+      body == "" ->
+        save(post, status: "empty")
+        eyes_off(ctx, answered(post, mention))
+        Logger.info("the front agent's run wrote nothing to post", meta(ctx, post))
+        :ok
+
+      true ->
+        case claim(ctx, "mention", mention.id) do
+          {:ok, claimed} ->
+            ctx = client(ctx)
+
+            case say(ctx, mention.review_thread_id, body) do
+              {:ok, comment} ->
+                now = DateTime.utc_now()
+
+                post =
+                  save(claimed,
+                    status: "posted",
+                    comment_id: comment.id,
+                    comment_kind: comment.kind,
+                    url: comment.url,
+                    digest: digest(body),
+                    edited_at: now,
+                    replied_at: now
+                  )
+
+                eyes_off(ctx, answered(post, mention))
+                Threads.owe_pointers(post)
+                posted(ctx, post, "github.posted")
+                :ok
+
+              {:error, e} ->
+                save(claimed, status: "pending")
+                {:error, "posting a mention's comment to github failed: #{inspect(e)}"}
+            end
+
+          :taken ->
+            {:snooze, 2}
+        end
+    end
+  end
+
+  defp edit(ctx, post, force) do
+    body = render(ctx, post)
+    digest = digest(body)
+
+    wait =
+      card_ms() -
+        DateTime.diff(DateTime.utc_now(), post.edited_at || post.updated_at, :millisecond)
+
+    cond do
+      post.digest == digest ->
+        eyes_off(ctx, answered(post, Repo.get!(Mention, post.subject_id)))
+        :ok
+
+      wait > 0 and not force ->
+        {:snooze, max(1, div(wait + 999, 1000))}
+
+      true ->
+        ctx = client(ctx)
+        target = {String.to_existing_atom(post.comment_kind), post.comment_id}
+
+        case Issues.edit(ctx.client, target, body) do
+          :ok ->
+            post = save(post, digest: digest, edited_at: DateTime.utc_now())
+            eyes_off(ctx, answered(post, Repo.get!(Mention, post.subject_id)))
+            posted(ctx, post, "github.edited")
+            :ok
+
+          {:error, :not_found} ->
+            Logger.warning(
+              "a mention's comment is gone from github; it isn't posted again",
+              meta(ctx, post)
+            )
+
+            save(post, digest: digest)
+            :ok
+
+          {:error, e} ->
+            {:error, "editing a mention's comment on github failed: #{inspect(e)}"}
+        end
+    end
+  end
+
+  # The mention, and any other mention its run answered, lose their 👀.
+  defp answered(%Post{run_id: nil}, mention), do: [mention]
+
+  defp answered(post, mention),
+    do: Enum.uniq_by([mention | mentions_of_run(post.run_id)], & &1.id)
+
+  defp digest(text), do: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)
+
+  defp posted(ctx, post, action) do
+    thread = Threads.get(ctx.repo.id, ctx.number)
+
+    Audit.record!(ctx.org.id, action,
+      subject: post,
+      data: %{
+        repository: ctx.repo.path,
+        number: ctx.number,
+        comment_id: post.comment_id,
+        mention_id: post.subject_id,
+        run_id: post.run_id,
+        message_id: post.message_id
+      }
+    )
+
+    Logger.info(
+      if(action == "github.posted",
+        do: "mention's comment posted to github",
+        else: "mention's comment edited on github"
+      ),
+      meta(ctx, post) ++ [conversation_id: thread && thread.conversation_id]
+    )
+
+    if action == "github.posted" do
+      run = post.run_id && Repo.get(Agents.Run, post.run_id)
+
+      Bree.Activity.publish(ctx.org.id, "github.reply", %{
+        agent_id: run && run.agent_id,
+        run_id: post.run_id,
+        conversation_id: thread && thread.conversation_id,
+        repository: ctx.repo.path,
+        number: ctx.number
+      })
+    end
+  end
+
+  defp meta(ctx, post),
+    do: [
+      org_id: ctx.org.id,
+      repository: ctx.repo.path,
+      number: ctx.number,
+      github_post: post.id,
+      github_mention: post.subject_id,
+      run_id: post.run_id
+    ]
+
+  @doc """
+  The mention's comment: its reply, then its tasks' status blocks. The reply
+  is cut first, so the blocks stay whole within GitHub's limit.
+  """
+  def render(ctx, %Post{} = post) do
+    thread = Threads.get(ctx.repo.id, ctx.number)
+    compose(reply_of(ctx, post), blocks(post, thread), ctx.slug)
+  end
+
+  @separator "\n\n---\n\n"
+
+  @doc false
+  def compose(reply, blocks, slug) do
+    reply = reply && Text.neutralize(reply, slug)
+    blocks = blocks |> Enum.map(&Text.neutralize(&1, slug)) |> Enum.join("\n\n")
+    budget = Text.limit() - String.length(blocks) - String.length(@separator)
+
+    case {reply, blocks} do
+      {nil, ""} -> ""
+      {nil, blocks} -> Text.cut(blocks, Text.limit())
+      {reply, ""} -> Text.cut(reply, Text.limit())
+      {reply, blocks} when budget < 200 -> Text.cut(reply <> @separator <> blocks, Text.limit())
+      {reply, blocks} -> Text.cut(reply, budget) <> @separator <> blocks
+    end
+  end
+
+  defp reply_of(ctx, %Post{message_id: id}) when is_binary(id),
+    do: failure_text(ctx, Repo.get!(Message, id))
+
+  defp reply_of(_ctx, %Post{run_id: id}) when is_binary(id),
+    do: reply_text(Repo.get!(Agents.Run, id))
+
+  defp reply_of(_ctx, _post), do: nil
+
+  defp blocks(post, thread) do
+    Repo.all(
+      from b in TaskBlock,
+        join: t in Task,
+        on: t.id == b.task_id,
+        where: b.post_id == ^post.id,
+        order_by: [b.inserted_at, b.id],
+        select: {b, t}
+    )
+    |> Enum.map(fn
+      {%TaskBlock{moved_to_id: nil}, task} ->
+        task_text(task, Repo.get!(Repository, task.repository_id), thread)
+
+      {%TaskBlock{moved_to_id: later}, task} ->
+        where =
+          case Repo.get(Post, later) do
+            %Post{url: url} when is_binary(url) -> "[a later comment](#{url})"
+            _ -> "a later comment"
+          end
+
+        "**Task: #{one_line(task.title)}** · continued in #{where}"
+    end)
+  end
+
+  ## Pings
+
+  # The mention's comment is brought up to date first, so the ping points at what changed.
+  defp ping(ctx, post, last?) do
+    parent = Repo.get!(Post, post.parent_id)
+
+    case sync(ctx, parent, true) do
+      {:snooze, s} ->
+        {:snooze, s}
+
+      _ ->
+        parent = Repo.reload!(parent)
+        mention = Repo.get!(Mention, parent.subject_id)
+        run = Repo.get!(Agents.Run, post.subject_id)
+        place = if parent.comment_kind == "review_comment", do: mention.review_thread_id
+
+        with {:ok, post} <- claim(ctx, "ping", run.id) do
+          ctx = client(ctx)
+
+          case say(ctx, place, out(ctx, ping_text(mention, parent, run))) do
+            {:ok, comment} ->
+              post = save(post, status: "posted", comment_id: comment.id, url: comment.url)
+
+              Audit.record!(ctx.org.id, "github.pinged",
+                subject: post,
+                data: %{
+                  repository: ctx.repo.path,
+                  number: ctx.number,
+                  comment_id: post.comment_id,
+                  login: mention.author_login,
+                  run_id: run.id
+                }
+              )
+
+              Logger.info("pinged #{mention.author_login} on github", meta(ctx, parent))
+              :ok
+
+            {:error, e} ->
+              retry(post, last?, "posting a ping to github failed: #{inspect(e)}", run_id: run.id)
+          end
+        else
+          :taken -> :ok
+        end
+    end
+  end
+
+  @doc false
+  def ping_text(mention, parent, run) do
+    tasks = Threads.relayed_tasks(run.id)
+
+    what =
+      case tasks do
+        [task] -> "the task \"#{one_line(task.title)}\" #{outcome(task)}#{summary(task, run)}."
+        tasks -> "#{length(tasks)} tasks reported back."
+      end
+
+    details =
+      case parent.url do
+        nil -> ""
+        url -> " Details are in my comment: #{url}"
+      end
+
+    "@#{mention.author_login} #{what}#{details}"
+  end
+
+  defp outcome(%{status: "idle"}), do: "finished"
+  defp outcome(%{status: "failed"}), do: "failed"
+  defp outcome(%{status: "cancelled"}), do: "was closed"
+  defp outcome(%{status: "expired"}), do: "expired"
+  defp outcome(_task), do: "reported back"
+
+  defp summary(%{pull_request: n}, _run) when is_integer(n), do: ", with pull request ##{n}"
+
+  defp summary(_task, run) do
+    case first_sentence(reply_text(run)) do
+      nil -> ""
+      sentence -> ": " <> sentence
+    end
+  end
+
+  defp first_sentence(nil), do: nil
+
+  defp first_sentence(text) do
+    line =
+      text
+      |> String.split("\n", trim: true)
+      |> Enum.map(&(&1 |> String.trim_leading("#") |> String.trim()))
+      |> Enum.find(&(&1 != "" and not String.starts_with?(&1, "```")))
+
+    case line && Regex.run(~r/^.+?[.!?](?=\s|$)/u, line) do
+      nil when is_binary(line) -> line |> String.slice(0, 200) |> String.trim_trailing(".")
+      nil -> nil
+      [sentence] -> sentence |> String.slice(0, 200) |> String.trim_trailing(".")
+    end
+  end
+
+  ## Once-posts: replies and failures no mention owns
 
   defp reply(ctx, post, last?) do
     run = Repo.get!(Agents.Run, post.subject_id)
@@ -229,25 +589,17 @@ defmodule Bree.GitHub.Posting do
     if run.status == "running" do
       :ok
     else
-      mentions = mentions_of_run(run.id)
-
       with {:ok, post} <- claim(ctx, "reply", run.id) do
         case reply_text(run) do
           nil ->
             save(post, status: "empty")
-            eyes_off(ctx, mentions)
-            Logger.info("the front agent's run wrote nothing to post", run_id: run.id)
             :ok
 
           text ->
-            ctx = client(ctx)
-            place = mentions |> Enum.reverse() |> Enum.find_value(& &1.review_thread_id)
-
-            case say(ctx, place, text) do
-              {:ok, comment_id} ->
-                post = save(post, status: "posted", comment_id: comment_id)
-                eyes_off(ctx, mentions)
-                posted(ctx, post, run)
+            case say(client(ctx), nil, out(ctx, text)) do
+              {:ok, comment} ->
+                save(post, status: "posted", comment_id: comment.id, url: comment.url)
+                Logger.info("reply posted to github", org_id: ctx.org.id, run_id: run.id)
                 :ok
 
               {:error, e} ->
@@ -260,38 +612,6 @@ defmodule Bree.GitHub.Posting do
         :taken -> :ok
       end
     end
-  end
-
-  defp posted(ctx, post, run) do
-    thread = Threads.get(ctx.repo.id, ctx.number)
-
-    Audit.record!(ctx.org.id, "github.posted",
-      agent_id: run.agent_id,
-      subject: post,
-      data: %{
-        repository: ctx.repo.path,
-        number: ctx.number,
-        comment_id: post.comment_id,
-        run_id: run.id
-      }
-    )
-
-    Logger.info("reply posted to github",
-      org_id: ctx.org.id,
-      run_id: run.id,
-      repository: ctx.repo.path,
-      number: ctx.number,
-      conversation_id: thread && thread.conversation_id,
-      github_post: post.id
-    )
-
-    Bree.Activity.publish(ctx.org.id, "github.reply", %{
-      agent_id: run.agent_id,
-      run_id: run.id,
-      conversation_id: thread && thread.conversation_id,
-      repository: ctx.repo.path,
-      number: ctx.number
-    })
   end
 
   defp retry(post, last?, message, meta) do
@@ -310,7 +630,8 @@ defmodule Bree.GitHub.Posting do
     )
   end
 
-  defp reply_text(run) do
+  @doc "What the front agent's run said, or that it failed; nil when it said nothing."
+  def reply_text(run) do
     case Agents.run_text(run.id) do
       "" when run.status == "failed" ->
         "Something went wrong on my side, so I couldn't finish that. (Run `#{run.id}`.)"
@@ -323,6 +644,7 @@ defmodule Bree.GitHub.Posting do
     end
   end
 
+  # The mention's comment says why, when a mention owns the message; else a comment of its own.
   defp failure(ctx, post, last?) do
     message = Repo.get!(Message, post.subject_id)
     mentions = Repo.all(from m in Mention, where: m.message_id == ^message.id)
@@ -330,18 +652,31 @@ defmodule Bree.GitHub.Posting do
     with {:ok, post} <- claim(ctx, "failure", message.id) do
       eyes_off(ctx, mentions)
       for m <- mentions, do: react(ctx, m, "confused")
-      ctx = client(ctx)
-      place = Enum.find_value(mentions, & &1.review_thread_id)
+      thread = Threads.get(ctx.repo.id, ctx.number)
 
-      case say(ctx, place, failure_text(ctx, message)) do
-        {:ok, id} ->
-          save(post, status: "posted", comment_id: id)
+      case thread && Threads.mention_for_message(thread, message) do
+        %Mention{} = mention ->
+          mention_post = Threads.attach_failure(thread, mention, message)
+          save(post, status: "folded", parent_id: mention_post.id)
+
+          case sync(ctx, Repo.reload!(mention_post)) do
+            :ok -> :ok
+            _ -> Jobs.enqueue(Bree.Jobs.GitHubPost.for(ctx.org.id, "mention", mention.id))
+          end
+
           :ok
 
-        {:error, e} ->
-          retry(post, last?, "posting a failure to github failed: #{inspect(e)}",
-            message_id: message.id
-          )
+        nil ->
+          case say(client(ctx), nil, out(ctx, failure_text(ctx, message))) do
+            {:ok, comment} ->
+              save(post, status: "posted", comment_id: comment.id, url: comment.url)
+              :ok
+
+            {:error, e} ->
+              retry(post, last?, "posting a failure to github failed: #{inspect(e)}",
+                message_id: message.id
+              )
+          end
       end
     else
       :taken -> :ok
@@ -362,111 +697,7 @@ defmodule Bree.GitHub.Posting do
   defp failure_text(_ctx, message),
     do: "I couldn't take that in because of a problem on my side: #{message.error}"
 
-  ## Task status comments
-
-  @doc """
-  Posts or edits the task's status comment on its conversation's issue or
-  pull request, if its text changed and the last edit was long enough ago;
-  `{:snooze, seconds}` when it must wait.
-  """
-  def task_status(%Bree.Tasks.Task{} = task, %Thread{} = thread) do
-    repo = Repo.get!(Repository, thread.repository_id)
-    ctx = context(repo, thread.number)
-    text = task_text(task, Repo.get!(Repository, task.repository_id), thread)
-    digest = :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)
-
-    case Repo.get_by(Post, kind: "task", subject_id: task.id) do
-      %Post{status: "posted", digest: ^digest} ->
-        :ok
-
-      %Post{status: "posted", comment_id: id} = post when is_binary(id) ->
-        wait = card_ms() - DateTime.diff(DateTime.utc_now(), post.updated_at, :millisecond)
-
-        if wait > 0 do
-          {:snooze, max(1, div(wait + 999, 1000))}
-        else
-          edit_status(client(ctx), post, task, text, digest)
-        end
-
-      %Post{status: "posting", comment_id: nil} = post ->
-        if DateTime.diff(DateTime.utc_now(), post.updated_at, :millisecond) > claim_ms() do
-          abandon("task", task.id, DateTime.add(DateTime.utc_now(), -claim_ms(), :millisecond))
-          :ok
-        else
-          {:snooze, 2}
-        end
-
-      %Post{status: status} when status not in ["pending"] ->
-        :ok
-
-      _ ->
-        new_status(ctx, task, text, digest)
-    end
-  end
-
-  defp new_status(ctx, task, text, digest) do
-    with {:ok, post} <- claim(ctx, "task", task.id) do
-      ctx = client(ctx)
-
-      case say(ctx, nil, text) do
-        {:ok, id} ->
-          post = save(post, status: "posted", comment_id: id, digest: digest)
-          status_audit(ctx, "github.task_status_posted", post, task)
-          :ok
-
-        {:error, e} ->
-          save(post, status: "pending")
-          {:error, "posting a task's status to github failed: #{inspect(e)}"}
-      end
-    else
-      :taken -> {:snooze, 2}
-    end
-  end
-
-  defp edit_status(ctx, post, task, text, digest) do
-    case Issues.edit(ctx.client, post.comment_id, out(ctx, text)) do
-      :ok ->
-        post = save(post, digest: digest, updated_at: DateTime.utc_now())
-        status_audit(ctx, "github.task_status_edited", post, task)
-        :ok
-
-      {:error, :not_found} ->
-        Logger.warning("a task's status comment is gone from github; it isn't posted again",
-          org_id: ctx.org.id,
-          task_id: task.id,
-          github_post: post.id
-        )
-
-        save(post, digest: digest)
-        :ok
-
-      {:error, e} ->
-        {:error, "editing a task's status on github failed: #{inspect(e)}"}
-    end
-  end
-
-  defp status_audit(ctx, action, post, task) do
-    Audit.record!(ctx.org.id, action,
-      agent_id: task.agent_id,
-      subject: post,
-      data: %{
-        repository: ctx.repo.path,
-        number: ctx.number,
-        comment_id: post.comment_id,
-        task_id: task.id,
-        status: task.status
-      }
-    )
-
-    Logger.info(String.replace(action, "github.", "") |> String.replace("_", " "),
-      org_id: ctx.org.id,
-      task_id: task.id,
-      repository: ctx.repo.path,
-      number: ctx.number,
-      conversation_id: task.conversation_id,
-      github_post: post.id
-    )
-  end
+  ## Task status blocks
 
   @doc "A task's status in words, with what a working task waits for."
   def status_label(task), do: status_label(task, waiting(task))
@@ -565,7 +796,12 @@ defmodule Bree.GitHub.Posting do
   end
 
   defp claim_ms, do: config(:claim_ms, 60_000)
-  defp card_ms, do: config(:card_ms, 3_000)
+
+  @doc "How long, at least, between two edits of a comment."
+  def card_ms, do: config(:card_ms, 3_000)
+
+  @doc "How old a reply may be when a task's outcome replaces it, before the person is pinged."
+  def ping_after_ms, do: config(:ping_after_ms, 120_000)
 
   defp config(key, default),
     do: Application.get_env(:bree, __MODULE__, []) |> Keyword.get(key, default)
