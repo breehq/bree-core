@@ -40,26 +40,38 @@
 
 <h2>Tasks</h2>
 <%= if @tasks == [] do %>
-  <p>No tasks yet.</p>
+  <p><%= if @closed == [], do: "No tasks yet.", else: "No open tasks." %></p>
 <% end %>
 <%= for t <- @tasks do %>
   <div class="item">
-    <strong><%= t.task.title %></strong> · <%= t.task.status %>
+    <strong><%= t.task.title %></strong> · <%= t.status %>
     <p class="muted"><code><%= t.repository %></code><%= if t.task.branch do %> on <code><%= t.task.branch %></code><% end %><%= if t.task.pull_request_url do %> · <a href="<%= t.task.pull_request_url %>">pull request #<%= t.task.pull_request %></a><% end %></p>
+    <%= if t.task.status == "idle" do %>
+      <p class="muted">It picks up again when someone asks for more, here or on its pull request. <%= @closes %></p>
+    <% end %>
     <p class="muted">Follow it with <code>bree tasks show <%= t.task.id %></code></p>
     <%= if t.stoppable do %>
-      <div class="row">
+      <div class="actions">
         <%= if t.task.status == "working" do %>
           <form method="post" action="/conversations/<%= @conversation.id %>/tasks/<%= t.task.id %>/stop">
             <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
-            <button type="submit">Stop</button>
+            <button class="small" type="submit">Stop</button>
           </form>
         <% end %>
         <form method="post" action="/conversations/<%= @conversation.id %>/tasks/<%= t.task.id %>/cancel">
           <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
-          <button class="danger" type="submit">Cancel</button>
+          <button class="small" type="submit">Close task</button>
         </form>
       </div>
     <% end %>
   </div>
+<% end %>
+<%= if @closed != [] do %>
+  <h2>Closed</h2>
+  <%= for t <- @closed do %>
+    <div class="item closed">
+      <strong><%= t.task.title %></strong> · <%= t.status %>
+      <p class="muted"><code><%= t.repository %></code><%= if t.task.branch do %> on <code><%= t.task.branch %></code><% end %><%= if t.task.pull_request_url do %> · <a href="<%= t.task.pull_request_url %>">pull request #<%= t.task.pull_request %></a><% end %></p>
+    </div>
+  <% end %>
 <% end %>

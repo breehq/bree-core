@@ -7,7 +7,7 @@ defmodule BreeWeb.ConversationPageController do
   only those who can read its repository, checked with their linked account.
 
   Each person sees Approve and Decline on the approvals they may decide,
-  and Stop and Cancel on the tasks they may stop. Every decision goes through
+  and Stop and Close on the tasks they may stop. Every decision goes through
   the same functions as the API and the CLI.
   """
   use BreeWeb, :controller
@@ -28,7 +28,7 @@ defmodule BreeWeb.ConversationPageController do
     "approved" => {:ok, "Approved."},
     "declined" => {:ok, "Declined."},
     "stopped" => {:ok, "The task's work in progress was stopped."},
-    "cancelled" => {:ok, "The task was cancelled."}
+    "cancelled" => {:ok, "The task is closed."}
   }
 
   def show(conn, %{"id" => id} = params) do
@@ -171,19 +171,37 @@ defmodule BreeWeb.ConversationPageController do
     {visible, others} =
       Enum.split_with(pending, &(principal.role == "owner" or &1.principal_id == principal.id))
 
+    views =
+      for t <- Enum.reverse(tasks) do
+        %{
+          task: t,
+          repository: paths[t.repository_id],
+          status: Bree.GitHub.Posting.status_label(t),
+          stoppable: readable[t.repository_id] == true and t.status in ["working", "idle"]
+        }
+      end
+
+    {closed, open} = Enum.split_with(views, &(&1.task.status in ["cancelled", "expired"]))
+
     Map.merge(page, %{
-      tasks:
-        for t <- Enum.reverse(tasks) do
-          %{
-            task: t,
-            repository: paths[t.repository_id],
-            stoppable: readable[t.repository_id] == true and t.status in ["working", "idle"]
-          }
-        end,
+      tasks: open,
+      closed: closed,
+      closes: closes(Tasks.settings_in_effect(scope.org.id)),
       approvals: Enum.map(visible, &Approvals.view(&1, principal)),
       others: length(others)
     })
   end
+
+  # When an idle task closes by itself (ADR 0032).
+  defp closes(%{pull_request_closed_hours: pr, inactive_hours: inactive}),
+    do:
+      "It closes by itself #{period(pr)} after its pull request is merged or closed, " <>
+        "or after #{period(inactive)} without activity."
+
+  defp period(hours) when rem(hours, 24) == 0 and hours >= 48, do: "#{div(hours, 24)} days"
+  defp period(24), do: "a day"
+  defp period(1), do: "an hour"
+  defp period(hours), do: "#{hours} hours"
 
   defp render_page(conn, page, notice, status) do
     Pages.render(
@@ -195,6 +213,8 @@ defmodule BreeWeb.ConversationPageController do
         org: page.scope.org,
         where: where(page),
         tasks: page.tasks,
+        closed: page.closed,
+        closes: page.closes,
         approvals:
           Enum.map(page.approvals, fn a ->
             Map.update!(a, :options, &(&1 -- @setup_options))

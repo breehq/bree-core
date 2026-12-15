@@ -181,6 +181,7 @@ defmodule BreeWeb.ConversationPageTest do
     assert html =~ "Fix the login"
     assert html =~ "/tasks/#{ctx.task.id}/stop"
     assert html =~ "/tasks/#{ctx.task.id}/cancel"
+    assert html =~ "Close task"
     assert html =~ "bree tasks show #{ctx.task.id}"
 
     html = html_response(page(ctx, ctx.users.bob), 200)
@@ -273,6 +274,16 @@ defmodule BreeWeb.ConversationPageTest do
     assert %Approval{status: "pending"} = Repo.reload!(ctx.for_ada)
   end
 
+  test "an idle task says it's done for now and when it closes by itself", ctx do
+    ctx.task |> Ecto.Changeset.change(status: "idle") |> Repo.update!()
+    html = html_response(page(ctx, ctx.users.bob), 200)
+    assert html =~ "Done for now"
+    assert html =~ "It closes by itself"
+    assert html =~ "without activity"
+    assert html =~ "/tasks/#{ctx.task.id}/cancel"
+    refute html =~ "/tasks/#{ctx.task.id}/stop"
+  end
+
   test "people who may stop a task stop or cancel it", ctx do
     conn = page(ctx, ctx.users.bob)
     token = conn |> html_response(200) |> csrf()
@@ -293,6 +304,8 @@ defmodule BreeWeb.ConversationPageTest do
 
     html = html_response(page(ctx, ctx.users.bob), 200)
     refute html =~ "/tasks/#{ctx.task.id}/cancel"
+    assert html =~ "<h2>Closed</h2>"
+    assert html =~ "No open tasks."
 
     conn =
       post(

@@ -468,22 +468,27 @@ defmodule Bree.GitHub.Posting do
     )
   end
 
+  @doc "A task's status in words, with what a working task waits for."
+  def status_label(task), do: status_label(task, waiting(task))
+
+  defp status_label(task, waiting) do
+    case {task.status, waiting} do
+      {"working", {:building, _}} -> "🏗️ Building its environment"
+      {"working", :setting_up} -> "⚙️ Setting up its workspace"
+      {"working", {:approval, _}} -> "✋ Waiting for approval"
+      {"working", _} -> "⏳ Working"
+      {"idle", _} -> "✅ Done for now"
+      {"failed", _} -> "❌ Failed"
+      {"cancelled", _} -> "🚫 Closed"
+      {"expired", _} -> "⌛ Expired: its sandbox was deleted"
+      {other, _} -> other
+    end
+  end
+
   @doc false
   def task_text(task, task_repo, thread) do
     waiting = waiting(task)
-
-    status =
-      case {task.status, waiting} do
-        {"working", {:building, _}} -> "🏗️ Building its environment"
-        {"working", :setting_up} -> "⚙️ Setting up its workspace"
-        {"working", {:approval, _}} -> "✋ Waiting for approval"
-        {"working", _} -> "⏳ Working"
-        {"idle", _} -> "✅ Done for now"
-        {"failed", _} -> "❌ Failed"
-        {"cancelled", _} -> "🚫 Cancelled"
-        {"expired", _} -> "⌛ Expired: its sandbox was deleted"
-        {other, _} -> other
-      end
+    status = status_label(task, waiting)
 
     where =
       "`#{task_repo.path}`" <> if(task.branch, do: " on branch `#{task.branch}`", else: "")

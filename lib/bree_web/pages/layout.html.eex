@@ -45,6 +45,9 @@
   button, a.button { display: inline-block; text-align: center; text-decoration: none; font: inherit; font-weight: 560; border-radius: 8px; padding: 10px 14px; cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--text); width: 100%; }
   button.primary, a.button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   button.danger { color: var(--danger); }
+  .actions { display: flex; gap: 8px; margin-top: 10px; }
+  button.small { width: auto; padding: 5px 12px; font-size: 13px; font-weight: 500; }
+  .item.closed { opacity: 0.7; }
   .stack > * + * { margin-top: 10px; }
   .note { font-size: 13px; border-left: 3px solid var(--accent); padding: 8px 12px; background: var(--code); border-radius: 0 8px 8px 0; color: var(--text); margin: 0 0 18px; }
   .error { border-left-color: var(--danger); }
