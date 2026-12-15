@@ -404,6 +404,7 @@ defmodule Bree.GitHubConversationsTest do
       assert Repo.get!(Bree.Conversations.Conversation, thread.conversation_id).title ==
                "Login is broken"
 
+      assert Bree.Surfaces.of(thread.org_id, thread.conversation_id) == "github"
       [prompt] = prompts(thread.conversation_id)
       assert prompt =~ ~s(On GitHub: issue acme/api#12, "Login is broken" (open\))
       assert prompt =~ "It fails on Safari."

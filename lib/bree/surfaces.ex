@@ -4,7 +4,31 @@ defmodule Bree.Surfaces do
   threads (ADR 0024) and issues and pull requests on GitHub (ADR 0036).
   Each surface checks whether the conversation is one of its own.
   """
+  import Ecto.Query
   alias Bree.{GitHub, Repo, Slack}
+
+  @doc """
+  The surface a conversation is on, as tool policy names it: `slack`,
+  `github`, or `api` for one started through the API or the CLI.
+  """
+  def of(org_id, conversation_id) do
+    cond do
+      Repo.exists?(
+        from t in Slack.Thread,
+          where: t.org_id == ^org_id and t.conversation_id == ^conversation_id
+      ) ->
+        "slack"
+
+      Repo.exists?(
+        from t in GitHub.Thread,
+          where: t.org_id == ^org_id and t.conversation_id == ^conversation_id
+      ) ->
+        "github"
+
+      true ->
+        "api"
+    end
+  end
 
   @doc "A front agent's run ended: its reply goes where its conversation is."
   def run_ended(agent, run) do

@@ -110,15 +110,7 @@ defmodule Bree.Tools.Policy do
 
   defp surface(_org_id, nil), do: nil
 
-  defp surface(org_id, conversation_id) do
-    slack? =
-      Repo.exists?(
-        from t in Bree.Slack.Thread,
-          where: t.org_id == ^org_id and t.conversation_id == ^conversation_id
-      )
-
-    if slack?, do: "slack", else: "api"
-  end
+  defp surface(org_id, conversation_id), do: Bree.Surfaces.of(org_id, conversation_id)
 
   @doc "How a call of `tool` with these facts is decided under `policy` (see `load/1`)."
   @spec decide(map, String.t(), map) :: decision
