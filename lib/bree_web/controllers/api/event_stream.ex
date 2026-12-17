@@ -21,32 +21,37 @@ defmodule BreeWeb.Api.EventStream do
       |> send_chunked(200)
 
     {conn, cursor} = send_events(conn, Agents.list_events(agent_id, after_seq), after_seq)
-    deadline = System.monotonic_time(:millisecond) + wait * 1000
-    loop(conn, agent_id, cursor, deadline)
+    now = System.monotonic_time(:millisecond)
+    loop(conn, agent_id, cursor, now + wait * 1000, now + Bree.recheck_ms())
   end
 
-  defp loop(conn, agent_id, cursor, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
+  # Rechecks on a fixed schedule: other messages to this process don't postpone it.
+  defp loop(conn, agent_id, cursor, deadline, recheck_at) do
+    now = System.monotonic_time(:millisecond)
 
     # A draining node ends the stream: its client asks another from where it was.
-    if remaining <= 0 or Bree.Instance.draining?() do
+    if now >= deadline or Bree.Instance.draining?() do
       conn
     else
-      read? =
-        receive do
-          {:event, seq, _run_id} when seq > cursor -> true
-          _other -> false
-        after
-          min(remaining, Bree.recheck_ms()) -> true
-        end
-
-      {conn, cursor} =
-        if read?,
-          do: send_events(conn, Agents.list_events(agent_id, cursor), cursor),
-          else: {conn, cursor}
-
-      loop(conn, agent_id, cursor, deadline)
+      receive do
+        {:event, seq, _run_id} when seq > cursor -> read(conn, agent_id, cursor, deadline)
+        _other -> loop(conn, agent_id, cursor, deadline, recheck_at)
+      after
+        max(min(deadline, recheck_at) - now, 0) -> read(conn, agent_id, cursor, deadline)
+      end
     end
+  end
+
+  defp read(conn, agent_id, cursor, deadline) do
+    {conn, cursor} = send_events(conn, Agents.list_events(agent_id, cursor), cursor)
+
+    loop(
+      conn,
+      agent_id,
+      cursor,
+      deadline,
+      System.monotonic_time(:millisecond) + Bree.recheck_ms()
+    )
   end
 
   defp send_events(conn, events, cursor) do

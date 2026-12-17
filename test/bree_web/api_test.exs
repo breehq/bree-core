@@ -143,6 +143,43 @@ defmodule BreeWeb.ApiTest do
                body |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
     end
 
+    test "other messages to the request don't hold back the recheck", %{conn: conn, auth: auth} do
+      c = conn |> api(auth) |> post("/api/v0/conversations", %{}) |> json_response(201)
+
+      agent =
+        Bree.Repo.system(fn -> Bree.Repo.get!(Bree.Agents.Agent, c["front_agent"]["id"]) end)
+
+      me = self()
+
+      {:ok, noise} =
+        Task.start(fn ->
+          Stream.repeatedly(fn -> send(me, :noise) && Process.sleep(2) end) |> Stream.run()
+        end)
+
+      on_exit(fn -> Process.exit(noise, :kill) end)
+
+      later(fn ->
+        Bree.Repo.with_org(agent.org_id, fn ->
+          Bree.Repo.insert!(%Bree.Agents.Event{
+            org_id: agent.org_id,
+            agent_id: agent.id,
+            seq: 1,
+            type: "wake",
+            payload: %{"type" => "wake", "seq" => 1}
+          })
+        end)
+      end)
+
+      body =
+        conn
+        |> api(auth)
+        |> get("/api/v0/conversations/#{c["id"]}/events?wait=1")
+        |> response(200)
+
+      assert [%{"seq" => 1}] =
+               body |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
+    end
+
     test "a draining node isn't ready, and ends the requests it holds open", %{
       conn: conn,
       auth: auth
