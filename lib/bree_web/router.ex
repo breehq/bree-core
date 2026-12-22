@@ -43,6 +43,9 @@ defmodule BreeWeb.Router do
 
     get "/conversation", AppConversationController, :show
     post "/conversation/messages", AppConversationController, :message
+    get "/approvals", AppApprovalController, :index
+    post "/approvals/:id/approve", AppApprovalController, :approve
+    post "/approvals/:id/decline", AppApprovalController, :decline
     get "/conversation/events", AppConversationController, :events
     post "/link", AppConversationController, :link
   end

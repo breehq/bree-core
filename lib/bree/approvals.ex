@@ -330,6 +330,40 @@ defmodule Bree.Approvals do
     end)
   end
 
+  @doc "The approvals of an app's conversation that are for one person, as the app reads them."
+  def list_for_app(org_id, conversation_id, principal_id, filters \\ %{}) do
+    Repo.with_org(org_id, fn ->
+      for_app(org_id, conversation_id, principal_id)
+      |> order_by(desc: :inserted_at)
+      |> limit(100)
+      |> filter(:status, Map.get(filters, "status", "pending"))
+      |> Repo.all()
+    end)
+  end
+
+  @doc "One of them."
+  def get_for_app(org_id, conversation_id, principal_id, id) do
+    Repo.with_org(org_id, fn ->
+      with {:ok, id} <- Ecto.UUID.cast(id || ""),
+           %Approval{} = a <-
+             for_app(org_id, conversation_id, principal_id)
+             |> where(id: ^id)
+             |> Repo.one() do
+        {:ok, a}
+      else
+        _ -> {:error, :not_found}
+      end
+    end)
+  end
+
+  defp for_app(org_id, conversation_id, principal_id),
+    do:
+      from(a in Approval,
+        where:
+          a.org_id == ^org_id and a.conversation_id == ^conversation_id and
+            a.principal_id == ^principal_id
+      )
+
   @doc "An approval as the API shows it to `principal`."
   def view(%Approval{} = a, %Principal{} = principal) do
     names = names([a.principal_id, a.decided_by_id])

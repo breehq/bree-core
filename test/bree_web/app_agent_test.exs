@@ -293,4 +293,147 @@ defmodule BreeWeb.AppAgentTest do
       assert {:ok, _} = call(c, app.ctx, tool(c, "whoami"), %{})
     end
   end
+
+  describe "asking" do
+    defp calling(c, ctx, name, args \\ %{"a" => 1, "b" => 2}) do
+      test = self()
+
+      task =
+        Task.async(fn ->
+          send(test, {:called, call(c, ctx, name, args)})
+        end)
+
+      assert_receive {:activity, %{kind: "approval.requested", approval_id: id}}, 2_000
+      {task, id}
+    end
+
+    defp as_app(token),
+      do: put_req_header(build_conn(), "authorization", "Bearer " <> token)
+
+    defp allow(c, attrs),
+      do: in_org(c, fn -> Bree.Tools.Policy.add_rule(c.owner, attrs) end)
+
+    setup c do
+      Bree.Activity.subscribe(c.org.id)
+      :ok
+    end
+
+    test "a tool not listed to run without asking asks, whatever a rule allows", c do
+      {:ok, _} = allow(c, %{"tool" => "*", "outcome" => "allow"})
+      a = person!(c, "grace")
+      {task, id} = calling(c, a.ctx, tool(c, "add"))
+
+      approval = in_org(c, fn -> Repo.get!(Bree.Approvals.Approval, id) end)
+      assert approval.deciders == "person"
+      assert approval.principal_id == a.ctx.principal.id
+      refute approval.context["recent"]
+
+      in_org(c, fn -> refute Repo.exists?(Bree.Approvals.Message) end)
+
+      assert %{"approvals" => [%{"id" => ^id, "may_decide" => true, "details" => details}]} =
+               as_app(a.token) |> get("/api/v0/app/approvals") |> json_response(200)
+
+      assert details["arguments"] == %{"a" => 1, "b" => 2}
+
+      assert %{"approval" => %{"status" => "approved"}} =
+               as_app(a.token)
+               |> post("/api/v0/app/approvals/#{id}/approve", %{"option" => "once"})
+               |> json_response(200)
+
+      assert_receive {:called, {:ok, _}}, 2_000
+      Task.await(task)
+    end
+
+    test "another person in the conversation can't see or decide it", c do
+      a = person!(c, "grace")
+      b = person!(c, "alan")
+      {task, id} = calling(c, a.ctx, tool(c, "add"))
+
+      assert %{"approvals" => []} =
+               as_app(b.token) |> get("/api/v0/app/approvals") |> json_response(200)
+
+      for decision <- ["approve", "decline"] do
+        assert as_app(b.token)
+               |> post("/api/v0/app/approvals/#{id}/#{decision}")
+               |> json_response(404)
+      end
+
+      elsewhere =
+        person!(c, "grace", %{"resource" => %{"id" => "record-2", "audience" => "staff"}})
+
+      assert as_app(elsewhere.token)
+             |> post("/api/v0/app/approvals/#{id}/approve")
+             |> json_response(404)
+
+      assert as_app(a.token)
+             |> post("/api/v0/app/approvals/#{id}/decline")
+             |> json_response(200)
+
+      assert_receive {:called, {:error, message}}, 2_000
+      assert message =~ "declined"
+      Task.await(task)
+    end
+
+    test "for the session covers only the person who chose it", c do
+      a = person!(c, "grace")
+      b = person!(c, "alan")
+      {task, id} = calling(c, a.ctx, tool(c, "add"))
+
+      assert as_app(a.token)
+             |> post("/api/v0/app/approvals/#{id}/approve", %{"option" => "session"})
+             |> json_response(200)
+
+      assert_receive {:called, {:ok, _}}, 2_000
+      Task.await(task)
+
+      assert {:ok, _} = call(c, a.ctx, tool(c, "add"), %{"a" => 3, "b" => 4})
+
+      {task, id} = calling(c, b.ctx, tool(c, "add"), %{"a" => 3, "b" => 4})
+
+      assert as_app(b.token)
+             |> post("/api/v0/app/approvals/#{id}/decline")
+             |> json_response(200)
+
+      assert_receive {:called, {:error, _}}, 2_000
+      Task.await(task)
+    end
+
+    test "a rule asking owners refuses, and a deny stands", c do
+      a = person!(c, "grace")
+
+      {:ok, _} =
+        allow(c, %{"tool" => tool(c, "echo"), "outcome" => "ask", "approvers" => "owners"})
+
+      {:ok, _} = allow(c, %{"tool" => tool(c, "add"), "outcome" => "deny"})
+
+      for name <- [tool(c, "echo"), tool(c, "add")] do
+        assert {:error, message} = call(c, a.ctx, name, %{"text" => "x", "a" => 1, "b" => 2})
+        assert message =~ "policy"
+      end
+
+      refute_received {:activity, %{kind: "approval.requested"}}
+    end
+
+    test "being an owner adds nothing", c do
+      in_org(c, fn -> Bree.Tools.Policy.put_settings(c.owner, %{"mode" => "none"}) end)
+      {:ok, _} = allow(c, %{"tool" => "*", "outcome" => "allow", "roles" => ["owner"]})
+      a = person!(c, "grace")
+      names(c, a.ctx)
+      as_owner = %{a.ctx | principal: c.owner.principal}
+
+      assert {:error, message} = call(c, as_owner, tool(c, "echo"), %{"text" => "x"})
+      assert message =~ "policy"
+    end
+
+    test "with nobody present nothing asks: the listed tools run or are refused", c do
+      app = itself!(c)
+      assert {:ok, _} = call(c, app.ctx, tool(c, "whoami"), %{})
+
+      {:ok, _} = allow(c, %{"tool" => tool(c, "whoami"), "outcome" => "ask"})
+      assert {:error, message} = call(c, app.ctx, tool(c, "whoami"), %{})
+      assert message =~ "nobody is there"
+      refute_received {:activity, %{kind: "approval.requested"}}
+      in_org(c, fn -> refute Repo.exists?(Bree.Approvals.Approval) end)
+    end
+  end
 end

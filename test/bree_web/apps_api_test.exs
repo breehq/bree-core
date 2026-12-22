@@ -165,7 +165,7 @@ defmodule BreeWeb.AppsApiTest do
 
     test "a user's token gets 401 on every app route", c do
       token = Fixtures.token!(c.user)
-      assert length(routes(true)) == 4
+      assert length(routes(true)) == 7
 
       for r <- routes(true) do
         conn = dispatch(app_conn(token), @endpoint, r.verb, path(r), %{})

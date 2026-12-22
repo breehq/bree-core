@@ -19,6 +19,11 @@ defmodule Bree.Tools.Policy do
       switch unless it's `inherit`, else the organization's. `all` (the
       default) allows, `none` denies, `listed` allows only what it lists.
 
+  In a connected app's conversation (ADR 0039) the organization's decision
+  comes first and can only get stricter: an app's tool not listed to run
+  without asking asks the person, a rule asking `owners` refuses, the role of
+  the person adds nothing, and with nobody but the app to ask, asking refuses.
+
   With nothing configured, every offered tool may be called. A denied tool
   isn't listed; an `ask` tool is, and its calls wait for a person
   (`Bree.Tools.Approvals`).
@@ -171,7 +176,7 @@ defmodule Bree.Tools.Policy do
   """
   @spec check(Context.t(), String.t(), map) :: :ok | {:error, String.t()} | {:ask, decision}
   def check(%Context{} = ctx, tool, _args) do
-    d = decide(load(ctx.org.id), tool, facts(ctx))
+    d = called(ctx, tool, decided(ctx, load(ctx.org.id), tool, facts(ctx)))
 
     case d.outcome do
       "allow" -> :ok
@@ -184,7 +189,58 @@ defmodule Bree.Tools.Policy do
   def listable(%Context{} = ctx, names) do
     policy = load(ctx.org.id)
     facts = facts(ctx)
-    MapSet.new(for n <- names, decide(policy, n, facts).outcome != "deny", do: n)
+    MapSet.new(for n <- names, decided(ctx, policy, n, facts).outcome != "deny", do: n)
+  end
+
+  defp decided(%Context{agent: %{app_id: nil}}, policy, tool, facts),
+    do: decide(policy, tool, facts)
+
+  defp decided(%Context{} = ctx, policy, tool, facts) do
+    [facts, %{facts | role: nil}]
+    |> Enum.map(&decide(policy, tool, &1))
+    |> Enum.max_by(&@rank[&1.outcome])
+    |> in_app(ctx, tool)
+  end
+
+  defp in_app(%{outcome: "ask"} = d, %{principal: %{kind: "app"}}, _tool),
+    do: refused(d, "it would ask, and nobody is there to answer")
+
+  defp in_app(%{outcome: "ask", approvers: "owners"} = d, _ctx, _tool),
+    do: refused(d, "it would ask the owners, who may not see this conversation")
+
+  defp in_app(%{outcome: "allow"} = d, %{principal: %{kind: "human"}} = ctx, tool) do
+    if app_tool?(tool) and not unasked?(ctx, tool),
+      do: %{
+        d
+        | outcome: "ask",
+          why: "the app's tool isn't listed to run without asking",
+          approvers: "person",
+          timeout_seconds: @default_timeout
+      },
+      else: d
+  end
+
+  defp in_app(d, _ctx, _tool), do: d
+
+  defp called(%Context{agent: %{app_id: app_id}, principal: nil}, tool, d) when app_id != nil do
+    if app_tool?(tool), do: refused(d, "nobody is directing your work right now"), else: d
+  end
+
+  defp called(_ctx, _tool, d), do: d
+
+  defp refused(d, why), do: %{d | outcome: "deny", why: why, approvers: nil, timeout_seconds: nil}
+
+  defp app_tool?(tool), do: String.contains?(tool, "__")
+
+  defp unasked?(%Context{org: org, agent: agent}, tool) do
+    [_server, local] = String.split(tool, "__", parts: 2)
+
+    access =
+      Repo.with_org(org.id, fn ->
+        Repo.get_by(Bree.Apps.Access, org_id: org.id, app_id: agent.app_id)
+      end)
+
+    access != nil and local in access.tools_without_asking
   end
 
   ## Settings and switches

@@ -447,7 +447,7 @@ defmodule Bree.Catalog.Capabilities do
       section: :tools,
       title: "A connected app's own API",
       what:
-        "What a connected app's backend calls: exchange a signed assertion for a short-lived token, then read, send to and follow that one conversation, and get a link that joins the person to their Bree account.",
+        "What a connected app's backend calls: exchange a signed assertion for a short-lived token, then read, send to and follow that one conversation, decide what it asks that person, and get a link that joins the person to their Bree account.",
       when: "When building a connected app's side of the integration.",
       keywords: ["assertion", "token exchange", "app token", "link account"],
       api: [
@@ -455,7 +455,10 @@ defmodule Bree.Catalog.Capabilities do
         "GET /api/v0/app/conversation",
         "POST /api/v0/app/conversation/messages",
         "GET /api/v0/app/conversation/events",
-        "POST /api/v0/app/link"
+        "POST /api/v0/app/link",
+        "GET /api/v0/app/approvals",
+        "POST /api/v0/app/approvals/:id/approve",
+        "POST /api/v0/app/approvals/:id/decline"
       ]
     }
   ]
