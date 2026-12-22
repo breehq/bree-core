@@ -1,0 +1,98 @@
+defmodule BreeWeb.Api.ProfileController do
+  @moduledoc """
+  Agent profiles (ADR 0040): publishing and activating versions, an
+  organization's additions, and its default and Slack channels' profiles
+  (setup scope), and reading them. `app` names a connected app's profile.
+  """
+  use BreeWeb, :controller
+
+  import BreeWeb.Api.Auth
+  alias Bree.Profiles
+  alias BreeWeb.Api.Errors
+
+  plug :require_scope,
+       "setup"
+       when action in [:publish, :activate, :put_addition, :put_default, :put_channel]
+
+  def action(conn, opts),
+    do: Bree.Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
+
+  @fields ~w(display_name instructions procedures tools model delegates harness)
+
+  def index(conn, _params) do
+    scope = conn.assigns.scope
+    json(conn, %{profiles: Profiles.list(scope), default: Profiles.default(scope)})
+  end
+
+  def show(conn, %{"name" => name} = params) do
+    case Profiles.show(conn.assigns.scope, name, params["app"]) do
+      {:ok, profile} -> json(conn, %{profile: profile})
+      error -> error(conn, error)
+    end
+  end
+
+  def publish(conn, %{"name" => name} = params) do
+    attrs = Map.take(conn.body_params, @fields)
+
+    case Profiles.publish(conn.assigns.scope, name, params["app"], attrs) do
+      {:ok, version} ->
+        conn |> put_status(201) |> json(%{version: Profiles.version_view(version)})
+
+      error ->
+        error(conn, error)
+    end
+  end
+
+  def activate(conn, %{"move_open" => move}) when move not in [false, "false", nil],
+    do: error(conn, {:error, {:invalid, "moving open conversations isn't possible yet"}})
+
+  def activate(conn, %{"name" => name, "number" => number} = params) do
+    case Profiles.activate(conn.assigns.scope, name, params["app"], number) do
+      {:ok, version} -> json(conn, %{version: Profiles.version_view(version)})
+      error -> error(conn, error)
+    end
+  end
+
+  def put_addition(conn, %{"name" => name} = params) do
+    case Profiles.put_addition(conn.assigns.scope, name, params["app"], params["text"]) do
+      {:ok, text} -> json(conn, %{addition: text})
+      error -> error(conn, error)
+    end
+  end
+
+  def put_default(conn, params) do
+    case Profiles.put_default(conn.assigns.scope, params["name"]) do
+      {:ok, name} -> json(conn, %{default: name})
+      error -> error(conn, error)
+    end
+  end
+
+  def put_channel(conn, %{"id" => channel} = params) do
+    case Profiles.put_channel(conn.assigns.scope, channel, params["name"]) do
+      {:ok, name} -> json(conn, %{channel: channel, profile: name})
+      error -> error(conn, error)
+    end
+  end
+
+  defp error(conn, {:error, :not_an_owner}),
+    do:
+      Errors.send_error(
+        conn,
+        403,
+        "forbidden",
+        "only an owner of this organization can change its profiles"
+      )
+
+  defp error(conn, {:error, :not_instance_admin}),
+    do:
+      Errors.send_error(conn, 403, "forbidden", "only an admin of this Bree install can do this")
+
+  defp error(conn, {:error, :not_found}),
+    do: Errors.send_error(conn, 404, "not_found", "no profile or app by that name")
+
+  defp error(conn, {:error, :no_version}),
+    do: Errors.send_error(conn, 404, "not_found", "the profile has no version by that number")
+
+  defp error(conn, {:error, {:invalid, message}}),
+    do: Errors.send_error(conn, 422, "invalid", message)
+end

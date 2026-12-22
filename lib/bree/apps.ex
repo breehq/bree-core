@@ -22,6 +22,13 @@ defmodule Bree.Apps do
   @domain ~r/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
   @tool_lists ~w(tools tools_without_asking unattended_tools)
 
+  @doc "Whether a name can be an app profile's: what an app may register."
+  def profile_name?(name), do: is_binary(name) and name =~ @profile
+
+  @doc "Whether `principal` may change what belongs to the app."
+  def authorize_change(principal, %App{} = app),
+    do: may_change(principal, app, instance_admin?(principal))
+
   @doc "The organization's own apps and the instance's, by name."
   def list(%Scope{org: org}) do
     Repo.with_org(org.id, fn ->

@@ -364,6 +364,9 @@ defmodule Bree.Tools.Policy do
   @tool_pattern ~r/^(\*|[A-Za-z0-9_.-]+__\*|[A-Za-z0-9_.-]{1,128})$/
   @tool_name ~r/^[A-Za-z0-9_.-]{1,128}$/
 
+  @doc "Whether `pattern` is a tool's name, `<server>__*` or `*`."
+  def pattern?(pattern), do: is_binary(pattern) and pattern =~ @tool_pattern
+
   defp patterns(list), do: list_of(list, @tool_pattern, "a tool's name or <server>__*")
   defp names(list), do: list_of(list, @tool_name, "a tool's name")
 

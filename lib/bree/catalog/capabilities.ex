@@ -443,6 +443,33 @@ defmodule Bree.Catalog.Capabilities do
       ]
     },
     %{
+      id: "profiles",
+      section: :people,
+      title: "Agent profiles",
+      what:
+        "Say what a front agent is for: publish a profile's versions, activate one, add to an app's profile, and set the organization's default or a Slack channel's.",
+      when: "When an agent should work differently, or for a team that doesn't write code.",
+      keywords: ["profile", "persona", "instructions", "role", "front agent"],
+      cli: [
+        "bree profiles list",
+        "bree profiles show",
+        "bree profiles push",
+        "bree profiles activate",
+        "bree profiles addition",
+        "bree profiles default",
+        "bree profiles channel"
+      ],
+      api: [
+        "GET /api/v0/profiles",
+        "GET /api/v0/profiles/:name",
+        "POST /api/v0/profiles/:name/versions",
+        "POST /api/v0/profiles/:name/versions/:number/activate",
+        "PUT /api/v0/profiles/:name/addition",
+        "PUT /api/v0/profiles/default",
+        "PUT /api/v0/slack/channels/:id/profile"
+      ]
+    },
+    %{
       id: "app-backends",
       section: :tools,
       title: "A connected app's own API",

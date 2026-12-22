@@ -1,0 +1,477 @@
+defmodule Bree.Profiles do
+  @moduledoc """
+  Agent profiles (ADR 0040): what a front agent is for. A profile guides the
+  agent and grants it nothing. Publishing makes a version that never changes,
+  an owner activates one, and code chooses the profile of a new conversation.
+  The built-in `bree` has no rows: a nil version is it.
+  """
+
+  import Ecto.Query
+  require Logger
+
+  alias Bree.{Apps, Audit, Repo, Scope}
+  alias Bree.Agents.Instructions
+  alias Bree.Apps.App
+  alias Bree.Profiles.{Addition, Profile, Settings, SlackChannel, Version}
+  alias Bree.Tools.Policy
+
+  @builtin "bree"
+  @reserved [@builtin, "default"]
+  @instructions_tokens 900
+  @prompt_tokens 1_500
+  @addition_tokens 200
+  @max_procedures 50
+  @max_body 20_000
+  @model ~r/^[A-Za-z0-9._:\/-]{1,100}$/
+  @channel ~r/^[CDG][A-Z0-9]{1,30}$/
+
+  @doc "The organization's profiles and those of the apps it can see, by name."
+  def list(%Scope{org: org} = scope) do
+    apps = Map.new(Apps.list(scope), &{&1.id, &1.name})
+    ids = Map.keys(apps)
+
+    Repo.with_org(org.id, fn ->
+      Repo.all(
+        from p in Profile,
+          where: (p.org_id == ^org.id and is_nil(p.app_id)) or p.app_id in ^ids,
+          order_by: [p.name, p.id]
+      )
+      |> Enum.map(&summary(&1, apps[&1.app_id]))
+    end)
+  end
+
+  @doc "A profile with its versions, newest first, and the organization's addition."
+  def show(%Scope{org: org} = scope, name, app_name \\ nil) do
+    with {:ok, app} <- app(scope, app_name),
+         {:ok, profile} <- fetch(org.id, app, name) do
+      Repo.with_org(org.id, fn ->
+        versions =
+          Repo.all(
+            from v in Version, where: v.profile_id == ^profile.id, order_by: [desc: v.number]
+          )
+
+        {:ok,
+         profile
+         |> summary(app && app.name)
+         |> Map.merge(%{
+           versions: Enum.map(versions, &version_view/1),
+           addition: addition(org.id, profile.id)
+         })}
+      end)
+    end
+  end
+
+  @doc """
+  Publishes the whole profile as its next version, creating the profile on the
+  first. Refused when it's over its limits.
+  """
+  def publish(%Scope{org: org} = scope, name, app_name, attrs) do
+    with {:ok, app} <- app(scope, app_name),
+         :ok <- may_change(scope, app),
+         :ok <- name(name),
+         {:ok, fields} <- fields(attrs),
+         :ok <- within_limits(org.id, app, fields) do
+      owner_org = owner_org(org, app)
+
+      in_scope(owner_org, fn ->
+        Repo.transact(fn ->
+          Repo.insert_all(
+            Profile,
+            [new_row(%{org_id: owner_org, app_id: app && app.id, name: name})],
+            on_conflict: :nothing
+          )
+
+          profile = Repo.one!(from p in named(owner_org, app, name), lock: "FOR UPDATE")
+          number = profile.latest_version + 1
+
+          version =
+            Repo.insert!(
+              struct(
+                Version,
+                Map.merge(fields, %{org_id: owner_org, profile_id: profile.id, number: number})
+              )
+            )
+
+          profile |> Ecto.Changeset.change(latest_version: number) |> Repo.update!()
+          changed(scope, owner_org, "profile.version_published", profile, app, %{version: number})
+          {:ok, version}
+        end)
+      end)
+    end
+  end
+
+  @doc "Makes a version the one new conversations get."
+  def activate(%Scope{org: org} = scope, name, app_name, number) do
+    with {:ok, app} <- app(scope, app_name),
+         :ok <- may_change(scope, app),
+         {:ok, profile} <- fetch(org.id, app, name) do
+      in_scope(profile.org_id, fn ->
+        Repo.transact(fn ->
+          case version_of(profile, number) do
+            nil ->
+              {:error, :no_version}
+
+            version ->
+              profile
+              |> Ecto.Changeset.change(active_version_id: version.id)
+              |> Repo.update!()
+
+              changed(scope, profile.org_id, "profile.activated", profile, app, %{
+                version: version.number
+              })
+
+              {:ok, version}
+          end
+        end)
+      end)
+    end
+  end
+
+  @doc ~S(Sets what the organization adds to an app's profile; "" clears it. Owners only.)
+  def put_addition(%Scope{principal: %{role: "owner"}} = scope, name, app_name, text)
+      when is_binary(text) and is_binary(app_name) do
+    %{org: org} = scope
+    text = String.trim(text)
+
+    with {:ok, app} <- app(scope, app_name),
+         {:ok, profile} <- fetch(org.id, app, name),
+         :ok <- within(text, @addition_tokens, "the addition") do
+      Repo.with_org(org.id, fn ->
+        Repo.transact(fn ->
+          store_addition(org.id, profile.id, text)
+
+          changed(scope, org.id, "profile.addition_set", profile, app, %{
+            bytes: byte_size(text)
+          })
+
+          {:ok, addition(org.id, profile.id)}
+        end)
+      end)
+    end
+  end
+
+  def put_addition(%Scope{principal: %{role: "owner"}}, _name, _app, _text),
+    do: {:error, {:invalid, "an addition is text, to an app's profile: name the app"}}
+
+  def put_addition(_scope, _name, _app, _text), do: {:error, :not_an_owner}
+
+  defp store_addition(org_id, profile_id, "") do
+    Repo.delete_all(
+      from a in Addition, where: a.org_id == ^org_id and a.profile_id == ^profile_id
+    )
+  end
+
+  defp store_addition(org_id, profile_id, text) do
+    Repo.insert!(%Addition{org_id: org_id, profile_id: profile_id, text: text},
+      on_conflict: {:replace, [:text, :updated_at]},
+      conflict_target: [:org_id, :profile_id]
+    )
+  end
+
+  @doc "The organization's addition to a profile, or nil."
+  def addition(org_id, profile_id) do
+    Repo.one(
+      from a in Addition,
+        where: a.org_id == ^org_id and a.profile_id == ^profile_id,
+        select: a.text
+    )
+  end
+
+  @doc "The name of the organization's default profile."
+  def default(%Scope{org: org}) do
+    Repo.with_org(org.id, fn -> default_name(org.id) end)
+  end
+
+  defp default_name(org_id) do
+    Repo.one(
+      from s in Settings,
+        join: p in Profile,
+        on: p.id == s.default_profile_id,
+        where: s.org_id == ^org_id,
+        select: p.name
+    ) || @builtin
+  end
+
+  @doc "Sets the organization's default profile. Owners only."
+  def put_default(%Scope{org: org, principal: %{role: "owner"}} = scope, name) do
+    Repo.with_org(org.id, fn ->
+      with {:ok, profile} <- chosen(org.id, name) do
+        Repo.insert!(%Settings{org_id: org.id, default_profile_id: profile && profile.id},
+          on_conflict: {:replace, [:default_profile_id, :updated_at]},
+          conflict_target: :org_id
+        )
+
+        changed(scope, org.id, "profile.default_set", profile, nil, %{profile: name})
+        {:ok, name}
+      end
+    end)
+  end
+
+  def put_default(_scope, _name), do: {:error, :not_an_owner}
+
+  @doc "Sets a Slack channel's profile; nil clears it. Owners only."
+  def put_channel(%Scope{org: org, principal: %{role: "owner"}} = scope, channel, name) do
+    if is_binary(channel) and channel =~ @channel do
+      Repo.with_org(org.id, fn -> set_channel(scope, channel, name) end)
+    else
+      {:error, {:invalid, "a Slack channel's id, such as C0123ABC (bree slack channels)"}}
+    end
+  end
+
+  def put_channel(_scope, _channel, _name), do: {:error, :not_an_owner}
+
+  defp set_channel(%Scope{org: org} = scope, channel, nil) do
+    Repo.delete_all(from c in SlackChannel, where: c.org_id == ^org.id and c.channel == ^channel)
+
+    changed(scope, org.id, "profile.channel_set", nil, nil, %{channel: channel, profile: nil})
+    {:ok, nil}
+  end
+
+  defp set_channel(%Scope{org: org} = scope, channel, name) do
+    with {:ok, profile} <- chosen(org.id, name) do
+      Repo.insert!(
+        %SlackChannel{org_id: org.id, channel: channel, profile_id: profile && profile.id},
+        on_conflict: {:replace, [:profile_id, :updated_at]},
+        conflict_target: [:org_id, :channel]
+      )
+
+      changed(scope, org.id, "profile.channel_set", profile, nil, %{
+        channel: channel,
+        profile: name
+      })
+
+      {:ok, name}
+    end
+  end
+
+  defp chosen(_org_id, @builtin), do: {:ok, nil}
+
+  defp chosen(org_id, name) do
+    case is_binary(name) && Repo.one(named(org_id, nil, name)) do
+      %Profile{active_version_id: nil} ->
+        {:error, {:invalid, "#{name} has no active version"}}
+
+      %Profile{} = profile ->
+        {:ok, profile}
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  defp app(_scope, nil), do: {:ok, nil}
+  defp app(scope, name), do: Apps.fetch(scope, name)
+
+  defp may_change(%Scope{principal: principal}, %App{} = app),
+    do: Apps.authorize_change(principal, app)
+
+  defp may_change(%Scope{principal: %{role: "owner"}}, nil), do: :ok
+  defp may_change(_scope, nil), do: {:error, :not_an_owner}
+
+  defp owner_org(org, nil), do: org.id
+  defp owner_org(_org, %App{org_id: org_id}), do: org_id
+
+  defp in_scope(nil, fun), do: Repo.system(fun)
+  defp in_scope(org_id, fun), do: Repo.with_org(org_id, fun)
+
+  defp named(org_id, nil, name),
+    do: from(p in Profile, where: p.org_id == ^org_id and is_nil(p.app_id) and p.name == ^name)
+
+  defp named(_org_id, %App{id: id}, name),
+    do: from(p in Profile, where: p.app_id == ^id and p.name == ^name)
+
+  defp fetch(org_id, app, name) do
+    case is_binary(name) && Repo.with_org(org_id, fn -> Repo.one(named(org_id, app, name)) end) do
+      %Profile{} = profile -> {:ok, profile}
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp version_of(%Profile{id: id}, number) do
+    case Integer.parse(to_string(number)) do
+      {n, ""} when n > 0 and n < 1_000_000_000 ->
+        Repo.get_by(Version, profile_id: id, number: n)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp new_row(attrs) do
+    now = DateTime.utc_now()
+
+    Map.merge(attrs, %{
+      id: UUIDv7.generate(),
+      latest_version: 0,
+      inserted_at: now,
+      updated_at: now
+    })
+  end
+
+  defp name(name) do
+    cond do
+      name in @reserved -> {:error, {:invalid, "#{name} is reserved"}}
+      Apps.profile_name?(name) -> :ok
+      true -> {:error, {:invalid, "a profile's name is lowercase letters, digits, . _ and -"}}
+    end
+  end
+
+  defp fields(attrs) do
+    with {:ok, display_name} <- line(attrs["display_name"], "display_name", 80),
+         {:ok, instructions} <- text(attrs["instructions"], "instructions", @max_body),
+         {:ok, procedures} <- procedures(attrs["procedures"] || []),
+         {:ok, tools} <- tools(attrs["tools"]),
+         {:ok, model} <- model(attrs["model"]),
+         {:ok, delegates} <- delegates(Map.get(attrs, "delegates", false)),
+         :ok <- harness(attrs["harness"]) do
+      {:ok,
+       %{
+         display_name: display_name,
+         instructions: instructions,
+         procedures: procedures,
+         tools: tools,
+         model: model,
+         delegates: delegates
+       }}
+    end
+  end
+
+  defp text(value, field, max) do
+    if is_binary(value) and String.valid?(value) and String.trim(value) != "" and
+         byte_size(value) <= max and not String.contains?(value, <<0>>),
+       do: {:ok, String.trim(value)},
+       else: {:error, {:invalid, "#{field} is text, at most #{max} bytes"}}
+  end
+
+  defp line(value, field, max) do
+    with {:ok, line} <- text(value, field, max) do
+      if line =~ ~r/[\x00-\x1f\x7f]|\x{2028}|\x{2029}/u,
+        do: {:error, {:invalid, "#{field} is one line"}},
+        else: {:ok, line}
+    end
+  end
+
+  defp procedures(list) when is_list(list) and length(list) <= @max_procedures do
+    with {:ok, procedures} <- collect(list, &procedure/1) do
+      names = Enum.map(procedures, & &1["name"])
+
+      if names == Enum.uniq(names),
+        do: {:ok, procedures},
+        else: {:error, {:invalid, "two procedures have the same name"}}
+    end
+  end
+
+  defp procedures(_),
+    do: {:error, {:invalid, "procedures is a list of at most #{@max_procedures}"}}
+
+  defp procedure(%{"name" => name, "when" => use_when, "body" => body}) do
+    with :ok <- name(name),
+         {:ok, use_when} <- line(use_when, "a procedure's when", 500),
+         {:ok, body} <- text(body, "a procedure's body", @max_body) do
+      {:ok, %{"name" => name, "when" => use_when, "body" => body}}
+    end
+  end
+
+  defp procedure(_), do: {:error, {:invalid, "a procedure has a name, when and body"}}
+
+  defp collect(list, fun) do
+    Enum.reduce_while(Enum.reverse(list), {:ok, []}, fn item, {:ok, acc} ->
+      case fun.(item) do
+        {:ok, value} -> {:cont, {:ok, [value | acc]}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp tools(nil), do: {:ok, nil}
+
+  defp tools(list) do
+    if is_list(list) and length(list) <= 200 and Enum.all?(list, &Policy.pattern?/1),
+      do: {:ok, Enum.uniq(list)},
+      else: {:error, {:invalid, "tools is null or a list of tool names, <server>__* or *"}}
+  end
+
+  defp model(nil), do: {:ok, nil}
+
+  defp model(model) do
+    if is_binary(model) and model =~ @model,
+      do: {:ok, model},
+      else: {:error, {:invalid, "model is a model's name"}}
+  end
+
+  defp delegates(value) when is_boolean(value), do: {:ok, value}
+  defp delegates(_), do: {:error, {:invalid, "delegates is true or false"}}
+
+  defp harness(harness) when harness in [nil, "claude-code"], do: :ok
+
+  defp harness(_),
+    do: {:error, {:invalid, "front agents with a profile run only on claude-code"}}
+
+  defp within_limits(org_id, app, fields) do
+    largest =
+      Instructions.largest_profile_prompt(
+        if(app, do: nil, else: org_id),
+        fields,
+        String.duplicate("x", @addition_tokens * 4)
+      )
+
+    with :ok <- within(fields.instructions, @instructions_tokens, "instructions") do
+      within(largest, @prompt_tokens, "the whole prompt at its largest")
+    end
+  end
+
+  defp within(text, limit, what) do
+    tokens = div(byte_size(text) + 3, 4)
+
+    if tokens <= limit,
+      do: :ok,
+      else:
+        {:error,
+         {:invalid,
+          "#{what} is #{tokens - limit} tokens too long: #{tokens} estimated, at most #{limit}"}}
+  end
+
+  defp summary(%Profile{} = p, app_name) do
+    active = p.active_version_id && Repo.get(Version, p.active_version_id)
+
+    %{
+      name: p.name,
+      app: app_name,
+      display_name: active && active.display_name,
+      active_version: active && active.number,
+      latest_version: p.latest_version
+    }
+  end
+
+  @doc "A version as the API shows it."
+  def version_view(%Version{} = v),
+    do: %{
+      version: v.number,
+      display_name: v.display_name,
+      instructions: v.instructions,
+      procedures: v.procedures,
+      tools: v.tools,
+      model: v.model,
+      delegates: v.delegates,
+      created_at: v.inserted_at
+    }
+
+  defp changed(%Scope{org: org, principal: principal}, owner_org, action, profile, app, data) do
+    data = Map.merge(%{name: profile && profile.name, app: app && app.name}, data)
+
+    Audit.record!(owner_org, action,
+      principal_id: if(owner_org, do: principal.id),
+      user_id: principal.user_id,
+      subject: profile,
+      data: data
+    )
+
+    Bree.Activity.publish(org.id, "profile.changed", %{
+      change: String.replace_prefix(action, "profile.", ""),
+      profile: data[:profile] || data.name,
+      by: principal.name
+    })
+
+    Logger.info("#{action}: #{data[:profile] || data.name}", org_id: org.id)
+  end
+end

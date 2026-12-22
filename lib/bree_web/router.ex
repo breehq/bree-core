@@ -173,6 +173,13 @@ defmodule BreeWeb.Router do
     delete "/apps/:name/access", AppController, :delete_access
     post "/apps/:name/disable", AppController, :disable
     post "/apps/:name/enable", AppController, :enable
+    get "/profiles", ProfileController, :index
+    put "/profiles/default", ProfileController, :put_default
+    get "/profiles/:name", ProfileController, :show
+    post "/profiles/:name/versions", ProfileController, :publish
+    post "/profiles/:name/versions/:number/activate", ProfileController, :activate
+    put "/profiles/:name/addition", ProfileController, :put_addition
+    put "/slack/channels/:id/profile", ProfileController, :put_channel
   end
 
   # Extension workers' actions (ADR 0030), authenticated by a delivery's lease token.
