@@ -9,6 +9,9 @@ defmodule Bree.Tools.Whoami do
   def description, do: "Who am I: this agent's kind (front or task) and ID."
 
   @impl true
+  def plain_description, do: "Who am I: this agent's kind and ID."
+
+  @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
 
   @impl true

@@ -67,14 +67,41 @@ defmodule Bree.Runner do
   end
 
   @doc "Whether the sandbox's runner keeps keyed execs (`exec_id`)."
-  def resumable?(t) do
+  def resumable?(t), do: match?({:ok, true}, feature?(t, "exec_id"))
+
+  defp feature?(t, feature) do
     case info(t) do
-      {:ok, %{"features" => features}} when is_list(features) -> "exec_id" in features
-      _ -> false
+      {:ok, %{"features" => features}} when is_list(features) -> {:ok, feature in features}
+      {:ok, _} -> {:ok, false}
+      error -> error
     end
   end
 
   def info(t), do: impl().info(t)
+
+  @doc """
+  Opens the session, refused when the body asks to replace the harness's prompt
+  and the runner can't: an older one ignores the field and appends (ADR 0040).
+  """
+  def put_session(t, %{system_prompt_mode: _} = body) do
+    case feature?(t, "system_prompt_mode") do
+      {:ok, true} ->
+        impl().put_session(t, body)
+
+      {:ok, false} ->
+        {:error,
+         %{
+           status: 409,
+           error: "unsupported_runner",
+           message:
+             "this profile replaces the harness's prompt, which the sandbox's runner is too old to do"
+         }}
+
+      error ->
+        error
+    end
+  end
+
   def put_session(t, body), do: impl().put_session(t, body)
   def send_acp(t, message), do: impl().send_acp(t, message)
   def put_git(t, identity), do: impl().put_git(t, identity)

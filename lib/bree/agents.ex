@@ -37,9 +37,12 @@ defmodule Bree.Agents do
     Repo.insert!(%Agent{
       org_id: org.id,
       conversation_id: conversation_id,
+      app_id: opts[:app_id],
       kind: kind,
+      profile_version_id: opts[:profile] && opts[:profile].id,
       harness: opts[:harness] || "claude-code",
-      model: opts[:model],
+      model: opts[:model] || (opts[:profile] && opts[:profile].model),
+      trial_tools: opts[:trial_tools],
       sandbox_name: sandbox_name(kind),
       status: "pending"
     })
@@ -59,7 +62,7 @@ defmodule Bree.Agents do
 
   @doc """
   Sends a message to an agent as `principal`. `source` is `"human"`,
-  `"front_agent"` or `"core"`. `conversation:` is where it was said: a front
+  `"front_agent"`, `"core"` or `"app"`. `conversation:` is where it was said: a front
   agent's own conversation, or for a task, the conversation its outcome goes
   to (none when sent to the task directly). With `key:`, the agent is sent the
   message once, however often this is called.
@@ -84,7 +87,7 @@ defmodule Bree.Agents do
       key: opts[:key],
       status: "queued"
     }
-    |> Message.changeset(%{body: body})
+    |> Message.changeset(%{body: body, context: opts[:context]})
     |> Repo.insert()
     |> case do
       {:ok, message} ->
@@ -92,7 +95,7 @@ defmodule Bree.Agents do
           principal_id: principal.id,
           agent_id: agent.id,
           subject: message,
-          data: %{source: source}
+          data: Map.new([source: source] ++ Keyword.take(opts, [:via]))
         )
 
         broadcast(agent.id, {:message, message.id})
@@ -106,14 +109,21 @@ defmodule Bree.Agents do
 
   @doc "Stops the agent's work in progress and drops the messages it hasn't taken in."
   def stop(%Agent{} = agent, %Principal{} = principal) do
-    Audit.record!(agent.org_id, "agent.stopped", principal_id: principal.id, agent_id: agent.id)
+    drop_queued(agent, principal)
+    Server.stop(agent)
+  end
+
+  @doc "Records that the agent is stopped and drops the messages it hasn't taken in."
+  def drop_queued(%Agent{} = agent, principal \\ nil) do
+    Audit.record!(agent.org_id, "agent.stopped",
+      principal_id: principal && principal.id,
+      agent_id: agent.id
+    )
 
     Repo.update_all(
       from(m in Message, where: m.agent_id == ^agent.id and m.status == "queued"),
       set: [status: "cancelled"]
     )
-
-    Server.stop(agent)
   end
 
   def queued_messages(agent_id) do
@@ -161,9 +171,20 @@ defmodule Bree.Agents do
       Repo.insert!(%Run{
         org_id: agent.org_id,
         agent_id: agent.id,
+        profile_version_id: agent.profile_version_id,
         status: "running",
         started_at: DateTime.utc_now()
       })
+
+    label = Bree.Profiles.labels([run.profile_version_id])[run.profile_version_id]
+    principal = acting_principal(agent.id)
+
+    Audit.record!(agent.org_id, "run.started",
+      principal_id: principal && principal.id,
+      agent_id: agent.id,
+      subject: run,
+      data: Map.take(label, [:profile, :version])
+    )
 
     broadcast(agent.id, {:run, run.id})
 
@@ -171,7 +192,9 @@ defmodule Bree.Agents do
       agent_id: agent.id,
       sandbox: agent.sandbox_name,
       agent_kind: agent.kind,
-      run_id: run.id
+      run_id: run.id,
+      profile: label.profile,
+      version: label.version
     })
 
     run
@@ -189,10 +212,18 @@ defmodule Bree.Agents do
       agent_id: run.agent_id,
       run_id: run.id,
       status: run.status,
-      error: run.error
+      error: publishable_error(run)
     })
 
     run
+  end
+
+  defp publishable_error(%Run{error: nil}), do: nil
+
+  defp publishable_error(%Run{agent_id: agent_id, error: error}) do
+    if Repo.exists?(from a in Agent, where: a.id == ^agent_id and not is_nil(a.app_id)),
+      do: nil,
+      else: error
   end
 
   def run_messages(run_id),
@@ -224,6 +255,40 @@ defmodule Bree.Agents do
         on: p.id == m.principal_id,
         where: m.agent_id == ^agent_id,
         order_by: [desc: m.inserted_at, desc: m.id],
+        limit: ^limit,
+        select: {m, p.name}
+    )
+  end
+
+  @doc """
+  What was said in a front agent's conversation, oldest first: the messages it
+  took in, as it was given them, and what it answered. No tool calls or output.
+  Each is `{when, speaker, text}`.
+  """
+  def history(%Agent{id: id}) do
+    said =
+      for {m, name} <- taken_in(id, 200),
+          do: {m.sent_at, {:person, name, m.source}, m.body}
+
+    runs = Enum.reject(recent_runs(id, 100), &(&1.status == "running"))
+    withdrawn = Bree.Profiles.withdrawn_runs(Enum.map(runs, & &1.id))
+
+    replied =
+      for run <- runs, text = run_text(run.id), text != "" do
+        who = if MapSet.member?(withdrawn, run.id), do: :withdrawn, else: :agent
+        {run.ended_at, who, text}
+      end
+
+    Enum.sort_by(said ++ replied, &elem(&1, 0), DateTime)
+  end
+
+  defp taken_in(agent_id, limit) do
+    Repo.all(
+      from m in Message,
+        join: p in Principal,
+        on: p.id == m.principal_id,
+        where: m.agent_id == ^agent_id and m.status == "inserted",
+        order_by: [desc: m.sent_at, desc: m.id],
         limit: ^limit,
         select: {m, p.name}
     )

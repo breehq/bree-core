@@ -29,7 +29,7 @@ config :bree, Oban,
     {Oban.Plugins.Cron,
      crontab:
        for(
-         what <- ~w(builds runtimes slack github tasks approvals),
+         what <- ~w(builds runtimes slack github tasks approvals apps),
          do: {"* * * * *", Bree.Jobs.Sweep, args: %{what: what}}
        ) ++ [{"* * * * *", Bree.Jobs.ExtensionTimers, args: %{sweep: true}}]}
   ]
@@ -71,7 +71,8 @@ config :bree, Bree.Tools,
     Bree.Tools.Environments.MoveToEnvironment,
     Bree.Tools.Network.NetworkPolicy,
     Bree.Tools.Network.RequestNetworkAccess,
-    Bree.Tools.ToolPolicy
+    Bree.Tools.ToolPolicy,
+    Bree.Tools.RequestProfileActivation
   ]
 
 config :logger, :default_formatter,
@@ -79,5 +80,6 @@ config :logger, :default_formatter,
   metadata: [:request_id]
 
 config :phoenix, :json_library, Jason
+config :phoenix, :filter_parameters, ~w(password token credential)
 
 import_config "#{config_env()}.exs"

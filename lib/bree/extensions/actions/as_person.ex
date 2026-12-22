@@ -46,7 +46,7 @@ defmodule Bree.Extensions.Actions.AsPerson do
              "denied",
              "the arguments differ from the intent's"
            ),
-         %Principal{kind: "human"} = person <-
+         %Principal{kind: "human", role: role} = person when role != nil <-
            Repo.get(Principal, pid) || {:error, "denied", "the person isn't a member"},
          :ok <- check(intent.used_at == nil, "conflict", "that button was already used"),
          :ok <- may(person, action, intent.arguments, ctx) do

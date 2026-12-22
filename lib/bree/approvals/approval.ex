@@ -1,8 +1,8 @@
 defmodule Bree.Approvals.Approval do
   @moduledoc """
   Something a person is asked to decide (ADR 0035): a tool call a rule says
-  to ask about, an agent's request for network access, or a version of an
-  extension. `kind` says which; `details` are what's asked, in the kind's
+  to ask about, an agent's request for network access, a version of an
+  extension, or making a profile's version active. `kind` says which; `details` are what's asked, in the kind's
   own terms, and `context` is what the agent was doing when it asked.
 
   `status` is `pending` until someone decides or it expires; then
@@ -13,7 +13,7 @@ defmodule Bree.Approvals.Approval do
 
   `agent_id`, `task_id` and `conversation_id` say whose work it's for, so a
   session's pending approvals can be listed wherever that session is shown.
-  `subject_id` is the extension version an approval is about.
+  `subject_id` is the extension or profile version an approval is about.
   """
   use Bree.Schema
 
@@ -40,5 +40,5 @@ defmodule Bree.Approvals.Approval do
     timestamps()
   end
 
-  def kinds, do: ~w(tool_call network_access extension_version)
+  def kinds, do: ~w(tool_call network_access extension_version profile_activation)
 end

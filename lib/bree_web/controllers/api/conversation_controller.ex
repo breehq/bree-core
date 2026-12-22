@@ -1,8 +1,8 @@
 defmodule BreeWeb.Api.ConversationController do
   use BreeWeb, :controller
 
-  alias Bree.{Conversations, Tasks}
-  alias BreeWeb.Api.{EventStream, JSON}
+  alias Bree.{Agents, Conversations, Tasks}
+  alias BreeWeb.Api.{Errors, EventStream, JSON}
 
   import BreeWeb.Api.Auth
   plug :require_scope, "write" when action in [:create, :message]
@@ -11,8 +11,29 @@ defmodule BreeWeb.Api.ConversationController do
     do: Bree.Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
 
   def create(conn, params) do
-    {:ok, c} = Conversations.create(conn.assigns.scope, %{title: params["title"]})
-    conn |> put_status(201) |> json(JSON.render(c))
+    attrs = %{title: params["title"], profile: params["profile"], version: params["version"]}
+
+    case Conversations.create(conn.assigns.scope, attrs) do
+      {:ok, c} ->
+        conn |> put_status(201) |> json(JSON.render(c))
+
+      {:error, :not_found} ->
+        Errors.send_error(conn, 404, "not_found", "no profile by that name")
+
+      {:error, :no_version} ->
+        Errors.send_error(conn, 404, "not_found", "the profile has no version by that number")
+
+      {:error, :not_an_owner} ->
+        Errors.send_error(
+          conn,
+          403,
+          "forbidden",
+          "only an owner can try a version that isn't active"
+        )
+
+      {:error, {:invalid, message}} ->
+        Errors.send_error(conn, 422, "invalid", message)
+    end
   end
 
   def index(conn, _params) do
@@ -21,7 +42,12 @@ defmodule BreeWeb.Api.ConversationController do
 
   def show(conn, %{"id" => id}) do
     with {:ok, c} <- fetch(conn, id) do
-      json(conn, JSON.render(c) |> Map.put(:tasks, Enum.map(Tasks.list(c.id), &JSON.render/1)))
+      json(
+        conn,
+        JSON.render(c)
+        |> Map.put(:tasks, Enum.map(Tasks.list(c.id), &JSON.render/1))
+        |> Map.put(:runs, JSON.runs(Agents.recent_runs(c.front_agent.id, 100)))
+      )
     end
   end
 

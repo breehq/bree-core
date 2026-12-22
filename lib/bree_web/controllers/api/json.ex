@@ -41,8 +41,10 @@ defmodule BreeWeb.Api.JSON do
       created_at: t.inserted_at
     }
 
-  def render(%Run{} = r),
-    do: Map.take(r, [:id, :agent_id, :status, :stop_reason, :error, :started_at, :ended_at])
+  def render(%Run{} = r) do
+    [run] = runs([r])
+    run
+  end
 
   def render(%Message{} = m),
     do:
@@ -122,6 +124,17 @@ defmodule BreeWeb.Api.JSON do
 
   def render(%Bree.Secrets.Secret{} = s),
     do: %{provider: s.name, kind: s.kind, set_by: s.set_by_id, updated_at: s.updated_at}
+
+  @doc "Runs, each with the profile and version it ran on (ADR 0040)."
+  def runs(runs) do
+    labels = Bree.Profiles.labels(Enum.map(runs, & &1.profile_version_id))
+
+    for r <- runs do
+      r
+      |> Map.take([:id, :agent_id, :status, :stop_reason, :error, :started_at, :ended_at])
+      |> Map.merge(labels[r.profile_version_id])
+    end
+  end
 
   @doc "An organization as seen by one of its members."
   def membership({%Organization{} = org, %Principal{} = p}),

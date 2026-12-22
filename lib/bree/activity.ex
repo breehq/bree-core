@@ -58,7 +58,9 @@ defmodule Bree.Activity do
 
   @doc """
   The organization's recent state: its sandboxes and the workers they run on,
-  its agents, tasks, builds and conversations of the last hours.
+  its agents, tasks, builds and conversations of the last hours. A connected
+  app's conversations are listed apart, by app, resource and audience, without
+  what was said in them (ADR 0039).
   """
   def snapshot(org) do
     since = DateTime.add(DateTime.utc_now(), -@window_hours * 3600)
@@ -113,11 +115,33 @@ defmodule Bree.Activity do
       conversations =
         Repo.all(
           from c in Bree.Conversations.Conversation,
-            where: c.updated_at > ^naive,
+            where: c.updated_at > ^naive and is_nil(c.app_id) and is_nil(c.trial_id),
             order_by: [desc: c.updated_at],
             limit: 20,
             select: %{id: c.id, title: c.title}
         )
+
+      app_conversations =
+        Repo.all(
+          from c in Bree.Conversations.Conversation,
+            join: a in Bree.Apps.App,
+            on: a.id == c.app_id,
+            join: front in Agent,
+            on: front.conversation_id == c.id and front.kind == "front",
+            where: c.updated_at > ^naive and is_nil(c.trial_id),
+            order_by: [desc: c.updated_at],
+            limit: 20,
+            select:
+              {%{id: c.id, app: a.name, resource: c.app_resource, audience: c.app_audience},
+               front.profile_version_id}
+        )
+
+      labels = Bree.Profiles.labels(Enum.map(app_conversations, &elem(&1, 1)))
+
+      app_conversations =
+        Enum.map(app_conversations, fn {c, version_id} ->
+          Map.merge(c, Map.take(labels[version_id], [:profile, :version]))
+        end)
 
       sandboxes = Watcher.sandboxes(org) || %{}
 
@@ -133,6 +157,10 @@ defmodule Bree.Activity do
         )
 
       runs = latest_runs(Enum.map(agents, & &1.id))
+
+      run_labels =
+        Bree.Profiles.labels(Enum.map(Map.values(runs), & &1.profile_version_id))
+
       task_by_agent = Map.new(tasks, &{&1.agent_id, &1})
       titles = Map.new(conversations, &{&1.id, &1.title})
 
@@ -157,12 +185,18 @@ defmodule Bree.Activity do
               conversation: titles[a.conversation_id],
               task_id: task && task.id,
               task: task && task.title,
-              run: run && %{id: run.id, status: run.status, started_at: run.started_at}
+              run:
+                run &&
+                  Map.merge(
+                    %{id: run.id, status: run.status, started_at: run.started_at},
+                    Map.take(run_labels[run.profile_version_id], [:profile, :version])
+                  )
             }
           end),
         tasks: tasks,
         builds: builds,
         conversations: conversations,
+        app_conversations: app_conversations,
         extensions: Bree.Extensions.Feed.snapshot(org.id, since)
       }
     end)
@@ -192,6 +226,8 @@ defmodule Bree.Activity do
       %{"sessionUpdate" => u, "title" => title, "toolCallId" => id}
       when u in ["tool_call", "tool_call_update"] and is_binary(title) and
              title not in ["", "Terminal"] ->
+        title = shown(agent, title)
+
         once({agent.id, :tool, id, title}, fn ->
           publish(agent.org_id, "agent.tool", %{
             agent_id: agent.id,
@@ -237,6 +273,15 @@ defmodule Bree.Activity do
     end
 
     :ok
+  end
+
+  defp shown(%Agent{app_id: nil}, title), do: title
+
+  defp shown(_app_agent, title) do
+    case Regex.run(~r/^(?:bree: |mcp__bree__)([A-Za-z0-9_.-]{1,128})$/, title) do
+      [_, name] -> "bree: " <> name
+      nil -> "a tool"
+    end
   end
 
   defp trim(seen), do: if(MapSet.size(seen) > 500, do: MapSet.new(), else: seen)

@@ -10,6 +10,7 @@ defmodule Bree.Agents.Run do
   schema "runs" do
     field :org_id, :binary_id
     field :agent_id, :binary_id
+    field :profile_version_id, :binary_id
     field :status, :string
     field :stop_reason, :string
     field :error, :string

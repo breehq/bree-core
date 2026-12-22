@@ -132,7 +132,7 @@ defmodule BreeWeb.ConversationPageController do
   defp find(id) do
     Repo.system(fn ->
       with {:ok, id} <- Ecto.UUID.cast(id),
-           %Conversation{} = c <- Repo.get(Conversation, id) do
+           %Conversation{app_id: nil} = c <- Repo.get(Conversation, id) do
         {:ok, c, Repo.get!(Organization, c.org_id)}
       else
         _ -> {:error, :not_found}

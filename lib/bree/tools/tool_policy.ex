@@ -15,6 +15,12 @@ defmodule Bree.Tools.ToolPolicy do
         "(and who decides), and why. Read-only; owners change it with bree tools policy and bree mcp."
 
   @impl true
+  def plain_description,
+    do:
+      "Tool policy: the organization's MCP servers and which tools you may call here, which wait for a person's approval " <>
+        "(and who decides), and why. Read-only; owners change it."
+
+  @impl true
   def input_schema, do: %{"type" => "object", "properties" => %{}}
 
   @impl true

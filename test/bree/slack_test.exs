@@ -773,6 +773,27 @@ defmodule Bree.SlackTest do
     refute_received {:slack, "chat.postMessage", %{"text" => "x"}}
   end
 
+  test "a mention gets the profile set for its channel", ctx do
+    attrs = %{"display_name" => "Sam", "instructions" => "Help."}
+    {:ok, version} = Bree.Profiles.publish(ctx.scope, "support", nil, attrs)
+    {:ok, _} = Bree.Profiles.activate(ctx.scope, "support", nil, 1)
+    {:ok, _} = Bree.Profiles.put_channel(ctx.scope, "C1", "support")
+    Bree.FakeRunner.features(["system_prompt_mode"])
+
+    assert :ok = Events.receive(event(mention("UADA", "100.1", "what's up?")))
+    assert reply() =~ "echo: From Ada:"
+    assert_receive {:slack, "reactions.remove", _}, 5_000
+    assert_receive {:suspended, _}, 5_000
+
+    thread = Repo.one!(Thread)
+
+    assert %{profile_version_id: id} =
+             Repo.get_by!(Bree.Agents.Agent, conversation_id: thread.conversation_id)
+
+    assert id == version.id
+    drain_status()
+  end
+
   test "each mention catches up on the thread since Bree last took a message in", _ctx do
     thread = [
       %{"user" => "UBOB", "ts" => "400.1", "text" => "the build is red again"},

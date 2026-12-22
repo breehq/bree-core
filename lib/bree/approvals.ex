@@ -20,11 +20,13 @@ defmodule Bree.Approvals do
   alias Bree.{Jobs, Repo, Scope}
   alias Bree.Accounts.Principal
   alias Bree.Approvals.{Approval, Message}
+  alias Bree.Conversations.Conversation
 
   @kinds %{
     "tool_call" => Bree.Tools.Approvals,
     "network_access" => Bree.Network.Requests,
-    "extension_version" => Bree.Extensions.Approvals
+    "extension_version" => Bree.Extensions.Approvals,
+    "profile_activation" => Bree.Profiles.Approvals
   }
 
   @doc "The module that implements an approval's kind."
@@ -61,13 +63,21 @@ defmodule Bree.Approvals do
 
   @doc """
   Decides a pending approval as the person in `scope`: `{:approve, option}`
-  (nil for their first option) or `:decline`. Only people decide.
+  (nil for their first option) or `:decline`. Only people decide, and what a
+  connected app's conversation asks only through the app, which passes that
+  conversation as `app_conversation` (ADR 0039).
   """
-  def decide(%Scope{org: org, principal: principal} = scope, id, decision) do
+  def decide(
+        %Scope{org: org, principal: principal} = scope,
+        id,
+        decision,
+        app_conversation \\ nil
+      ) do
     Repo.with_org(org.id, fn ->
       Repo.transact(fn ->
         with %Principal{kind: "human"} <- principal || {:error, :forbidden},
              {:ok, approval} <- locked(org.id, id),
+             :ok <- decided_here(approval, app_conversation),
              :ok <- still_pending(approval),
              {:ok, decision} <- allowed(approval, principal, decision) do
           kind(approval).decide(scope, approval, decision)
@@ -97,10 +107,30 @@ defmodule Bree.Approvals do
          {:invalid, "the options are #{Enum.join(all_options(approval), ", ")}, not #{option}"}}
   end
 
+  defp decided_here(approval, nil) do
+    if app_conversation?(approval),
+      do:
+        {:error,
+         {:forbidden, "only the person it's for can decide this, in the app that asked for it"}},
+      else: :ok
+  end
+
+  defp decided_here(%Approval{conversation_id: id}, id), do: :ok
+  defp decided_here(_approval, _conversation_id), do: {:error, :not_found}
+
+  defp app_conversation?(%Approval{conversation_id: nil}), do: false
+
+  defp app_conversation?(%Approval{conversation_id: id}),
+    do: Repo.exists?(where(app_conversations(), [c], c.id == ^id))
+
+  defp app_conversations,
+    do: from(c in Conversation, where: not is_nil(c.app_id), select: c.id)
+
   @doc "Every approve option a kind has."
   def all_options(%Approval{kind: "tool_call"}), do: ~w(once session)
   def all_options(%Approval{kind: "network_access"}), do: ~w(task baseline)
   def all_options(%Approval{kind: "extension_version"}), do: ~w(approve)
+  def all_options(%Approval{kind: "profile_activation"}), do: ~w(approve)
 
   @doc false
   def locked(org_id, id) do
@@ -284,7 +314,7 @@ defmodule Bree.Approvals do
 
   @doc """
   Approvals the caller may see, newest first: every one for an owner; for
-  anyone else, those for them. Filters: `status` (`all` for every status;
+  anyone else, those for them, outside connected apps' conversations. Filters: `status` (`all` for every status;
   pending by default), `kind`, `task`, `conversation`, `agent`.
   """
   def list(%Scope{org: org, principal: principal}, filters \\ %{}) do
@@ -313,7 +343,15 @@ defmodule Bree.Approvals do
   defp filter(q, field, value), do: where(q, [a], field(a, ^field) == ^value)
 
   defp visible(q, %Principal{role: "owner"}), do: q
-  defp visible(q, %Principal{id: id}), do: where(q, [a], a.principal_id == ^id)
+
+  defp visible(q, %Principal{id: id}) do
+    where(
+      q,
+      [a],
+      a.principal_id == ^id and
+        (is_nil(a.conversation_id) or a.conversation_id not in subquery(app_conversations()))
+    )
+  end
 
   @doc "One approval the caller may see."
   def get(%Scope{org: org, principal: principal}, id) do
@@ -330,8 +368,63 @@ defmodule Bree.Approvals do
     end)
   end
 
-  @doc "An approval as the API shows it to `principal`."
+  @doc "The approvals of an app's conversation that are for one person, as the app reads them."
+  def list_for_app(org_id, conversation_id, principal_id, filters \\ %{}) do
+    Repo.with_org(org_id, fn ->
+      for_app(org_id, conversation_id, principal_id)
+      |> order_by(desc: :inserted_at)
+      |> limit(100)
+      |> filter(:status, Map.get(filters, "status", "pending"))
+      |> Repo.all()
+    end)
+  end
+
+  @doc "One of them."
+  def get_for_app(org_id, conversation_id, principal_id, id) do
+    Repo.with_org(org_id, fn ->
+      with {:ok, id} <- Ecto.UUID.cast(id || ""),
+           %Approval{} = a <-
+             for_app(org_id, conversation_id, principal_id)
+             |> where(id: ^id)
+             |> Repo.one() do
+        {:ok, a}
+      else
+        _ -> {:error, :not_found}
+      end
+    end)
+  end
+
+  defp for_app(org_id, conversation_id, principal_id),
+    do:
+      from(a in Approval,
+        where:
+          a.org_id == ^org_id and a.conversation_id == ^conversation_id and
+            a.principal_id == ^principal_id
+      )
+
+  @doc """
+  An approval as the API shows it to `principal`. What a connected app's
+  conversation asked is withheld: that it was asked and decided shows, the
+  call's arguments and what surrounded it don't (ADR 0039).
+  """
   def view(%Approval{} = a, %Principal{} = principal) do
+    shown = view_for_app(a, principal)
+
+    if app_conversation?(a),
+      do: %{
+        shown
+        | summary: "",
+          details: nil,
+          context: nil,
+          withheld: true,
+          may_decide: false,
+          options: []
+      },
+      else: shown
+  end
+
+  @doc "An approval as the app's own person sees it, in full."
+  def view_for_app(%Approval{} = a, %Principal{} = principal) do
     names = names([a.principal_id, a.decided_by_id])
     pending? = still_pending(a) == :ok
     k = kind(a)
@@ -344,6 +437,7 @@ defmodule Bree.Approvals do
       summary: a.summary,
       details: a.details,
       context: a.context,
+      withheld: false,
       agent_id: a.agent_id,
       task_id: a.task_id,
       conversation_id: a.conversation_id,

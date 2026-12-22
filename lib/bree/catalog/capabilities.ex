@@ -412,6 +412,86 @@ defmodule Bree.Catalog.Capabilities do
         "POST /api/v0/approvals/:id/approve",
         "POST /api/v0/approvals/:id/decline"
       ]
+    },
+    %{
+      id: "apps",
+      section: :tools,
+      title: "Connected apps",
+      what:
+        "Connect an application so it can vouch for its own people in conversations Bree keeps for it: register its public keys and MCP server, list the tools an organization lets it use, and disable it.",
+      when: "When a company wants Bree inside its own product, or to see what an app may do.",
+      keywords: ["app", "connected app", "embed", "jwks", "product", "vouch"],
+      cli: [
+        "bree apps list",
+        "bree apps show",
+        "bree apps add",
+        "bree apps update",
+        "bree apps access set",
+        "bree apps access off",
+        "bree apps disable",
+        "bree apps enable"
+      ],
+      api: [
+        "GET /api/v0/apps",
+        "POST /api/v0/apps",
+        "GET /api/v0/apps/:name",
+        "PATCH /api/v0/apps/:name",
+        "PUT /api/v0/apps/:name/access",
+        "DELETE /api/v0/apps/:name/access",
+        "POST /api/v0/apps/:name/disable",
+        "POST /api/v0/apps/:name/enable"
+      ]
+    },
+    %{
+      id: "profiles",
+      section: :people,
+      title: "Agent profiles",
+      what:
+        "Say what a front agent is for: publish a profile's versions, activate one, add to an app's profile, and set the organization's default or a Slack channel's.",
+      when: "When an agent should work differently, or for a team that doesn't write code.",
+      keywords: ["profile", "persona", "instructions", "role", "front agent"],
+      cli: [
+        "bree profiles list",
+        "bree profiles show",
+        "bree profiles push",
+        "bree profiles activate",
+        "bree profiles withdraw",
+        "bree profiles try",
+        "bree profiles addition",
+        "bree profiles default",
+        "bree profiles channel"
+      ],
+      api: [
+        "GET /api/v0/profiles",
+        "GET /api/v0/profiles/:name",
+        "POST /api/v0/profiles/:name/versions",
+        "POST /api/v0/profiles/:name/versions/:number/activate",
+        "POST /api/v0/profiles/:name/versions/:number/withdraw",
+        "POST /api/v0/profiles/:name/trials",
+        "GET /api/v0/profiles/:name/trials/:id",
+        "PUT /api/v0/profiles/:name/addition",
+        "PUT /api/v0/profiles/default",
+        "PUT /api/v0/slack/channels/:id/profile"
+      ]
+    },
+    %{
+      id: "app-backends",
+      section: :tools,
+      title: "A connected app's own API",
+      what:
+        "What a connected app's backend calls: exchange a signed assertion for a short-lived token, then read, send to and follow that one conversation, decide what it asks that person, and get a link that joins the person to their Bree account.",
+      when: "When building a connected app's side of the integration.",
+      keywords: ["assertion", "token exchange", "app token", "link account"],
+      api: [
+        "POST /api/v0/apps/token",
+        "GET /api/v0/app/conversation",
+        "POST /api/v0/app/conversation/messages",
+        "GET /api/v0/app/conversation/events",
+        "POST /api/v0/app/link",
+        "GET /api/v0/app/approvals",
+        "POST /api/v0/app/approvals/:id/approve",
+        "POST /api/v0/app/approvals/:id/decline"
+      ]
     }
   ]
 

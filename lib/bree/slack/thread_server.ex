@@ -506,7 +506,10 @@ defmodule Bree.Slack.ThreadServer do
     title = text |> String.replace(~r/\s+/, " ") |> String.trim() |> String.slice(0, 80)
 
     {:ok, conversation} =
-      Conversations.create(scope, %{title: if(title == "", do: nil, else: title)})
+      Conversations.create(scope, %{
+        title: if(title == "", do: nil, else: title),
+        channel: state.channel
+      })
 
     thread =
       Repo.insert!(%Thread{

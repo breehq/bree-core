@@ -25,7 +25,9 @@ defmodule Bree.Extensions.Actions.People do
   def find(org_id, %{"handle" => h}) when is_binary(h),
     do:
       Repo.one(
-        from p in Principal, where: p.org_id == ^org_id and p.handle == ^h and p.kind == "human"
+        from p in Principal,
+          where:
+            p.org_id == ^org_id and p.handle == ^h and p.kind == "human" and not is_nil(p.role)
       )
 
   def find(org_id, %{"github_login" => login}) when is_binary(login) do
@@ -48,7 +50,9 @@ defmodule Bree.Extensions.Actions.People do
 
     Repo.one(
       from p in Principal,
-        where: p.org_id == ^org_id and p.user_id in ^user_ids and p.kind == "human",
+        where:
+          p.org_id == ^org_id and p.user_id in ^user_ids and p.kind == "human" and
+            not is_nil(p.role),
         limit: 1
     )
   end
