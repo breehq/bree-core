@@ -11,7 +11,7 @@ defmodule Bree.Tools.Policy do
       conditions on the call's context: the agent's kind, its repository and
       environment, the role of the person it acts for, whether an extension
       started it, and the surface its work came from (`slack`, `api`,
-      `github`, `linear`). Each says `allow`, `deny` or `ask`. Of the rules
+      `github`, `linear`, `app:<name>`). Each says `allow`, `deny` or `ask`. Of the rules
       that apply, the most specific wins: the tool pattern first (exact, then
       `<server>__*`, then `*`), then the number of conditions. On a tie,
       `deny` beats `ask` beats `allow`.
@@ -44,6 +44,7 @@ defmodule Bree.Tools.Policy do
   @kinds ~w(front task run)
   @roles ~w(owner member)
   @surfaces ~w(slack api github linear)
+  @app_surface ~r/^app:[a-z][a-z0-9-]{0,31}$/
   @approvers ~w(person owners)
   @default_timeout 600
   @max_timeout 3600
@@ -392,7 +393,7 @@ defmodule Bree.Tools.Policy do
          {:ok, outcome} <- one_of(attrs["outcome"], @outcomes, "outcome"),
          {:ok, kinds} <- subset(attrs["kinds"], @kinds, "kinds"),
          {:ok, roles} <- subset(attrs["roles"], @roles, "roles"),
-         {:ok, surfaces} <- subset(attrs["surfaces"], @surfaces, "surfaces"),
+         {:ok, surfaces} <- surfaces(attrs["surfaces"]),
          {:ok, repos} <- repositories(org_id, attrs["repositories"]),
          {:ok, envs} <- strings(attrs["environments"], "environments"),
          {:ok, extension} <- extension(attrs["extension"]),
@@ -436,6 +437,17 @@ defmodule Bree.Tools.Policy do
   end
 
   defp subset(_, _, what), do: {:error, {:invalid, "#{what} is a list"}}
+
+  defp surfaces(values) do
+    apps = if is_list(values), do: Enum.filter(values, &app_surface?/1), else: []
+
+    case subset(values, @surfaces ++ apps, "surfaces") do
+      {:error, {:invalid, message}} -> {:error, {:invalid, message <> " or app:<name>"}}
+      ok -> ok
+    end
+  end
+
+  defp app_surface?(value), do: is_binary(value) and value =~ @app_surface
 
   defp strings(nil, _), do: {:ok, []}
 

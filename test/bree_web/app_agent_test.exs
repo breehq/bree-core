@@ -498,4 +498,39 @@ defmodule BreeWeb.AppAgentTest do
       refute prompt =~ "api.linear.app"
     end
   end
+
+  describe "the policy surface" do
+    test "is app:<name>, and rules can name it", c do
+      %{ctx: ctx} = person!(c, "grace")
+      surface = "app:" <> c.app.name
+
+      in_org(c, fn ->
+        assert Bree.Surfaces.of(c.org.id, ctx.agent.conversation_id) == surface
+        assert Bree.Tools.Policy.facts(ctx).surface == surface
+
+        {:ok, ordinary} = Bree.Conversations.create(c.owner)
+        assert Bree.Surfaces.of(c.org.id, ordinary.id) == "api"
+
+        assert {:ok, _} =
+                 Bree.Tools.Policy.add_rule(c.owner, %{
+                   "tool" => tool(c, "echo"),
+                   "outcome" => "deny",
+                   "surfaces" => [surface]
+                 })
+
+        for bad <- ["app:", "app:Not A Name", "apps"] do
+          assert {:error, {:invalid, _}} =
+                   Bree.Tools.Policy.add_rule(c.owner, %{
+                     "tool" => "*",
+                     "outcome" => "deny",
+                     "surfaces" => [bad]
+                   })
+        end
+      end)
+
+      names(c, ctx)
+      assert {:error, message} = call(c, ctx, tool(c, "echo"), %{"text" => "x"})
+      assert message =~ "policy"
+    end
+  end
 end
