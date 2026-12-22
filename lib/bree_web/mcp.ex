@@ -122,11 +122,15 @@ defmodule BreeWeb.MCP do
   # as each person and the caller can't list its tools yet (not linked, or none
   # known), unless the policy denies every tool known for it.
   defp servers(ctx, tools) do
+    if Tools.app_conversation?(ctx), do: "", else: organization_servers(ctx, tools)
+  end
+
+  defp organization_servers(ctx, tools) do
     listed = for %{mcp_server: s} <- tools, into: MapSet.new(), do: s.id
 
     ctx.org.id
     |> Servers.list()
-    |> Enum.filter(&(ctx.agent.kind in &1.kinds))
+    |> Enum.filter(&(ctx.agent.kind in &1.kinds and &1.auth != "app"))
     |> Enum.flat_map(fn s ->
       unlinked? = s.auth == "person" and not Servers.linked?(s, ctx.principal)
 

@@ -113,7 +113,7 @@ defmodule Bree.Activity do
       conversations =
         Repo.all(
           from c in Bree.Conversations.Conversation,
-            where: c.updated_at > ^naive,
+            where: c.updated_at > ^naive and is_nil(c.app_id),
             order_by: [desc: c.updated_at],
             limit: 20,
             select: %{id: c.id, title: c.title}

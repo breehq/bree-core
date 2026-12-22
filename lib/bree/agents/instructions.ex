@@ -171,6 +171,9 @@ defmodule Bree.Agents.Instructions do
 
         "extension" ->
           "From the #{sender_name} extension, a workflow your organization installed:"
+
+        "app" ->
+          "From the #{sender_name} app, working by itself:"
       end
 
     [%{type: "text", text: header <> "\n\n" <> body}]

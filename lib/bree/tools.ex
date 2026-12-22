@@ -12,14 +12,22 @@ defmodule Bree.Tools do
   def registry, do: :bree |> Application.get_env(__MODULE__, []) |> Keyword.get(:tools, [])
 
   @doc """
-  The tools offered to the calling agent: registered modules it's offered,
-  the provenance-scoped tools of the extension that started it, then the
-  tools of the organization's MCP servers for its kind, as maps.
+  The tools offered to the calling agent, none in a connected app's
+  conversation (ADR 0039). Elsewhere, registered modules it's offered, the
+  provenance-scoped tools of the extension that started it, then the tools of
+  the organization's MCP servers for its kind, as maps.
   """
-  def offered(%Context{} = ctx),
-    do:
+  def offered(%Context{} = ctx) do
+    if app_conversation?(ctx) do
+      []
+    else
       Enum.filter(registry(), &Bree.Tools.Tool.offered?(&1, ctx)) ++
         Bree.Extensions.Tools.for(ctx) ++ Bree.MCP.Servers.tools_for(ctx)
+    end
+  end
+
+  def app_conversation?(%Context{org: org, agent: agent}),
+    do: Bree.Repo.with_org(org.id, fn -> Bree.Conversations.app?(agent.conversation_id) end)
 
   @doc "The offered tools the organization's policy doesn't deny, as the agent lists them."
   def list(%Context{} = ctx) do
