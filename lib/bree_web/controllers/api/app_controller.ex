@@ -1,5 +1,8 @@
 defmodule BreeWeb.Api.AppController do
-  @moduledoc false
+  @moduledoc """
+  Connected apps (ADR 0039): registering and changing them and turning them on
+  or off for the organization (setup scope), and listing them.
+  """
   use BreeWeb, :controller
 
   import BreeWeb.Api.Auth

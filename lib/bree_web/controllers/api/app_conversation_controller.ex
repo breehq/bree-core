@@ -1,5 +1,8 @@
 defmodule BreeWeb.Api.AppConversationController do
-  @moduledoc false
+  @moduledoc """
+  What an app's access token reaches (ADR 0039): its one conversation, the
+  messages and events in it, and a link for its person.
+  """
   use BreeWeb, :controller
 
   alias Bree.{Agents, Conversations}

@@ -1,5 +1,5 @@
 defmodule Bree.Apps.Access do
-  @moduledoc false
+  @moduledoc "An app turned on in an organization, with the organization's three tool lists."
   use Bree.Schema
 
   schema "app_accesses" do

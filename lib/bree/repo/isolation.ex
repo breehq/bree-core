@@ -17,6 +17,7 @@ defmodule Bree.Repo.Isolation do
     """)
   end
 
+  @doc "Also lets any organization read the rows that have none, beside `org_isolated`."
   def instance_readable(table) do
     execute("CREATE POLICY instance_readable ON #{table} FOR SELECT USING (org_id IS NULL)")
   end

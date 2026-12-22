@@ -1,5 +1,5 @@
 defmodule Bree.Apps.AssertionUse do
-  @moduledoc false
+  @moduledoc "A spent assertion id, unique per app, kept until the assertion expires."
   use Bree.Schema
 
   schema "app_assertions" do

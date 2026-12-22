@@ -1,5 +1,8 @@
 defmodule BreeWeb.Plugs.AppAuth do
-  @moduledoc false
+  @moduledoc """
+  Authenticates requests under `/api/v0/app` with an app's access token
+  (ADR 0039), and assigns `:app_auth` (`token`, `app`, `org`, `principal`).
+  """
   import Plug.Conn
   import BreeWeb.Api.Errors
   alias Bree.Apps.Tokens

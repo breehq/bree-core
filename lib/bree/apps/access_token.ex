@@ -1,5 +1,5 @@
 defmodule Bree.Apps.AccessToken do
-  @moduledoc false
+  @moduledoc "An app's access token, stored as its hash."
   use Bree.Schema
 
   schema "app_access_tokens" do

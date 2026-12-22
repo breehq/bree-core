@@ -1,5 +1,8 @@
 defmodule BreeWeb.AppLinkController do
-  @moduledoc false
+  @moduledoc """
+  An app's account link (ADR 0039): it shows the identity to be joined, sends
+  its holder to sign in, and joins it only on their confirmation.
+  """
   use BreeWeb, :controller
 
   alias Bree.Apps.Links

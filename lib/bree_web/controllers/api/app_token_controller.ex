@@ -1,5 +1,9 @@
 defmodule BreeWeb.Api.AppTokenController do
-  @moduledoc false
+  @moduledoc """
+  An app's token exchange (ADR 0039, RFC 8693): its signed assertion for an
+  access token. The assertion authenticates the request. Errors follow OAuth's
+  shape, as sign-in's do.
+  """
   use BreeWeb, :controller
 
   require Logger

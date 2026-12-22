@@ -1,5 +1,9 @@
 defmodule Bree.Apps.Keys do
-  @moduledoc false
+  @moduledoc """
+  An app's public keys (ADR 0039): registered inline, or fetched from its
+  `jwks_url` as other requests to registered servers are, and cached on the
+  app. An unknown `kid` refetches at most once a minute across all nodes.
+  """
 
   import Ecto.Query
   require Logger
@@ -15,6 +19,7 @@ defmodule Bree.Apps.Keys do
   @usable_seconds 3_600
   @timeout_ms 10_000
 
+  @doc "Whether a JWKS holds only public keys that each have their own `kid`."
   def check(%{"keys" => [_ | _] = keys}) when length(keys) <= @max_keys do
     kids = for %{"kid" => kid} <- keys, do: kid
 
@@ -35,10 +40,12 @@ defmodule Bree.Apps.Keys do
 
   def check(_), do: {:error, "jwks is an object with a list of 1 to #{@max_keys} keys"}
 
+  @doc "The `kid` of each of the app's known keys."
   def ids(%App{} = app) do
     for %{"kid" => kid} <- entries(app.jwks || app.fetched_jwks), do: kid
   end
 
+  @doc "The app's key with this `kid`, fetching if the cache is old or lacks it."
   def find(%App{jwks_url: nil} = app, kid), do: pick(app.jwks, kid)
 
   def find(%App{} = app, kid) do
@@ -51,6 +58,7 @@ defmodule Bree.Apps.Keys do
     end
   end
 
+  @doc "Fetches a newly registered or changed app's keys, so they can be listed."
   def prefetch(%App{jwks_url: nil} = app), do: app
 
   def prefetch(%App{} = app) do

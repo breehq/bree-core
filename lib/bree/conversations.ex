@@ -32,6 +32,11 @@ defmodule Bree.Conversations do
     {:ok, conversation}
   end
 
+  @doc """
+  The app's conversation about a resource for an audience, started if there is
+  none (ADR 0039). Returns it with the front agent to start, or nil. Run inside
+  a transaction.
+  """
   def for_app(%Scope{org: org, principal: principal}, app_id, resource, audience) do
     key = [org_id: org.id, app_id: app_id, app_resource: resource, app_audience: audience]
     now = DateTime.utc_now()
@@ -85,9 +90,11 @@ defmodule Bree.Conversations do
     )
   end
 
+  @doc "An app's conversation, for the app: `get/2` and `list/1` leave these out."
   def of_app(org_id, id),
     do: Repo.get_by(Conversation, id: id, org_id: org_id) |> Repo.preload(:front_agent)
 
+  @doc "Whether a conversation is an app's."
   def app?(nil), do: false
 
   def app?(id),

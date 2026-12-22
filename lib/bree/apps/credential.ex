@@ -1,5 +1,5 @@
 defmodule Bree.Apps.Credential do
-  @moduledoc false
+  @moduledoc "The credential an app delegated for one person in one conversation, sealed."
   use Bree.Schema
 
   schema "app_credentials" do

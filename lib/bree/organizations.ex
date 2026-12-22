@@ -111,7 +111,7 @@ defmodule Bree.Organizations do
     end
   end
 
-  @doc "The organization's members: its human principals."
+  @doc "The organization's members: its human principals with a role."
   def members(%Scope{org: org}) do
     Repo.all(
       from p in Principal,

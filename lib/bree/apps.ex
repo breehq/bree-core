@@ -1,5 +1,12 @@
 defmodule Bree.Apps do
-  @moduledoc false
+  @moduledoc """
+  Connected apps (ADR 0039): outside services that vouch for their own people.
+  An organization's owner registers its own app, an instance admin an instance
+  app, and each organization's owner turns an app on with its tool lists.
+  Turning it on adds an MCP server with auth `app`, which only the
+  registration changes. Disabling an app, or turning it off, ends its tokens,
+  stored credentials and event streams at once.
+  """
 
   import Ecto.Query
   require Logger
@@ -15,12 +22,14 @@ defmodule Bree.Apps do
   @domain ~r/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
   @tool_lists ~w(tools tools_without_asking unattended_tools)
 
+  @doc "The organization's own apps and the instance's, by name."
   def list(%Scope{org: org}) do
     Repo.with_org(org.id, fn ->
       Repo.all(from a in App, where: a.org_id == ^org.id or is_nil(a.org_id), order_by: a.name)
     end)
   end
 
+  @doc "One app the organization can see, by name."
   def fetch(%Scope{org: org}, name) do
     case is_binary(name) && Repo.with_org(org.id, fn -> Repo.get_by(App, name: name) end) do
       %App{org_id: owner} = app when owner in [nil, org.id] -> {:ok, app}
@@ -28,6 +37,11 @@ defmodule Bree.Apps do
     end
   end
 
+  @doc """
+  Registers an app. An organization's own app is turned on there at once with
+  the lists given; an instance app takes none, since each organization gives
+  its own.
+  """
   def register(%Scope{org: org, principal: principal} = scope, attrs) do
     instance? = attrs["instance"] == true
     admin? = instance_admin?(principal)
@@ -68,6 +82,11 @@ defmodule Bree.Apps do
     end
   end
 
+  @doc """
+  Changes an app's keys, MCP URL, profiles or linking domains. Only an
+  instance admin sets the domains, and new keys from anyone else clear them. A
+  new MCP URL drops the stored credentials.
+  """
   def update(%Scope{principal: principal} = scope, name, attrs) do
     admin? = instance_admin?(principal)
 
@@ -118,6 +137,7 @@ defmodule Bree.Apps do
     end
   end
 
+  @doc "Turns an app on in the organization, or replaces its tool lists. Owners only."
   def put_access(%Scope{org: org, principal: %{role: "owner"}} = scope, name, attrs) do
     with {:ok, app} <- fetch(scope, name),
          {:ok, lists} <- lists(attrs) do
@@ -134,6 +154,7 @@ defmodule Bree.Apps do
 
   def put_access(_scope, _name, _attrs), do: {:error, :not_an_owner}
 
+  @doc "Turns an app off in the organization. Owners only."
   def remove_access(%Scope{org: org, principal: %{role: "owner"}} = scope, name) do
     with {:ok, app} <- fetch(scope, name) do
       Repo.with_org(org.id, fn ->
@@ -159,7 +180,10 @@ defmodule Bree.Apps do
 
   def remove_access(_scope, _name), do: {:error, :not_an_owner}
 
+  @doc "Disables an app everywhere it is on."
   def disable(scope, name), do: set_disabled(scope, name, DateTime.utc_now(), "app.disabled")
+
+  @doc "Enables a disabled app. Nothing that disabling ended comes back."
   def enable(scope, name), do: set_disabled(scope, name, nil, "app.enabled")
 
   defp set_disabled(%Scope{principal: principal} = scope, name, at, action) do
@@ -177,18 +201,22 @@ defmodule Bree.Apps do
     end
   end
 
+  @doc "The organization's access row for an app, or nil when it is off."
   def access(%Scope{org: org}, %App{id: id}),
     do: Repo.with_org(org.id, fn -> Repo.get_by(Access, org_id: org.id, app_id: id) end)
 
+  @doc "Holds off token exchanges for an app until the transaction ends."
   def lock(app_id),
     do: Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["app:" <> app_id])
 
+  @doc "Lets exchanges run together, and waits for a change to the app."
   def lock_shared(app_id),
     do:
       Repo.query!("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [
         "app:" <> app_id
       ])
 
+  @doc "The app as the API shows it: key ids, never keys."
   def view(%Scope{org: org} = scope, %App{} = app) do
     access = access(scope, app)
 

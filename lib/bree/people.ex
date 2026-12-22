@@ -151,6 +151,11 @@ defmodule Bree.People do
     end)
   end
 
+  @doc """
+  The user behind a person an app vouches for, created without an invitation.
+  A verified email in one of `domains` joins the user who holds it. Run inside
+  a system transaction.
+  """
   def vouched(provider, %{sub: subject, name: name, email: email}, domains) do
     Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
       provider <> "/" <> subject

@@ -1,5 +1,9 @@
 defmodule Bree.Apps.App do
-  @moduledoc false
+  @moduledoc """
+  A connected app (ADR 0039): an outside service that vouches for its own
+  people. `org_id` is nil for an instance app. Its keys are `jwks` or are
+  fetched from `jwks_url` and cached here.
+  """
   use Bree.Schema
 
   @type t :: %__MODULE__{}

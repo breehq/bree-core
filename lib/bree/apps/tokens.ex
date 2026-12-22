@@ -1,5 +1,9 @@
 defmodule Bree.Apps.Tokens do
-  @moduledoc false
+  @moduledoc """
+  An app's access tokens (ADR 0039): an assertion is exchanged for one that
+  reaches a single conversation as a single principal, for at most 15 minutes
+  and never past the credential that came with it. Only the hash is kept.
+  """
 
   import Ecto.Query
   alias Bree.{Accounts, Agents, Apps, Audit, Conversations, People, Repo, Scope, Secrets}
@@ -11,8 +15,10 @@ defmodule Bree.Apps.Tokens do
   @ttl 900
   @prefix "bree_app_"
 
+  @doc "Whether a token has the shape of an app's access token."
   def app_token?(token), do: is_binary(token) and String.starts_with?(token, @prefix)
 
+  @doc "Exchanges an assertion for a token. The assertion works once."
   def exchange(assertion, audience) do
     with {:ok, app, claims} <- Assertion.verify(assertion, audience),
          %Organization{} = org <- Accounts.get_organization_by_slug(claims.org) || :not_on,
@@ -164,6 +170,7 @@ defmodule Bree.Apps.Tokens do
     {token, DateTime.diff(expires_at, now)}
   end
 
+  @doc "The live token, app, organization and principal behind an app's access token."
   def authenticate(token) do
     hash = Secret.hash(token)
 
@@ -173,6 +180,7 @@ defmodule Bree.Apps.Tokens do
     end
   end
 
+  @doc "Whether an authenticated token is still good."
   def alive?(%{token: %AccessToken{id: id}}),
     do: Repo.system(fn -> Repo.exists?(live(dynamic([t], t.id == ^id))) end)
 
@@ -193,6 +201,10 @@ defmodule Bree.Apps.Tokens do
       select: %{token: t, app: a, org: o, principal: p}
   end
 
+  @doc """
+  Deletes an app's tokens, credentials and links, in one organization or in
+  all, and ends their event streams.
+  """
   def revoke(app_id, org_id \\ nil) do
     tokens = of_app(AccessToken, app_id, org_id)
 
@@ -211,6 +223,7 @@ defmodule Bree.Apps.Tokens do
     Enum.each(agent_ids, &Agents.broadcast(&1, :app_token_revoked))
   end
 
+  @doc "Deletes the credentials stored for an app."
   def drop_credentials(app_id), do: Repo.delete_all(of_app(Credential, app_id, nil))
 
   defp of_app(schema, app_id, nil), do: from(r in schema, where: r.app_id == ^app_id)
@@ -218,6 +231,7 @@ defmodule Bree.Apps.Tokens do
   defp of_app(schema, app_id, org_id),
     do: from(r in schema, where: r.app_id == ^app_id and r.org_id == ^org_id)
 
+  @doc "Deletes expired credentials, tokens, used assertion ids and links."
   def sweep do
     now = DateTime.utc_now()
 

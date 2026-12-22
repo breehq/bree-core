@@ -2,7 +2,8 @@ defmodule BreeWeb.Api.EventStream do
   @moduledoc """
   Streams an agent's events as NDJSON: those after `after`, then new ones as they
   arrive, until `wait` seconds pass (at most 60). Clients reconnect with the last
-  `seq` they saw.
+  `seq` they saw. An app's stream also ends at its token's expiry (`:until`)
+  and once the token is revoked (`:alive?`).
   """
   import Plug.Conn
   alias Bree.Agents

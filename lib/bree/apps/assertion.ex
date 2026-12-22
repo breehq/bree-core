@@ -1,5 +1,9 @@
 defmodule Bree.Apps.Assertion do
-  @moduledoc false
+  @moduledoc """
+  Checks an app's assertion (ADR 0039): a JWT signed with one of the app's
+  keys, for this server, one organization and one resource, good for at most
+  five minutes.
+  """
 
   alias Bree.Repo
   alias Bree.Apps.{App, Keys}
@@ -8,6 +12,7 @@ defmodule Bree.Apps.Assertion do
   @max_life 300
   @leeway 30
 
+  @doc "The app and what it vouches for. Spending the assertion's id is the caller's job."
   def verify(token, audience) when is_binary(token) and byte_size(token) <= 32_768 do
     with {:ok, kid, alg, name} <- peek(token),
          {:ok, app} <- app(name),

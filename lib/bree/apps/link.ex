@@ -1,5 +1,5 @@
 defmodule Bree.Apps.Link do
-  @moduledoc false
+  @moduledoc "A one-use account link, stored as its hash."
   use Bree.Schema
 
   schema "app_links" do

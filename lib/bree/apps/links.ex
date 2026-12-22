@@ -1,5 +1,8 @@
 defmodule Bree.Apps.Links do
-  @moduledoc false
+  @moduledoc """
+  One-use links (ADR 0039) by which a person an app vouched for joins that
+  identity to the Bree user they sign in as.
+  """
 
   import Ecto.Query
   alias Bree.{Audit, Repo}
@@ -11,6 +14,7 @@ defmodule Bree.Apps.Links do
   @ttl 600
   @prefix "bree_al_"
 
+  @doc "A link for the token's person, good for ten minutes. The token exists only here."
   def create(%{principal: %{kind: "human", user_id: user_id}, app: app, org: org})
       when is_binary(user_id) do
     Repo.system(fn ->
@@ -34,6 +38,7 @@ defmodule Bree.Apps.Links do
 
   def create(_auth), do: {:error, :not_a_person}
 
+  @doc "The app, organization and identity a live link would join."
   def pending(token) when is_binary(token) do
     Repo.system(fn ->
       case Repo.one(live(token)) do
@@ -56,6 +61,7 @@ defmodule Bree.Apps.Links do
 
   def pending(_), do: {:error, :invalid_link}
 
+  @doc "Merges the link's user into the signed-in one and spends the link."
   def confirm(token, %User{} = user) do
     Repo.system(fn ->
       Repo.transact(fn ->

@@ -1,5 +1,8 @@
 defmodule Bree.Apps.Merge do
-  @moduledoc false
+  @moduledoc """
+  Merges the user an app vouched for into another user (ADR 0039), moving
+  every row that names either the user or its principals.
+  """
 
   import Ecto.Query
   alias Bree.Repo
@@ -59,8 +62,10 @@ defmodule Bree.Apps.Merge do
 
   @one_each [{"app_credentials", "conversation_id"}, {"mcp_authorizations", "server_id"}]
 
+  @doc "The columns a merge moves: every foreign key to users and principals."
   def columns, do: %{"users" => @user_columns, "principals" => @principal_columns}
 
+  @doc "Whether only apps know this user, who has never signed in to Bree."
   def app_only?(user_id) do
     identities = Repo.all(from i in Identity, where: i.user_id == ^user_id, select: i.provider)
 
@@ -70,6 +75,7 @@ defmodule Bree.Apps.Merge do
       end)
   end
 
+  @doc "Moves an app-only user into another and deletes it. Run inside a system transaction."
   def run(from, to) do
     cond do
       from == to -> {:error, :already_linked}
