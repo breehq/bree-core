@@ -624,6 +624,11 @@ defmodule BreeWeb.AppAgentTest do
       end
 
       in_org(c, fn ->
+        invited = %{a.ctx.principal | role: "member"}
+        as_member = Bree.Scope.new(c.org, invited)
+        assert {:error, :not_found} = Bree.Approvals.get(as_member, id)
+        assert Bree.Approvals.list(as_member) == []
+
         owner_as_decider = %{c.owner.principal | id: a.ctx.principal.id}
 
         assert {:error, {:forbidden, _}} =
