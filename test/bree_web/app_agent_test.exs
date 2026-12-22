@@ -436,4 +436,66 @@ defmodule BreeWeb.AppAgentTest do
       in_org(c, fn -> refute Repo.exists?(Bree.Approvals.Approval) end)
     end
   end
+
+  describe "the sandbox" do
+    test "reaches the model and the core, with no organization network or secrets", c do
+      in_org(c, fn ->
+        {:ok, _} = Bree.Secrets.set(c.owner, "anthropic", "sk-ant-api03-live", nil)
+
+        {:ok, _} =
+          Bree.Secrets.set(
+            c.owner,
+            "linear",
+            "tok-linear",
+            %{
+              "egress" => %{
+                "hosts" => ["api.linear.app"],
+                "header" => "Authorization",
+                "for" => ["agents"]
+              }
+            },
+            grant: true
+          )
+
+        {:ok, _} =
+          Bree.Network.add_rule(c.owner, %{"hosts" => ["api.stripe.com"], "kinds" => ["front"]})
+      end)
+
+      %{ctx: ctx} = person!(c, "grace")
+
+      hosts = fn agent ->
+        in_org(c, fn ->
+          {:ok, _, rules} = Bree.Agents.Provisioner.rules(agent, nil)
+
+          rules
+          |> Enum.flat_map(fn rule ->
+            rule |> Map.values() |> Enum.flat_map(&Map.get(&1, :hostnames, []))
+          end)
+          |> Enum.sort()
+        end)
+      end
+
+      {:ok, ordinary} = in_org(c, fn -> Bree.Conversations.create(c.owner) end)
+      organization = hosts.(ordinary.front_agent)
+      assert "api.linear.app" in organization
+      assert "api.stripe.com" in organization
+
+      assert hosts.(ctx.agent) == organization -- ["api.linear.app", "api.stripe.com"]
+      assert length(hosts.(ctx.agent)) == 2
+
+      sandbox = fn agent ->
+        "spiffe://substrate-actor.local/actor/#{c.org.atespace}/#{agent.sandbox_name}"
+      end
+
+      linear = Bree.Models.credential_uri(c.org.id, "linear")
+
+      assert {:ok, "tok-linear"} =
+               Bree.Credentials.resolve(linear, sandbox.(ordinary.front_agent))
+
+      assert {:error, :forbidden} = Bree.Credentials.resolve(linear, sandbox.(ctx.agent))
+
+      prompt = in_org(c, fn -> Bree.Agents.Instructions.system_prompt(ctx.agent) end)
+      refute prompt =~ "api.linear.app"
+    end
+  end
 end

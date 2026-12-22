@@ -9,6 +9,9 @@ defmodule Bree.Network do
     4. its environment's requests, each within the organization's ceiling;
     5. access people approved for its task.
 
+  An agent in a connected app's conversation gets only the first, without the
+  git gateway (ADR 0039).
+
   A host and port allowed by an earlier source is never written again by a
   later one, so each has exactly one rule. The organization owns 1, 3 and the
   ceiling; the repository owns 4. Nothing is defined in both places.
@@ -455,7 +458,14 @@ defmodule Bree.Network do
   of its task's; `strict` (default true), whether an environment request
   outside the ceiling fails, or is left out and listed in `refused`.
   """
-  def compose(%Bree.Agents.Agent{} = agent, repo, fixed, opts \\ []) do
+  def compose(agent, repo, fixed, opts \\ [])
+
+  def compose(%Bree.Agents.Agent{app_id: app_id}, _repo, fixed, _opts) when app_id != nil do
+    {:ok, composed} = Bree.Network.Policy.compose(fixed, [])
+    {:ok, Map.put(composed, :refused, [])}
+  end
+
+  def compose(%Bree.Agents.Agent{} = agent, repo, fixed, opts) do
     path = repo && repo.path
 
     baseline =
