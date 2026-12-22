@@ -109,6 +109,7 @@ defmodule Bree.Apps.Assertion do
          {:ok, resource} <- text(resource, :resource),
          {:ok, audience} <- text(audience, :resource),
          :ok <- profile(claims["profile"], app),
+         :ok <- version(claims["version"], claims["profile"]),
          {:ok, credential, expires_at} <- credential(claims["credential"], now) do
       {:ok,
        %{
@@ -120,6 +121,7 @@ defmodule Bree.Apps.Assertion do
          resource: resource,
          audience: audience,
          profile: claims["profile"],
+         version: claims["version"],
          credential: credential,
          credential_expires_at: expires_at,
          expires_at: DateTime.from_unix!(claims["exp"])
@@ -144,6 +146,14 @@ defmodule Bree.Apps.Assertion do
 
   defp profile(profile, app),
     do: if(profile in app.profiles, do: :ok, else: {:error, {:claim, :profile}})
+
+  defp version(nil, _profile), do: :ok
+
+  defp version(number, profile)
+       when is_integer(number) and number > 0 and number < 1_000_000_000 and is_binary(profile),
+       do: :ok
+
+  defp version(_, _), do: {:error, {:claim, :version}}
 
   defp credential(%{"access_token" => token, "expires_at" => at}, now)
        when is_binary(token) and token != "" and byte_size(token) <= 8_192 and is_integer(at) do

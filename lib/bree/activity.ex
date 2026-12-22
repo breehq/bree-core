@@ -115,7 +115,7 @@ defmodule Bree.Activity do
       conversations =
         Repo.all(
           from c in Bree.Conversations.Conversation,
-            where: c.updated_at > ^naive and is_nil(c.app_id),
+            where: c.updated_at > ^naive and is_nil(c.app_id) and is_nil(c.trial_id),
             order_by: [desc: c.updated_at],
             limit: 20,
             select: %{id: c.id, title: c.title}
@@ -128,7 +128,7 @@ defmodule Bree.Activity do
             on: a.id == c.app_id,
             join: front in Agent,
             on: front.conversation_id == c.id and front.kind == "front",
-            where: c.updated_at > ^naive,
+            where: c.updated_at > ^naive and is_nil(c.trial_id),
             order_by: [desc: c.updated_at],
             limit: 20,
             select:

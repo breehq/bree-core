@@ -179,6 +179,8 @@ defmodule BreeWeb.Router do
     post "/profiles/:name/versions", ProfileController, :publish
     post "/profiles/:name/versions/:number/activate", ProfileController, :activate
     post "/profiles/:name/versions/:number/withdraw", ProfileController, :withdraw
+    post "/profiles/:name/trials", ProfileController, :start_trial
+    get "/profiles/:name/trials/:id", ProfileController, :trial
     put "/profiles/:name/addition", ProfileController, :put_addition
     put "/slack/channels/:id/profile", ProfileController, :put_channel
   end

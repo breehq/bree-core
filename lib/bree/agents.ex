@@ -42,6 +42,7 @@ defmodule Bree.Agents do
       profile_version_id: opts[:profile] && opts[:profile].id,
       harness: opts[:harness] || "claude-code",
       model: opts[:model] || (opts[:profile] && opts[:profile].model),
+      trial_tools: opts[:trial_tools],
       sandbox_name: sandbox_name(kind),
       status: "pending"
     })

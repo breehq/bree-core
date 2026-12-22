@@ -56,11 +56,11 @@ defmodule Bree.Apps.Tokens do
     with {:ok, app, access} <- on(org, app_id),
          :ok <- use_once(org, app, claims),
          {:ok, principal} <- acting(org, app, access, claims),
-         {:ok, version} <- profile(org, app, claims.profile) do
+         {:ok, trial, version} <- profile(org, app, claims) do
       scope = Scope.new(org, principal)
 
       {conversation, new_front} =
-        Conversations.for_app(scope, app.id, claims.resource, claims.audience, version)
+        Conversations.for_app(scope, app.id, claims.resource, claims.audience, version, trial)
 
       keep_credential(conversation, app, principal, claims)
       {token, expires_in} = create(conversation, app, principal, claims)
@@ -84,10 +84,17 @@ defmodule Bree.Apps.Tokens do
     end
   end
 
-  defp profile(org, app, name) do
+  defp profile(org, app, %{version: nil, profile: name}) do
     case Profiles.choose_for_app(org.id, app, name) do
-      {:ok, version} -> {:ok, version}
+      {:ok, version} -> {:ok, nil, version}
       {:error, _} -> {:error, {:claim, :profile}}
+    end
+  end
+
+  defp profile(org, app, %{version: number, profile: name}) do
+    case Profiles.Trials.allowing(org.id, app, name, number) do
+      {:ok, trial, version} -> {:ok, trial, version}
+      {:error, _} -> {:error, {:claim, :version}}
     end
   end
 

@@ -19,9 +19,18 @@ defmodule Bree.Tools do
   provenance-scoped tools of the extension that started it, then the tools of
   the organization's MCP servers for its kind, as maps. An agent in a connected
   app's conversation gets only `bree_help`, `whoami` and the app's listed tools
-  (ADR 0039). The agent's profile then narrows that (ADR 0040).
+  (ADR 0039). The agent's profile then narrows that, and a trial's agent gets
+  only the tools the trial names, never delegation (ADR 0040).
   """
-  def offered(%Context{} = ctx), do: narrow(unnarrowed(ctx), Profiles.of(ctx.agent))
+  def offered(%Context{} = ctx),
+    do: ctx |> unnarrowed() |> narrow(Profiles.of(ctx.agent)) |> tried(ctx.agent.trial_tools)
+
+  defp tried(tools, nil), do: tools
+
+  defp tried(tools, patterns) do
+    named = %{tools: patterns}
+    Enum.filter(tools, &(not delegation?(&1) and Profiles.names?(named, spec(&1).name)))
+  end
 
   defp narrow(tools, nil), do: tools
   defp narrow(tools, version), do: Enum.filter(tools, &in_profile?(&1, version))

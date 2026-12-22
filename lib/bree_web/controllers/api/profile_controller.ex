@@ -12,7 +12,16 @@ defmodule BreeWeb.Api.ProfileController do
 
   plug :require_scope,
        "setup"
-       when action in [:publish, :activate, :withdraw, :put_addition, :put_default, :put_channel]
+       when action in [
+              :publish,
+              :activate,
+              :withdraw,
+              :start_trial,
+              :trial,
+              :put_addition,
+              :put_default,
+              :put_channel
+            ]
 
   def action(conn, opts),
     do: Bree.Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
@@ -64,6 +73,20 @@ defmodule BreeWeb.Api.ProfileController do
     end
   end
 
+  def start_trial(conn, %{"name" => name} = params) do
+    case Profiles.Trials.start(conn.assigns.scope, name, params["app"], conn.body_params) do
+      {:ok, trial} -> conn |> put_status(201) |> json(%{trial: trial})
+      error -> error(conn, error)
+    end
+  end
+
+  def trial(conn, %{"name" => name, "id" => id} = params) do
+    case Profiles.Trials.get(conn.assigns.scope, name, params["app"], id) do
+      {:ok, trial} -> json(conn, %{trial: trial})
+      error -> error(conn, error)
+    end
+  end
+
   defp flag(value) when value in [nil, false, "false"], do: {:ok, false}
   defp flag(value) when value in [true, "true"], do: {:ok, true}
   defp flag(_), do: {:error, {:invalid, "move_open is true or false"}}
@@ -107,6 +130,9 @@ defmodule BreeWeb.Api.ProfileController do
 
   defp error(conn, {:error, :no_version}),
     do: Errors.send_error(conn, 404, "not_found", "the profile has no version by that number")
+
+  defp error(conn, {:error, :no_trial}),
+    do: Errors.send_error(conn, 404, "not_found", "the profile has no trial by that id")
 
   defp error(conn, {:error, {:invalid, message}}),
     do: Errors.send_error(conn, 422, "invalid", message)

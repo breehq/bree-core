@@ -13,6 +13,8 @@ defmodule Bree.Conversations.Conversation do
     field :app_resource, :string
     field :app_audience, :string
     has_one :front_agent, Bree.Agents.Agent, where: [kind: "front"]
+    field :trial_id, :binary_id
+    field :trial_version_id, :binary_id
     timestamps()
   end
 end

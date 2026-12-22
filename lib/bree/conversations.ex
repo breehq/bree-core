@@ -39,21 +39,45 @@ defmodule Bree.Conversations do
     end
   end
 
+  @doc "One side of a trial's case (ADR 0040): its front agent, not yet asked anything."
+  def try_case(%Scope{org: org, principal: principal}, trial, version, title) do
+    conversation =
+      Repo.insert!(%Conversation{
+        org_id: org.id,
+        created_by_id: principal.id,
+        title: title,
+        trial_id: trial.id,
+        trial_version_id: version.id
+      })
+
+    Agents.create_agent!(org, conversation.id, "front",
+      profile: version,
+      trial_tools: trial.tools
+    )
+  end
+
   @doc """
   The app's conversation about a resource for an audience, started if there is
-  none (ADR 0039). Returns it with the front agent to start, or nil. Run inside
-  a transaction.
+  none (ADR 0039). Returns it with the front agent to start, or nil. A `trial`
+  has its own for each version (ADR 0040). Run inside a transaction.
   """
-  def for_app(%Scope{org: org, principal: principal}, app_id, resource, audience, version) do
+  def for_app(%Scope{org: org, principal: principal}, app_id, resource, audience, version, trial) do
     key = [org_id: org.id, app_id: app_id, app_resource: resource, app_audience: audience]
     now = DateTime.utc_now()
-    row = Map.new(key)
+
+    {key, existing} =
+      if trial do
+        key = key ++ [trial_id: trial.id, trial_version_id: version.id]
+        {key, where(Conversation, ^key)}
+      else
+        {key, Conversation |> where(^key) |> where([c], is_nil(c.trial_id))}
+      end
 
     {made, _} =
       Repo.insert_all(
         Conversation,
         [
-          Map.merge(row, %{
+          Map.merge(Map.new(key), %{
             id: UUIDv7.generate(),
             created_by_id: principal.id,
             inserted_at: now,
@@ -63,12 +87,16 @@ defmodule Bree.Conversations do
         on_conflict: :nothing
       )
 
-    conversation = Repo.get_by!(Conversation, key)
+    conversation = Repo.one!(existing)
 
     front =
       if made == 1 do
         front =
-          Agents.create_agent!(org, conversation.id, "front", app_id: app_id, profile: version)
+          Agents.create_agent!(org, conversation.id, "front",
+            app_id: app_id,
+            profile: version,
+            trial_tools: trial && trial.tools
+          )
 
         Audit.record!(org.id, "conversation.created",
           principal_id: principal.id,
@@ -83,7 +111,8 @@ defmodule Bree.Conversations do
 
   def get(%Scope{org: org}, id) do
     with {:ok, id} <- Ecto.UUID.cast(id),
-         %Conversation{app_id: nil} = c <- Repo.get_by(Conversation, id: id, org_id: org.id) do
+         %Conversation{app_id: nil, trial_id: nil} = c <-
+           Repo.get_by(Conversation, id: id, org_id: org.id) do
       {:ok, Repo.preload(c, :front_agent)}
     else
       _ -> {:error, :not_found}
@@ -93,7 +122,7 @@ defmodule Bree.Conversations do
   def list(%Scope{org: org}) do
     Repo.all(
       from c in Conversation,
-        where: c.org_id == ^org.id and is_nil(c.app_id),
+        where: c.org_id == ^org.id and is_nil(c.app_id) and is_nil(c.trial_id),
         order_by: [desc: c.inserted_at]
     )
   end

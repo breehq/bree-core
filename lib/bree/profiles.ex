@@ -233,6 +233,15 @@ defmodule Bree.Profiles do
     end
   end
 
+  @doc "The profile a caller may change, with its app when it is an app's."
+  def manageable(%Scope{org: org} = scope, name, app_name) do
+    with {:ok, app} <- app(scope, app_name),
+         :ok <- may_change(scope, app),
+         {:ok, profile} <- fetch(org.id, app, name) do
+      {:ok, app, profile}
+    end
+  end
+
   @doc """
   Withdraws a version that does harm. Conversations on it move to the active
   version at their next message, and it can't be activated again. The active
@@ -322,7 +331,7 @@ defmodule Bree.Profiles do
     fronts =
       from a in Agent,
         where:
-          a.kind == "front" and
+          a.kind == "front" and is_nil(a.trial_tools) and
             a.profile_version_id in subquery(
               from v in Version, where: v.profile_id == ^profile.id, select: v.id
             )
@@ -581,7 +590,8 @@ defmodule Bree.Profiles do
     end
   end
 
-  defp version_of(%Profile{id: id}, number) do
+  @doc "The profile's version by that number, as asked for, or nil. Runs in the caller's scope."
+  def version_of(%Profile{id: id}, number) do
     case Integer.parse(to_string(number)) do
       {n, ""} when n > 0 and n < 1_000_000_000 ->
         Repo.get_by(Version, profile_id: id, number: n)
