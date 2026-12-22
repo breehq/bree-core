@@ -661,7 +661,8 @@ defmodule Bree.Agents.Server do
       state = %{state | agent: Repo.get!(Agents.Agent, state.agent.id)}
 
       case Profiles.moves_to(state.agent) do
-        nil -> send_queued(state)
+        nil -> state |> drop_next() |> send_queued()
+        :none -> state |> fail_withdrawn("no version of it is active") |> settle()
         version -> change_version(state, version)
       end
     end
@@ -1124,7 +1125,8 @@ defmodule Bree.Agents.Server do
   end
 
   defp new_session(agent, org, version) do
-    with :ok <- drop_sandbox(org, agent, agent.next_sandbox) do
+    with :ok <- drop_sandbox(org, agent, agent.next_sandbox),
+         :ok <- drop_sandbox(org, agent, agent.previous_sandbox) do
       sandbox = Agents.sandbox_name("front", Runner.epoch())
 
       agent =
@@ -1195,8 +1197,9 @@ defmodule Bree.Agents.Server do
 
   defp moved_session(state, _version, {:wait, why}) do
     Logger.info("moving to another version waits: #{why}")
+    state = %{state | move_after: now_ms() + provision_retry_ms()}
     Process.send_after(self(), :kick, provision_retry_ms())
-    %{state | move_after: now_ms() + provision_retry_ms()}
+    state
   end
 
   defp moved_session(state, version, {:error, why, :sandbox}),
@@ -1218,19 +1221,42 @@ defmodule Bree.Agents.Server do
 
     if Profiles.of(agent).withdrawn_at do
       code = with %SetupError{code: code} <- why, do: code, else: (_ -> nil)
-      reason = "the profile's version was withdrawn and a new session couldn't be set up: "
 
-      for queued <- Agents.queued_messages(agent.id) do
-        queued
-        |> Agents.update_message!(status: "failed", error: reason <> message, error_code: code)
-        |> message_failed(agent)
-      end
-
-      %{state | agent: agent}
+      fail_withdrawn(
+        %{state | agent: agent},
+        "a new session couldn't be set up: " <> message,
+        code
+      )
     else
       %{state | agent: Agents.update_agent!(agent, pending_move: nil)}
     end
   end
+
+  defp fail_withdrawn(%{agent: agent} = state, why, code \\ nil) do
+    error = "the profile's version was withdrawn and " <> why
+
+    for queued <- Agents.queued_messages(agent.id) do
+      queued
+      |> Agents.update_message!(status: "failed", error: error, error_code: code)
+      |> message_failed(agent)
+    end
+
+    state
+  end
+
+  defp drop_next(%{agent: %{next_sandbox: next} = agent, step: nil} = state)
+       when is_binary(next) do
+    case drop_sandbox(state.org, agent, next) do
+      :ok ->
+        agent = Agents.update_agent!(agent, next_sandbox: nil, next_profile_version_id: nil)
+        %{state | agent: agent}
+
+      {:error, _} ->
+        state
+    end
+  end
+
+  defp drop_next(state), do: state
 
   defp drop_previous(%{agent: %{kind: "front", previous_sandbox: old} = agent} = state)
        when is_binary(old) do

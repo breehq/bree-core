@@ -178,6 +178,9 @@ defmodule Bree.ProfileTrialsTest do
     assert {:error, :not_an_owner} =
              Trials.start(Bree.Scope.new(c.org, principal), "support", nil, %{})
 
+    machine = %{c.owner | principal: %{c.owner.principal | kind: "service"}}
+    assert {:error, :not_an_owner} = Trials.start(machine, "support", nil, %{})
+
     for body <- [
           %{version: 1},
           %{cases: []},
@@ -248,6 +251,37 @@ defmodule Bree.ProfileTrialsTest do
 
     Repo.update_all(where(Trial, id: ^id), set: [expires_at: DateTime.utc_now()])
     assert {:error, {:claim, :version}} = exchange(c, app, %{"version" => 2})
+  end
+
+  test "an app's conversation moves too, and its token still works", c do
+    {registered, _} = app = app!(c)
+    {:ok, %{conversation_id: id, access_token: token}} = exchange(c, app, %{})
+    agent = fn -> Repo.get_by!(Agent, conversation_id: id, kind: "front") end
+
+    say = fn body ->
+      %{"message" => %{"id" => message}} =
+        build_conn()
+        |> put_req_header("authorization", "Bearer " <> token)
+        |> post("/api/v0/app/conversation/messages", %{"body" => body})
+        |> json_response(202)
+
+      wait_until(fn ->
+        match?(%{status: "inserted"}, Bree.Agents.get_message(agent.().id, message)) and
+          not Bree.Agents.busy?(agent.().id)
+      end)
+    end
+
+    say.("hello")
+    before = agent.()
+    {:ok, v2} = Profiles.activate(c.owner, "desk", registered.name, 2, move_open: true)
+    say.("again")
+
+    moved = agent.()
+    assert {moved.id, moved.app_id} == {before.id, registered.id}
+    assert moved.profile_version_id == v2.id
+    assert moved.sandbox_name != before.sandbox_name
+    assert [prompt] = FakeRunner.prompts({c.org.atespace, moved.sandbox_name})
+    assert inspect(prompt) =~ "hello"
   end
 
   test "an organization that used profiles can still be deleted", c do

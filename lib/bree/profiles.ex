@@ -81,7 +81,8 @@ defmodule Bree.Profiles do
   @doc """
   The version a front agent's conversation is due to move to before its next
   message, or nil: the one asked for when a version was activated, or the
-  active one once its own is withdrawn. Runs in the agent's organization.
+  active one once its own is withdrawn, `:none` when no version is active then.
+  Runs in the agent's organization.
   """
   def moves_to(%Agent{profile_version_id: nil}), do: nil
 
@@ -92,13 +93,13 @@ defmodule Bree.Profiles do
 
     cond do
       match?(%Version{withdrawn_at: nil}, asked) -> asked
-      current.withdrawn_at -> active_of(current.profile_id)
+      current.withdrawn_at -> active_of(current.profile_id) || :none
       true -> nil
     end
   end
 
   defp active_of(profile_id) do
-    Repo.one!(
+    Repo.one(
       from p in Profile,
         join: v in Version,
         on: v.id == p.active_version_id,

@@ -505,6 +505,43 @@ defmodule Bree.ProfileMovesTest do
     assert front(conversation).sandbox_name == old.sandbox_name
   end
 
+  test "a withdrawn version with none active takes no message until one is", c do
+    publish!(c)
+    {:ok, conversation} = Conversations.create(c.owner, %{profile: "support", version: 1})
+    old = answered!(conversation, say!(c, conversation, "hello"))
+    server = Bree.Agents.Server.whereis(old.id)
+    withdraw(c, 1) |> json_response(200)
+    message = say!(c, conversation, "again")
+
+    wait_until(fn -> Agents.get_message(old.id, message.id).status == "failed" end)
+    assert Agents.get_message(old.id, message.id).error =~ "no version of it is active"
+    assert Bree.Agents.Server.whereis(old.id) == server
+    assert [_] = FakeRunner.prompts(target(c, old))
+
+    v2 = publish!(c, %{"instructions" => "Second."})
+    activate!(c, 2)
+    {_, [prompt]} = moved!(c, conversation, say!(c, conversation, "more"), old, v2)
+    assert inspect(prompt) =~ "hello"
+  end
+
+  test "a sandbox made for a move no longer wanted is deleted", c do
+    publish!(c)
+    activate!(c, 1)
+    conversation = start!(c)
+    old = answered!(conversation, say!(c, conversation, "hello"))
+    test = self()
+
+    Mox.stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+      send(test, {:deleted, name})
+      {:ok, %{}}
+    end)
+
+    Agents.update_agent!(old, next_sandbox: "f-left", next_profile_version_id: nil)
+    agent = answered!(conversation, say!(c, conversation, "again"))
+    assert_received {:deleted, "f-left"}
+    assert {agent.next_sandbox, agent.sandbox_name} == {nil, old.sandbox_name}
+  end
+
   defp ask(c, conversation, args) do
     agent = front(conversation)
     ctx = %Context{agent: agent, org: c.org, principal: c.owner.principal}
@@ -549,6 +586,8 @@ defmodule Bree.ProfileMovesTest do
     {bob, token} = member(c)
     assert {:error, :not_an_owner} = Approvals.decide(bob, approval.id, {:approve, nil})
     assert {:error, :not_an_owner} = Approvals.decide(bob, approval.id, :decline)
+    assert Profiles.Approvals.options(approval, bob.principal) == []
+    assert Profiles.Approvals.options(approval, c.owner.principal) == ["approve"]
 
     assert api(%{c | token: token}, :post, "/approvals/#{approval.id}/approve", %{})
            |> json_response(404)
