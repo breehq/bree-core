@@ -11,6 +11,7 @@ defmodule Bree.Apps.Tokens do
   alias Bree.Agents.Agent
   alias Bree.Apps.{Access, AccessToken, App, Assertion, AssertionUse, Credential, Link}
   alias Bree.Auth.Secret
+  alias Bree.Conversations.Message
 
   @ttl 900
   @prefix "bree_app_"
@@ -124,7 +125,9 @@ defmodule Bree.Apps.Tokens do
   end
 
   defp keep_credential(conversation, app, principal, claims) do
-    sealed = Secrets.seal(conversation.org_id, purpose(conversation, app), claims.credential)
+    sealed =
+      Secrets.seal(conversation.org_id, purpose(conversation.id, app.id), claims.credential)
+
     now = DateTime.utc_now()
     expires_at = DateTime.add(claims.credential_expires_at, 0, :microsecond)
 
@@ -148,8 +151,65 @@ defmodule Bree.Apps.Tokens do
     )
   end
 
-  defp purpose(conversation, app),
-    do: Enum.join(["app_credential", conversation.id, app.id], ":")
+  defp purpose(conversation_id, app_id),
+    do: Enum.join(["app_credential", conversation_id, app_id], ":")
+
+  @doc """
+  The credential the app delegated for a principal in a conversation, while it
+  lasts. The app's own stops serving once anyone else has sent a message, until
+  the app sends again.
+  """
+  def credential(org_id, app_id, conversation_id, %Principal{} = principal) do
+    now = DateTime.utc_now()
+
+    Repo.with_org(org_id, fn ->
+      with %Credential{sealed: sealed} <-
+             Repo.one(
+               from c in Credential,
+                 where:
+                   c.app_id == ^app_id and c.conversation_id == ^conversation_id and
+                     c.principal_id == ^principal.id and c.expires_at > ^now
+             ),
+           false <- superseded?(conversation_id, principal),
+           {:ok, value} <- Secrets.unseal(org_id, purpose(conversation_id, app_id), sealed) do
+        {:ok, value}
+      else
+        _ -> :error
+      end
+    end)
+  end
+
+  defp superseded?(conversation_id, %Principal{kind: "app", id: id}) do
+    latest =
+      Repo.one(
+        from m in Message,
+          where: m.conversation_id == ^conversation_id,
+          order_by: [desc: m.inserted_at, desc: m.id],
+          limit: 1,
+          select: m.principal_id
+      )
+
+    latest not in [nil, id]
+  end
+
+  defp superseded?(_conversation_id, _principal), do: false
+
+  @doc "Who delegated the newest live credential in a conversation, or nil."
+  def holder(org_id, conversation_id) do
+    now = DateTime.utc_now()
+
+    Repo.with_org(org_id, fn ->
+      Repo.one(
+        from c in Credential,
+          join: p in Principal,
+          on: p.id == c.principal_id,
+          where: c.conversation_id == ^conversation_id and c.expires_at > ^now,
+          order_by: [desc: c.updated_at],
+          limit: 1,
+          select: p
+      )
+    end)
+  end
 
   defp create(conversation, app, principal, claims) do
     {token, hash} = Secret.token(@prefix)

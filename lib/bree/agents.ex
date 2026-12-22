@@ -37,6 +37,7 @@ defmodule Bree.Agents do
     Repo.insert!(%Agent{
       org_id: org.id,
       conversation_id: conversation_id,
+      app_id: opts[:app_id],
       kind: kind,
       harness: opts[:harness] || "claude-code",
       model: opts[:model],

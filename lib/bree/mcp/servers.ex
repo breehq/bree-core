@@ -27,6 +27,7 @@ defmodule Bree.MCP.Servers do
   require Logger
   alias Bree.{Audit, Repo, Scope}
   alias Bree.Accounts.Principal
+  alias Bree.Apps.{Access, App, Tokens}
   alias Bree.MCP.{Authorizations, Client, HTTP, OAuth, Result, Server, Sessions}
   alias Bree.Tools.Context
 
@@ -458,6 +459,25 @@ defmodule Bree.MCP.Servers do
   defp credential(%Server{auth: "person"} = s, _principal),
     do: {:error, "#{s.name} acts as a person, and you're not working for one"}
 
+  defp credential(%Server{auth: "app"} = s, {conversation_id, %Principal{id: id} = principal}) do
+    with %App{disabled_at: nil, id: app_id} <- Repo.get_by(App, name: s.name),
+         {:ok, value} <- Tokens.credential(s.org_id, app_id, conversation_id, principal) do
+      {:ok, [{"authorization", "Bearer " <> value}], {:app, conversation_id, id}}
+    else
+      _ ->
+        {:error,
+         {:delegation,
+          "#{s.name} acts only with what the app delegated for the person you act for, and there " <>
+            "is none that's current: they have to come back to the app."}}
+    end
+  end
+
+  defp credential(%Server{auth: "app"} = s, _caller),
+    do:
+      {:error,
+       {:delegation,
+        "#{s.name} acts for whoever you work for, and nobody is directing your work right now"}}
+
   ## Listing
 
   @doc """
@@ -471,18 +491,47 @@ defmodule Bree.MCP.Servers do
   def server_tools(_ctx, %Server{auth: "app"}), do: []
 
   def server_tools(%Context{agent: agent} = ctx, %Server{} = server) do
-    if agent.kind in server.kinds do
-      for tool <- tools(server, ctx.principal) do
-        %{
-          name: server.name <> "__" <> tool["name"],
-          description: "[#{server.name} MCP server] " <> (tool["description"] || ""),
-          input_schema: tool["inputSchema"] || %{"type" => "object"},
-          call: fn ctx, args -> call(ctx, server, tool, args) end,
-          mcp_server: server
-        }
+    if agent.kind in server.kinds,
+      do: tool_maps(server, tools(server, ctx.principal)),
+      else: []
+  end
+
+  @doc """
+  The connected app's tools for an agent in its conversation, as tool maps:
+  those the organization listed for whoever the agent acts for (ADR 0039).
+  None once the app is off or disabled.
+  """
+  def app_tools(%Context{org: org, agent: agent, principal: principal}) do
+    Repo.with_org(org.id, fn ->
+      with %App{disabled_at: nil} = app <- Repo.get(App, agent.app_id),
+           %Access{} = access <- Repo.get_by(Access, org_id: org.id, app_id: app.id),
+           %Server{} = server <-
+             Repo.get_by(Server, org_id: org.id, name: app.name, auth: "app") do
+        server = %{server | url: app.mcp_url}
+        listed = listed(access, principal)
+        caller = principal || Tokens.holder(org.id, agent.conversation_id)
+        tools = tools(server, {agent.conversation_id, caller})
+        tool_maps(server, Enum.filter(tools, &(&1["name"] in listed)))
+      else
+        _ -> []
       end
-    else
-      []
+    end)
+  end
+
+  defp listed(access, nil), do: access.tools ++ access.unattended_tools
+  defp listed(access, %Principal{kind: "human"}), do: access.tools
+  defp listed(access, %Principal{kind: "app"}), do: access.unattended_tools
+  defp listed(_access, _principal), do: []
+
+  defp tool_maps(server, tools) do
+    for tool <- tools do
+      %{
+        name: server.name <> "__" <> tool["name"],
+        description: "[#{server.name} MCP server] " <> (tool["description"] || ""),
+        input_schema: tool["inputSchema"] || %{"type" => "object"},
+        call: fn ctx, args -> call(ctx, server, tool, args) end,
+        mcp_server: server
+      }
     end
   end
 
@@ -529,10 +578,16 @@ defmodule Bree.MCP.Servers do
         }
   end
 
-  defp tools(%Server{} = s, principal) do
-    pid = principal && principal.id
+  defp private_key(%Server{auth: "person"}, %Principal{id: id}), do: id
 
-    private = s.auth == "person" and pid != nil and Sessions.tools(s, pid)
+  defp private_key(%Server{auth: "app"}, {conversation_id, %Principal{id: id}}),
+    do: {conversation_id, id}
+
+  defp private_key(_server, _caller), do: nil
+
+  defp tools(%Server{} = s, caller) do
+    key = private_key(s, caller)
+    private = key != nil and Sessions.tools(s, key)
 
     cond do
       private ->
@@ -542,7 +597,7 @@ defmodule Bree.MCP.Servers do
         s.tools
 
       true ->
-        case fetch_tools(s, principal) do
+        case fetch_tools(s, caller) do
           {:ok, tools} -> tools
           {:error, _} -> s.tools
         end
@@ -570,9 +625,9 @@ defmodule Bree.MCP.Servers do
 
   defp refresh_shared(server, principal), do: fetch_tools(server, principal, force_shared: true)
 
-  defp fetch_tools(server, principal, opts \\ []) do
+  defp fetch_tools(server, caller, opts \\ []) do
     result =
-      with {:ok, headers, key} <- credential(server, principal) do
+      with {:ok, headers, key} <- credential(server, caller) do
         list_pages(server, headers, key, nil, [], 10)
       end
 
@@ -580,9 +635,11 @@ defmodule Bree.MCP.Servers do
       {:ok, tools, ttl, scope, version} ->
         tools = valid_tools(server, tools)
 
-        if scope == "private" and server.auth == "person" and
+        private = private_key(server, caller)
+
+        if scope == "private" and private != nil and
              not Keyword.get(opts, :force_shared, false) do
-          Sessions.put_tools(server, principal.id, tools, ttl)
+          Sessions.put_tools(server, private, tools, ttl)
         else
           store(server, tools, ttl, version)
         end
@@ -592,8 +649,11 @@ defmodule Bree.MCP.Servers do
       {:error, :not_linked} ->
         {:error, "not linked"}
 
+      {:error, {:delegation, why}} ->
+        {:error, why}
+
       {:error, e} ->
-        message = describe(e)
+        message = describe(server, e)
 
         Logger.warning("listing the tools of the MCP server #{server.name} failed: #{message}",
           org_id: server.org_id,
@@ -715,8 +775,11 @@ defmodule Bree.MCP.Servers do
     end
   end
 
+  defp caller(%Server{auth: "app"}, ctx), do: {ctx.agent.conversation_id, ctx.principal}
+  defp caller(_server, ctx), do: ctx.principal
+
   defp forward(ctx, server, tool, args, param_headers, retry?) do
-    case credential(server, ctx.principal) do
+    case credential(server, caller(server, ctx)) do
       {:ok, headers, key} ->
         case Client.request(
                server,
@@ -743,16 +806,24 @@ defmodule Bree.MCP.Servers do
                 {:error, "#{server.name} refused the authorization, and renewing it failed: #{e}"}
             end
 
+          {:error, {:unauthorized, _}} when server.auth == "app" ->
+            {:error,
+             "#{server.name} refused what the app delegated for this person: they have to come " <>
+               "back to the app."}
+
           {:error, {:unauthorized, _}} ->
             {:error,
              "#{server.name} refused Bree's credential; an owner should check how it authenticates"}
 
           {:error, e} ->
-            {:error, "the #{server.name} MCP server failed: #{describe(e)}"}
+            {:error, "the #{server.name} MCP server failed: #{describe(server, e)}"}
         end
 
       {:error, :not_linked} ->
         {:error, not_linked(server, ctx)}
+
+      {:error, {:delegation, message}} ->
+        {:error, message}
 
       {:error, message} ->
         {:error, message}
@@ -994,6 +1065,9 @@ defmodule Bree.MCP.Servers do
       created_at: s.inserted_at
     }
   end
+
+  defp describe(%Server{auth: "app"}, {:rpc, code, _}), do: "it answered with error #{code}"
+  defp describe(_server, e), do: describe(e)
 
   defp describe({:rpc, code, message}), do: "it answered with error #{code}: #{message}"
   defp describe({:unauthorized, _}), do: "it refused Bree's credential (HTTP 401)"

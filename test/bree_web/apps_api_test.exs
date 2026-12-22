@@ -4,13 +4,11 @@ defmodule BreeWeb.AppsApiTest do
   @moduletag :capture_log
 
   import Ecto.Query
-  alias Bree.{Agents, Apps, Fixtures, Repo, TestApp, Tools}
+  alias Bree.{Agents, Apps, Fixtures, Repo, TestApp}
   alias Bree.Apps.{Merge, Tokens}
   alias Bree.Accounts.Principal
-  alias Bree.Agents.Agent
   alias Bree.Auth.Secret
   alias Bree.People.{Identity, User}
-  alias Bree.Tools.Context
 
   setup {Mox, :set_mox_global}
 
@@ -248,21 +246,6 @@ defmodule BreeWeb.AppsApiTest do
         Task.async(fn -> get(app_conn(token), "/api/v0/app/conversation/events?wait=30") end)
 
       assert %{status: 200} = Task.await(stream, 5_000)
-    end
-
-    test "an app's conversation offers its agent no tools", c do
-      %{org: org, token: %{conversation_id: id}, principal: principal} =
-        auth!(token!(c.app, c.org, c.key))
-
-      Repo.with_org(org.id, fn ->
-        agent = Repo.get_by!(Agent, conversation_id: id, kind: "front")
-        ctx = %Context{agent: agent, org: org, principal: principal}
-
-        assert [] == Tools.list(ctx)
-        assert [] == Tools.offered(ctx)
-        assert {:error, :unknown_tool} = Tools.call(ctx, "bree_help", %{"question" => "?"})
-        refute BreeWeb.MCP.instructions(ctx) =~ c.app.name
-      end)
     end
   end
 

@@ -8,26 +8,27 @@ defmodule Bree.Tools do
   alias Bree.Audit
   alias Bree.Tools.Context
 
+  @in_apps ~w(bree_help whoami)
+
   @doc "Every registered tool module."
   def registry, do: :bree |> Application.get_env(__MODULE__, []) |> Keyword.get(:tools, [])
 
   @doc """
-  The tools offered to the calling agent, none in a connected app's
-  conversation (ADR 0039). Elsewhere, registered modules it's offered, the
+  The tools offered to the calling agent: registered modules it's offered, the
   provenance-scoped tools of the extension that started it, then the tools of
-  the organization's MCP servers for its kind, as maps.
+  the organization's MCP servers for its kind, as maps. An agent in a connected
+  app's conversation gets only `bree_help`, `whoami` and the app's listed tools
+  (ADR 0039).
   """
-  def offered(%Context{} = ctx) do
-    if app_conversation?(ctx) do
-      []
-    else
-      Enum.filter(registry(), &Bree.Tools.Tool.offered?(&1, ctx)) ++
-        Bree.Extensions.Tools.for(ctx) ++ Bree.MCP.Servers.tools_for(ctx)
-    end
+  def offered(%Context{agent: %{app_id: nil}} = ctx) do
+    Enum.filter(registry(), &Bree.Tools.Tool.offered?(&1, ctx)) ++
+      Bree.Extensions.Tools.for(ctx) ++ Bree.MCP.Servers.tools_for(ctx)
   end
 
-  def app_conversation?(%Context{org: org, agent: agent}),
-    do: Bree.Repo.with_org(org.id, fn -> Bree.Conversations.app?(agent.conversation_id) end)
+  def offered(%Context{} = ctx) do
+    Enum.filter(registry(), &(&1.name() in @in_apps and Bree.Tools.Tool.offered?(&1, ctx))) ++
+      Bree.MCP.Servers.app_tools(ctx)
+  end
 
   @doc "The offered tools the organization's policy doesn't deny, as the agent lists them."
   def list(%Context{} = ctx) do

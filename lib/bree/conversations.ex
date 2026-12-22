@@ -60,7 +60,7 @@ defmodule Bree.Conversations do
 
     front =
       if made == 1 do
-        front = Agents.create_agent!(org, conversation.id, "front")
+        front = Agents.create_agent!(org, conversation.id, "front", app_id: app_id)
 
         Audit.record!(org.id, "conversation.created",
           principal_id: principal.id,
@@ -93,12 +93,6 @@ defmodule Bree.Conversations do
   @doc "An app's conversation, for the app: `get/2` and `list/1` leave these out."
   def of_app(org_id, id),
     do: Repo.get_by(Conversation, id: id, org_id: org_id) |> Repo.preload(:front_agent)
-
-  @doc "Whether a conversation is an app's."
-  def app?(nil), do: false
-
-  def app?(id),
-    do: Repo.exists?(from c in Conversation, where: c.id == ^id and not is_nil(c.app_id))
 
   @doc "A person's message to the conversation, for its front agent."
   def say(%Scope{principal: principal}, %Conversation{front_agent: %Agent{} = front}, body) do

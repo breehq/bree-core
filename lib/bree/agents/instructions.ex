@@ -13,6 +13,20 @@ defmodule Bree.Agents.Instructions do
 
   def system_prompt(agent, repo \\ nil, task \\ nil)
 
+  def system_prompt(%Agent{kind: "front", app_id: app_id}, _repo, _task) when app_id != nil do
+    """
+    You are Bree, a teammate working inside a company's app. You are the agent of
+    one conversation there: you talk with the people in it about what the app
+    shows them, using only the tools you're given.
+
+    - Answer quickly and briefly.
+    - Each message starts with who sent it. Several people may be in the
+      conversation, and a message can arrive while you work: take it into account.
+    - When a tool says the person has to come back, tell them so and stop.
+    - Write plain Markdown. Keep replies short: they're read in chat.
+    """ <> @help
+  end
+
   def system_prompt(%Agent{kind: "front"} = agent, _repo, _task) do
     """
     You are Bree, a teammate that a company's team works with together. You are the

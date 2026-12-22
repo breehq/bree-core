@@ -1,0 +1,296 @@
+defmodule BreeWeb.AppAgentTest do
+  use BreeWeb.ConnCase, async: false
+
+  @moduletag :capture_log
+
+  import Ecto.Query
+  alias Bree.{Apps, Repo, TestApp, TestMCPServer, Tools}
+  alias Bree.Accounts.Principal
+  alias Bree.Agents.Agent
+  alias Bree.Apps.{Credential, Tokens}
+  alias Bree.MCP.{Server, Servers}
+  alias Bree.Tools.Context
+
+  setup {Mox, :set_mox_global}
+
+  setup do
+    TestApp.quiet_agents()
+    on_exit(&TestApp.stop_agents/0)
+
+    org = TestApp.org!()
+    key = TestApp.key()
+    mcp = mcp!()
+
+    app =
+      TestApp.register!(org.owner, key, %{
+        "mcp_url" => TestMCPServer.mcp_url(mcp),
+        "tools" => ["echo", "add"],
+        "tools_without_asking" => ["echo"],
+        "unattended_tools" => ["whoami"]
+      })
+
+    Map.merge(org, %{key: key, app: app, mcp: mcp})
+  end
+
+  defp mcp!(opts \\ []),
+    do: start_supervised!({TestMCPServer, Keyword.put_new(opts, :notify, self())}, id: make_ref())
+
+  defp person!(c, sub, overrides \\ %{}) do
+    credential = %{
+      "access_token" => "credential-of-#{sub}",
+      "expires_at" => System.system_time(:second) + 600
+    }
+
+    overrides =
+      Map.merge(%{"sub" => sub, "name" => sub, "credential" => credential}, overrides)
+
+    {:ok, %{access_token: token}} = TestApp.exchange(c.app, c.org, c.key, overrides)
+    {:ok, auth} = Tokens.authenticate(token)
+
+    Repo.with_org(c.org.id, fn ->
+      agent =
+        Repo.get_by!(Agent, conversation_id: auth.token.conversation_id, kind: "front")
+
+      %{token: token, ctx: %Context{agent: agent, org: c.org, principal: auth.principal}}
+    end)
+  end
+
+  defp itself!(c),
+    do:
+      person!(c, "app", %{
+        "sub" => :none,
+        "credential" => %{
+          "access_token" => "credential-of-app",
+          "expires_at" => System.system_time(:second) + 600
+        }
+      })
+
+  defp in_org(c, fun), do: Repo.with_org(c.org.id, fun)
+
+  defp names(c, ctx),
+    do: in_org(c, fn -> ctx |> Tools.list() |> Enum.map(&Tools.spec(&1).name) end)
+
+  defp call(c, ctx, name, args), do: in_org(c, fn -> Tools.call(ctx, name, args) end)
+  defp tool(c, name), do: c.app.name <> "__" <> name
+
+  defp flush do
+    receive do
+      {:test_mcp, _, _, _} -> flush()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp say(token, body) do
+    build_conn()
+    |> put_req_header("authorization", "Bearer " <> token)
+    |> post("/api/v0/app/conversation/messages", %{"body" => body})
+    |> json_response(202)
+  end
+
+  defp taken_in(%{"message" => %{"id" => id}}, c) do
+    in_org(c, fn ->
+      Repo.update_all(from(m in Bree.Conversations.Message, where: m.id == ^id),
+        set: [status: "sent", sent_at: DateTime.utc_now()]
+      )
+    end)
+  end
+
+  describe "what an app's agent is offered" do
+    test "bree_help, whoami and the listed tools, and nothing else", c do
+      {:ok, _} =
+        in_org(c, fn ->
+          Servers.register(
+            c.owner,
+            %{"name" => "ext", "url" => TestMCPServer.mcp_url(c.mcp), "kinds" => ["front"]},
+            "http://bree.test/cb"
+          )
+        end)
+
+      %{ctx: ctx} = person!(c, "grace")
+
+      assert Enum.sort(names(c, ctx)) ==
+               Enum.sort(["bree_help", "whoami", tool(c, "echo"), tool(c, "add")])
+
+      for name <- ["list_repositories", "tool_policy", "ext__echo", tool(c, "whoami")] do
+        assert {:error, :unknown_tool} = call(c, ctx, name, %{})
+      end
+
+      assert {:ok, %{"entries" => entries}} =
+               call(c, ctx, "bree_help", %{"question" => "repositories"})
+
+      assert Enum.sort(Enum.map(entries, & &1["name"])) == Enum.sort(names(c, ctx))
+
+      instructions = in_org(c, fn -> BreeWeb.MCP.instructions(ctx) end)
+      assert instructions =~ tool(c, "echo")
+
+      for absent <- ["ext", "repositories", "Slack"] do
+        refute instructions =~ ~r/\b#{absent}\b/
+      end
+
+      prompt = Bree.Agents.Instructions.system_prompt(ctx.agent)
+      refute prompt =~ "list_repositories"
+    end
+
+    test "the app as itself gets only the unattended tools", c do
+      %{ctx: ctx} = itself!(c)
+      assert Enum.sort(names(c, ctx)) == Enum.sort(["bree_help", "whoami", tool(c, "whoami")])
+      assert {:error, :unknown_tool} = call(c, ctx, tool(c, "echo"), %{"text" => "x"})
+    end
+
+    test "no other agent gets an app's tools", c do
+      %{ctx: ctx} = person!(c, "grace")
+
+      in_org(c, fn ->
+        {:ok, conversation} = Bree.Conversations.create(c.owner)
+        other = %{ctx | agent: conversation.front_agent, principal: c.owner.principal}
+
+        refute Enum.any?(Tools.offered(other), &(Tools.spec(&1).name =~ c.app.name))
+
+        assert {:error, :unknown_tool} =
+                 Tools.call(other, tool(c, "echo"), %{"text" => "x"})
+      end)
+    end
+  end
+
+  describe "calling" do
+    test "each person's call carries their own credential", c do
+      a = person!(c, "grace")
+      b = person!(c, "alan")
+
+      for {who, person} <- [{"grace", a}, {"alan", b}, {"grace", a}] do
+        flush()
+        assert {:ok, _} = call(c, person.ctx, tool(c, "echo"), %{"text" => "x"})
+        bearer = "Bearer credential-of-#{who}"
+        assert_received {:test_mcp, "tools/call", _, %{"authorization" => ^bearer}}
+      end
+    end
+
+    test "an expired or missing credential is refused, with no other in its place", c do
+      a = person!(c, "grace")
+      _other = person!(c, "alan")
+      _app = itself!(c)
+      names(c, a.ctx)
+
+      in_org(c, fn ->
+        Repo.update_all(
+          from(k in Credential, where: k.principal_id == ^a.ctx.principal.id),
+          set: [expires_at: DateTime.add(DateTime.utc_now(), -1)]
+        )
+      end)
+
+      flush()
+
+      assert {:error, message} = call(c, a.ctx, tool(c, "echo"), %{"text" => "x"})
+      assert message =~ "come back"
+      refute_received {:test_mcp, "tools/call", _, _}
+
+      nobody = %{a.ctx | principal: nil}
+      assert {:error, _} = call(c, nobody, tool(c, "echo"), %{"text" => "x"})
+
+      stranger = in_org(c, fn -> Repo.get!(Principal, c.owner.principal.id) end)
+
+      assert {:error, _} =
+               call(c, %{a.ctx | principal: stranger}, tool(c, "echo"), %{"text" => "x"})
+
+      refute_received {:test_mcp, "tools/call", _, _}
+    end
+
+    test "a 401 is not retried", c do
+      a = person!(c, "grace")
+      names(c, a.ctx)
+      TestMCPServer.put(c.mcp, :auth, {:bearer, "something-else"})
+      flush()
+
+      assert {:error, message} = call(c, a.ctx, tool(c, "echo"), %{"text" => "x"})
+      assert message =~ "come back"
+      assert_received {:test_mcp, "tools/call", _, _}
+      refute_received {:test_mcp, "tools/call", _, _}
+    end
+
+    test "the credential goes only to the registration's URL, following no redirect", c do
+      a = person!(c, "grace")
+      names(c, a.ctx)
+      elsewhere = mcp!()
+
+      in_org(c, fn ->
+        Repo.update_all(from(s in Server, where: s.name == ^c.app.name),
+          set: [url: TestMCPServer.mcp_url(elsewhere)]
+        )
+      end)
+
+      flush()
+      assert {:ok, _} = call(c, a.ctx, tool(c, "echo"), %{"text" => "x"})
+      assert_received {:test_mcp, "tools/call", _, headers}
+      assert headers["host"] == URI.parse(TestMCPServer.url(c.mcp)).authority
+
+      target = TestMCPServer.mcp_url(elsewhere)
+
+      redirect =
+        start_supervised!(
+          {Bandit,
+           plug:
+             {Bree.TestApp.Plug,
+              fn conn, _ ->
+                conn
+                |> Plug.Conn.put_resp_header("location", target)
+                |> Plug.Conn.send_resp(307, "")
+              end},
+           ip: {127, 0, 0, 1},
+           port: 0,
+           startup_log: false}
+        )
+
+      {:ok, {_, port}} = ThousandIsland.listener_info(redirect)
+
+      {:ok, _} =
+        Apps.update(c.owner, c.app.name, %{"mcp_url" => "http://127.0.0.1:#{port}/mcp"})
+
+      b = person!(c, "grace")
+      flush()
+
+      in_org(c, fn -> Tools.call(b.ctx, tool(c, "echo"), %{"text" => "x"}) end)
+      refute_received {:test_mcp, _, _, _}
+    end
+
+    test "a private tool list is one person's", c do
+      TestMCPServer.put(c.mcp, :cache_scope, "private")
+      a = person!(c, "grace")
+      b = person!(c, "alan")
+      flush()
+
+      names(c, a.ctx)
+
+      assert_received {:test_mcp, "tools/list", _,
+                       %{"authorization" => "Bearer credential-of-grace"}}
+
+      names(c, b.ctx)
+
+      assert_received {:test_mcp, "tools/list", _,
+                       %{"authorization" => "Bearer credential-of-alan"}}
+
+      names(c, a.ctx)
+      refute_received {:test_mcp, "tools/list", _, _}
+    end
+
+    test "the app's credential isn't used once a person sends, until the app does again", c do
+      app = itself!(c)
+      say(app.token, "review this") |> taken_in(c)
+      assert {:ok, _} = call(c, app.ctx, tool(c, "whoami"), %{})
+
+      person = person!(c, "grace")
+      say(person.token, "what did you find?") |> taken_in(c)
+
+      assert in_org(c, fn -> Bree.Agents.acting_principal(app.ctx.agent.id) end).id ==
+               person.ctx.principal.id
+
+      flush()
+      assert {:error, message} = call(c, app.ctx, tool(c, "whoami"), %{})
+      assert message =~ "come back"
+      refute_received {:test_mcp, "tools/call", _, _}
+
+      say(app.token, "look again")
+      assert {:ok, _} = call(c, app.ctx, tool(c, "whoami"), %{})
+    end
+  end
+end

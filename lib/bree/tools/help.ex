@@ -55,6 +55,22 @@ defmodule Bree.Tools.Help do
   def agents, do: [:front, :task, :run]
 
   @impl true
+  def call(%{agent: %{app_id: app_id}} = ctx, _args) when app_id != nil do
+    entries =
+      for tool <- Bree.Tools.list(ctx) do
+        spec = Bree.Tools.spec(tool)
+        %{"name" => spec.name, "description" => spec.description}
+      end
+
+    {:ok,
+     %{
+       "entries" => entries,
+       "note" =>
+         "These are all the tools you have in this app's conversation. " <>
+           "Anything else isn't possible here: say so plainly."
+     }}
+  end
+
   def call(ctx, %{"question" => question}) do
     entries = Catalog.entries_for(ctx.org)
     found = Catalog.search(question, entries)
