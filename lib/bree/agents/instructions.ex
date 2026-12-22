@@ -5,6 +5,7 @@ defmodule Bree.Agents.Instructions do
   """
 
   alias Bree.Agents.Agent
+  alias Bree.Profiles
 
   @app_conversation """
   You work inside a company's app. You talk with the people there about what
@@ -21,6 +22,19 @@ defmodule Bree.Agents.Instructions do
   """
 
   def system_prompt(agent, repo \\ nil, task \\ nil)
+
+  def system_prompt(%Agent{kind: "front", profile_version_id: id} = agent, _repo, _task)
+      when id != nil do
+    version = Profiles.of(agent)
+    addition = Profiles.addition(agent.org_id, version.profile_id)
+
+    core =
+      if agent.app_id,
+        do: @app_conversation,
+        else: credentials(agent, nil) <> offered_network(agent, version)
+
+    standing(version.display_name) <> role(version, addition) <> core
+  end
 
   def system_prompt(%Agent{kind: "front", app_id: app_id}, _repo, _task) when app_id != nil,
     do: standing("Bree") <> @app_conversation
@@ -163,6 +177,17 @@ defmodule Bree.Agents.Instructions do
       doesn't resolve is closed, not down: `network_policy` lists what's open
       and why.#{ask}
     """
+  end
+
+  defp offered_network(agent, version) do
+    if Profiles.names?(version, "network_policy") do
+      network_text(
+        Profiles.names?(version, "request_network_access") and
+          Bree.Network.Requests.enabled_for?(agent.org_id, agent.kind, nil)
+      )
+    else
+      ""
+    end
   end
 
   defp standing(display_name) do

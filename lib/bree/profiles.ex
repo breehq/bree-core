@@ -10,10 +10,11 @@ defmodule Bree.Profiles do
   require Logger
 
   alias Bree.{Apps, Audit, Repo, Scope}
-  alias Bree.Agents.Instructions
+  alias Bree.Agents.{Agent, Instructions}
   alias Bree.Apps.App
   alias Bree.Profiles.{Addition, Profile, Settings, SlackChannel, Version}
   alias Bree.Tools.Policy
+  alias Bree.Tools.Policy.Rule
 
   @builtin "bree"
   @reserved [@builtin, "default"]
@@ -24,6 +25,39 @@ defmodule Bree.Profiles do
   @max_body 20_000
   @model ~r/^[A-Za-z0-9._:\/-]{1,100}$/
   @channel ~r/^[CDG][A-Z0-9]{1,30}$/
+
+  @doc "The version an agent runs on, or nil for the built-in `bree`."
+  def of(%Agent{profile_version_id: nil}), do: nil
+
+  def of(%Agent{org_id: org_id, profile_version_id: id}),
+    do: Repo.with_org(org_id, fn -> Repo.get!(Version, id) end)
+
+  @doc "Whether an agent on this version hands work to tasks, as `bree` does."
+  def delegates?(nil), do: true
+  def delegates?(%Version{delegates: delegates}), do: delegates
+
+  @doc "A version's procedures, as catalog entries."
+  def procedure_entries(nil), do: []
+
+  def procedure_entries(%Version{procedures: procedures}) do
+    for %{"name" => name, "when" => use_when, "body" => body} <- procedures do
+      %Bree.Catalog.Entry{
+        id: name,
+        type: :procedure,
+        section: :procedures,
+        title: String.replace(name, "-", " "),
+        what: use_when,
+        steps: body,
+        agents: [:front],
+        keywords: String.split(name, ["-", "_", "."], trim: true)
+      }
+    end
+  end
+
+  @doc "Whether a version's tools, if it narrows them, include `name`."
+  def names?(nil, _name), do: true
+  def names?(%{tools: nil}, _name), do: true
+  def names?(%{tools: patterns}, name), do: Enum.any?(patterns, &Rule.names?(&1, name))
 
   @doc "The organization's profiles and those of the apps it can see, by name."
   def list(%Scope{org: org} = scope) do

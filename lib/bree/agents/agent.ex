@@ -11,6 +11,7 @@ defmodule Bree.Agents.Agent do
     field :org_id, :binary_id
     field :conversation_id, :binary_id
     field :app_id, :binary_id
+    field :profile_version_id, :binary_id
     field :kind, :string
     field :harness, :string
     field :model, :string
