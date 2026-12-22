@@ -8,7 +8,8 @@ defmodule Bree.Agents.Lookup do
 
   @doc """
   Returns `{agent, org}` for the live agent behind `atespace/sandbox_name`, or
-  nil. An agent is also behind the sandbox it is moving into.
+  nil. An agent is also behind the sandbox it is moving into, and there it is
+  on the profile version that sandbox is being made for.
   """
   @spec by_sandbox(String.t(), String.t()) :: {Agent.t(), Organization.t()} | nil
   def by_sandbox(atespace, sandbox_name) when is_binary(atespace) and is_binary(sandbox_name) do
@@ -23,5 +24,12 @@ defmodule Bree.Agents.Lookup do
           select: {a, o}
       )
     end)
+    |> as_in(sandbox_name)
   end
+
+  defp as_in({%Agent{next_sandbox: name, next_profile_version_id: id} = agent, org}, name)
+       when is_binary(id),
+       do: {%{agent | profile_version_id: id}, org}
+
+  defp as_in(found, _sandbox_name), do: found
 end

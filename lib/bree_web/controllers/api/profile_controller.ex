@@ -43,15 +43,21 @@ defmodule BreeWeb.Api.ProfileController do
     end
   end
 
-  def activate(conn, %{"move_open" => move}) when move not in [false, "false", nil],
-    do: error(conn, {:error, {:invalid, "moving open conversations isn't possible yet"}})
-
   def activate(conn, %{"name" => name, "number" => number} = params) do
-    case Profiles.activate(conn.assigns.scope, name, params["app"], number) do
-      {:ok, version} -> json(conn, %{version: Profiles.version_view(version)})
+    with {:ok, move_open} <- flag(params["move_open"]),
+         {:ok, version} <-
+           Profiles.activate(conn.assigns.scope, name, params["app"], number,
+             move_open: move_open
+           ) do
+      json(conn, %{version: Profiles.version_view(version)})
+    else
       error -> error(conn, error)
     end
   end
+
+  defp flag(value) when value in [nil, false, "false"], do: {:ok, false}
+  defp flag(value) when value in [true, "true"], do: {:ok, true}
+  defp flag(_), do: {:error, {:invalid, "move_open is true or false"}}
 
   def put_addition(conn, %{"name" => name} = params) do
     case Profiles.put_addition(conn.assigns.scope, name, params["app"], params["text"]) do

@@ -14,7 +14,8 @@ defmodule Bree.ProfileMovesTest do
     start_supervised!(FakeRunner)
     FakeRunner.features(["system_prompt_mode"])
     previous = Application.get_env(:bree, Bree.Runner)
-    Application.put_env(:bree, Bree.Runner, impl: FakeRunner)
+    Application.put_env(:bree, Bree.Runner, impl: Bree.RunnerMock)
+    Mox.stub_with(Bree.RunnerMock, FakeRunner)
 
     on_exit(fn ->
       TestApp.stop_agents()
@@ -91,6 +92,7 @@ defmodule Bree.ProfileMovesTest do
   defp answered!(conversation, message) do
     wait_until(fn ->
       agent = front(conversation)
+      if Bree.Agents.Server.whereis(agent.id) == nil, do: Bree.Agents.Sweeper.sweep()
 
       match?(%{status: "inserted"}, Agents.get_message(agent.id, message.id)) and
         not Agents.busy?(agent.id)
@@ -119,5 +121,295 @@ defmodule Bree.ProfileMovesTest do
 
     assert %{"runs" => [%{"profile" => "bree", "version" => nil}]} =
              api(c, :get, "/conversations/#{plain.id}") |> json_response(200)
+  end
+
+  defp kill(server) do
+    ref = Process.monitor(server)
+    Process.exit(server, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^server, :killed}
+  end
+
+  defp moving(c) do
+    publish!(c)
+    activate!(c, 1)
+    conversation = start!(c)
+    agent = answered!(conversation, say!(c, conversation, "hello"))
+    v2 = publish!(c, %{"instructions" => "Second."})
+    {:ok, _} = Profiles.activate(c.owner, "support", nil, 2, move_open: true)
+    {conversation, agent, v2}
+  end
+
+  defp moved!(c, conversation, message, old, v2) do
+    agent = answered!(conversation, message)
+    assert agent.id == old.id
+    assert agent.profile_version_id == v2.id
+    assert agent.sandbox_name != old.sandbox_name
+
+    wait_until(fn ->
+      agent = front(conversation)
+      agent.previous_sandbox == nil and agent.next_sandbox == nil
+    end)
+
+    assert FakeRunner.sessions()[agent.sandbox_name].system_prompt =~ "Second."
+    assert [_] = FakeRunner.prompts(target(c, old))
+    {agent, FakeRunner.prompts(target(c, agent))}
+  end
+
+  defp block(test, tag) do
+    send(test, {tag, self()})
+
+    receive do
+      :go -> :ok
+    end
+  end
+
+  test "a conversation keeps its version until it's moved", c do
+    publish!(c)
+    activate!(c, 1)
+    conversation = start!(c)
+    agent = answered!(conversation, say!(c, conversation, "hello"))
+    publish!(c, %{"instructions" => "Second."})
+    activate!(c, 2)
+
+    later = answered!(conversation, say!(c, conversation, "again"))
+    assert later.sandbox_name == agent.sandbox_name
+    assert later.profile_version_id == agent.profile_version_id
+  end
+
+  test "a move gives the conversation a new session with what was said, once", c do
+    test = self()
+
+    Mox.stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+      send(test, {:deleted, name})
+      {:ok, %{}}
+    end)
+
+    {conversation, old, v2} = moving(c)
+    message = say!(c, conversation, "again")
+    {agent, [first]} = moved!(c, conversation, message, old, v2)
+
+    assert first =~ "so don't act on it again"
+    assert first =~ "> From #{c.owner.principal.name}:\n> \n> hello"
+    assert first =~ "> You answered:\n> \n> echo: "
+    assert String.ends_with?(first, "From #{c.owner.principal.name}:\n\nagain")
+    old_name = old.sandbox_name
+    assert_receive {:deleted, ^old_name}
+
+    answered!(conversation, say!(c, conversation, "third"))
+    assert [_, third] = FakeRunner.prompts(target(c, agent))
+    refute third =~ "so don't act on it again"
+
+    assert Repo.all(from m in Bree.Conversations.Message, select: m.conversation_id)
+           |> Enum.uniq() ==
+             [conversation.id]
+
+    assert [%{data: %{"from" => 1, "to" => 2}, outcome: "ok"}] =
+             Repo.all(from e in Event, where: e.action == "agent.profile_moved")
+
+    assert [2, 2, 1] =
+             Repo.all(from r in Run, order_by: [desc: r.started_at])
+             |> then(&(Profiles.labels(Enum.map(&1, fn r -> r.profile_version_id end)) && &1))
+             |> Enum.map(fn r ->
+               Profiles.labels([r.profile_version_id])[r.profile_version_id].version
+             end)
+  end
+
+  test "a move waits for the run under way to end", c do
+    publish!(c)
+    activate!(c, 1)
+    conversation = start!(c)
+    say!(c, conversation, "hold")
+    agent = wait_until(fn -> Agents.open_run(front(conversation).id) && front(conversation) end)
+    v2 = publish!(c, %{"instructions" => "Second."})
+    {:ok, _} = Profiles.activate(c.owner, "support", nil, 2, move_open: true)
+    message = say!(c, conversation, "again")
+    server = Bree.Agents.Server.whereis(agent.id)
+    wait_until(fn -> :sys.get_state(server).held end)
+
+    assert Agents.get_message(agent.id, message.id).status == "queued"
+    assert [_] = FakeRunner.prompts(target(c, agent))
+
+    Bree.Runner.put_epoch(FakeRunner.epoch(target(c, agent)))
+
+    {:ok, _} =
+      Bree.Runner.send_acp(target(c, agent), %{
+        id: "release",
+        method: "session/prompt",
+        params: %{prompt: [%{type: "text", text: "release"}]}
+      })
+
+    wait_until(fn -> Agents.get_message(agent.id, message.id).status == "inserted" end)
+    moved = front(conversation)
+    assert moved.sandbox_name != agent.sandbox_name
+    assert moved.profile_version_id == v2.id
+    assert [_] = FakeRunner.prompts(target(c, moved))
+  end
+
+  for {crash, tag} <- [
+        {"while the new sandbox is made", :create_actor},
+        {"while the new session is configured", :put_session}
+      ] do
+    test "a move interrupted #{crash} leaves the old session, then is made", c do
+      test = self()
+      {conversation, old, v2} = moving(c)
+
+      case unquote(tag) do
+        :create_actor ->
+          Mox.stub(Bree.SubstrateMock, :create_actor, fn _, name, _ ->
+            block(test, :blocked)
+            {:ok, %{name: name}}
+          end)
+
+        :put_session ->
+          Mox.stub(Bree.RunnerMock, :put_session, fn t, body ->
+            block(test, :blocked)
+            FakeRunner.put_session(t, body)
+          end)
+      end
+
+      first = say!(c, conversation, "one")
+      second = say!(c, conversation, "two")
+      assert_receive {:blocked, _}, 2_000
+
+      agent = front(conversation)
+      assert agent.sandbox_name == old.sandbox_name
+      assert agent.acp_session_id == old.acp_session_id
+      assert agent.profile_version_id == old.profile_version_id
+      assert agent.next_profile_version_id == v2.id
+      assert Agents.get_message(agent.id, first.id).status == "queued"
+
+      assert {%{profile_version_id: making}, _} =
+               Bree.Agents.Lookup.by_sandbox(c.org.atespace, agent.next_sandbox)
+
+      assert making == v2.id
+
+      Mox.stub(Bree.SubstrateMock, :create_actor, fn _, name, _ -> {:ok, %{name: name}} end)
+      Mox.stub(Bree.RunnerMock, :put_session, &FakeRunner.put_session/2)
+
+      Mox.stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+        send(test, {:deleted, name})
+        {:ok, %{}}
+      end)
+
+      kill(Bree.Agents.Server.whereis(agent.id))
+      answered!(conversation, second)
+      {moved, [one, two]} = moved!(c, conversation, first, old, v2)
+      assert moved.sandbox_name != agent.next_sandbox
+      assert_received {:deleted, abandoned} when abandoned == agent.next_sandbox
+      assert one =~ "so don't act on it again" and String.ends_with?(one, "\n\none")
+      assert String.ends_with?(two, "\n\ntwo") and not (two =~ "so don't act on it again")
+    end
+  end
+
+  test "a move interrupted before the old sandbox is deleted leaves only the new session", c do
+    test = self()
+    {conversation, old, v2} = moving(c)
+    old_name = old.sandbox_name
+
+    Mox.stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+      if name == old_name, do: block(test, :blocked)
+      {:ok, %{}}
+    end)
+
+    message = say!(c, conversation, "again")
+    assert_receive {:blocked, server}, 2_000
+
+    agent = front(conversation)
+    assert agent.sandbox_name != old_name
+    assert agent.previous_sandbox == old_name
+    assert agent.profile_version_id == v2.id
+    assert Bree.Agents.Lookup.by_sandbox(c.org.atespace, old_name) == nil
+    assert Agents.get_message(agent.id, message.id).status == "queued"
+
+    Mox.stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+      send(test, {:deleted, name})
+      {:ok, %{}}
+    end)
+
+    kill(server)
+    {_, [only]} = moved!(c, conversation, message, old, v2)
+    assert only =~ "so don't act on it again"
+    assert_received {:deleted, ^old_name}
+  end
+
+  test "a move interrupted as the first message is sent repeats the same message", c do
+    test = self()
+    {conversation, old, v2} = moving(c)
+
+    Mox.stub(Bree.RunnerMock, :send_acp, fn t, request ->
+      result = FakeRunner.send_acp(t, request)
+      if request[:method] == "session/prompt", do: block(test, :blocked)
+      result
+    end)
+
+    message = say!(c, conversation, "again")
+    assert_receive {:blocked, server}, 2_000
+
+    agent = front(conversation)
+    assert agent.owes_background
+    assert Agents.get_message(agent.id, message.id).status == "queued"
+
+    Mox.stub(Bree.RunnerMock, :send_acp, &FakeRunner.send_acp/2)
+    kill(server)
+
+    {moved, [sent, resent]} = moved!(c, conversation, message, old, v2)
+    assert sent == resent
+    refute moved.owes_background
+
+    assert [key, key] =
+             for(
+               %{"message" => %{"params" => %{"idempotencyKey" => key}}} <-
+                 FakeRunner.log(target(c, moved)),
+               do: key
+             )
+  end
+
+  test "a move that can't be made leaves the old session to answer", c do
+    test = self()
+    {conversation, old, _v2} = moving(c)
+    FakeRunner.features([])
+
+    Mox.stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+      send(test, {:deleted, name})
+      {:ok, %{}}
+    end)
+
+    agent = answered!(conversation, say!(c, conversation, "again"))
+    assert agent.sandbox_name == old.sandbox_name
+    assert agent.profile_version_id == old.profile_version_id
+    assert agent.pending_move == nil and agent.next_sandbox == nil
+    assert [_, _] = FakeRunner.prompts(target(c, agent))
+    assert_received {:deleted, abandoned} when abandoned != agent.sandbox_name
+
+    assert [%{outcome: "error"}] =
+             Repo.all(from e in Event, where: e.action == "agent.profile_moved")
+  end
+
+  test "a failed first run in the new session never goes back to the old one", c do
+    {conversation, old, v2} = moving(c)
+    old_name = old.sandbox_name
+
+    Mox.stub(Bree.SubstrateMock, :delete_actor, fn _, name ->
+      if name == old_name,
+        do: {:error, %Bree.Substrate.Error{status: 14, code: :unavailable, message: "down"}},
+        else: {:ok, %{}}
+    end)
+
+    FakeRunner.fail_runs(1)
+    message = say!(c, conversation, "again")
+
+    agent =
+      wait_until(fn ->
+        agent = front(conversation)
+        run = Agents.latest_run(agent.id)
+
+        (run.status == "failed" and Agents.get_message(agent.id, message.id).status == "inserted") &&
+          agent
+      end)
+
+    assert agent.profile_version_id == v2.id
+    assert agent.sandbox_name != old_name
+    later = answered!(conversation, say!(c, conversation, "more"))
+    assert later.sandbox_name == agent.sandbox_name
   end
 end

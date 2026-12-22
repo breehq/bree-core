@@ -76,8 +76,7 @@ defmodule BreeWeb.ProfilesApiTest do
     publish(c, "support", profile(%{"instructions" => "Other."})) |> json_response(201)
 
     for n <- [1, 2],
-        do:
-          api(c, :post, "/profiles/support/versions/#{n}/activate", %{}) |> json_response(200)
+        do: api(c, :post, "/profiles/support/versions/#{n}/activate", %{}) |> json_response(200)
 
     assert first.() == before
   end

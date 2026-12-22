@@ -26,6 +26,8 @@ defmodule Bree.Agents.Agent do
     field :previous_sandbox, :string
     field :next_sandbox, :string
     field :pending_move, :map
+    field :next_profile_version_id, :binary_id
+    field :owes_background, :boolean, default: false
     # When Substrate said it's taking the sandbox's worker away; nil once it's suspended.
     field :evicted_at, :utc_datetime_usec
     timestamps()

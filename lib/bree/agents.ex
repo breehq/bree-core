@@ -259,6 +259,40 @@ defmodule Bree.Agents do
     )
   end
 
+  @doc """
+  What was said in a front agent's conversation, oldest first: the messages it
+  took in, as it was given them, and what it answered. No tool calls or output.
+  Each is `{when, speaker, text}`.
+  """
+  def history(%Agent{id: id}) do
+    said =
+      for {m, name} <- taken_in(id, 200),
+          do: {m.sent_at, {:person, name, m.source}, m.body}
+
+    runs = Enum.reject(recent_runs(id, 100), &(&1.status == "running"))
+    withdrawn = Bree.Profiles.withdrawn_runs(Enum.map(runs, & &1.id))
+
+    replied =
+      for run <- runs, text = run_text(run.id), text != "" do
+        who = if MapSet.member?(withdrawn, run.id), do: :withdrawn, else: :agent
+        {run.ended_at, who, text}
+      end
+
+    Enum.sort_by(said ++ replied, &elem(&1, 0), DateTime)
+  end
+
+  defp taken_in(agent_id, limit) do
+    Repo.all(
+      from m in Message,
+        join: p in Principal,
+        on: p.id == m.principal_id,
+        where: m.agent_id == ^agent_id and m.status == "inserted",
+        order_by: [desc: m.sent_at, desc: m.id],
+        limit: ^limit,
+        select: {m, p.name}
+    )
+  end
+
   @doc "Messages the agent hasn't taken in yet."
   def pending_count(agent_id),
     do:

@@ -16,6 +16,12 @@ defmodule Bree.Agents.Server do
   be done again from the start: a server that stops in the middle of one, or
   its successor, picks it up from what the database says.
 
+  A front agent whose conversation moves to another version of its profile
+  (ADR 0040) gets a new session in a new sandbox, between runs, before its
+  next message is sent. The new one is made while the agent still points at
+  the old one, and one write swaps them, so there is always exactly one. The
+  first message to the new session carries the conversation so far.
+
   When Substrate takes a sandbox's worker away, the sandbox has to be
   suspended, with its snapshot stored, or its work since the last one is
   lost. An agent with nothing in flight is suspended at once. One at work is
@@ -27,7 +33,7 @@ defmodule Bree.Agents.Server do
   use GenServer, restart: :transient
   require Logger
 
-  alias Bree.{Agents, Audit, Claims, Handoff, Policy, Repo, Runner, Substrate}
+  alias Bree.{Agents, Audit, Claims, Handoff, Policy, Profiles, Repo, Runner, Substrate}
   alias Bree.Accounts.{Organization, Principal}
   alias Bree.Agents.{Instructions, Provisioner, SetupError}
 
@@ -200,7 +206,9 @@ defmodule Bree.Agents.Server do
       resuming: nil,
       crash_checked: nil,
       step: nil,
-      standby: nil
+      standby: nil,
+      held: false,
+      move_after: nil
     }
   end
 
@@ -237,9 +245,10 @@ defmodule Bree.Agents.Server do
   # What a server before this one was in the middle of.
   defp resume(%{agent: %{status: "pending"}} = state), do: provision(state)
 
-  defp resume(%{agent: %{status: "ready", pending_move: move}, run: nil} = state)
-       when is_map(move),
-       do: move(state, move)
+  defp resume(
+         %{agent: %{status: "ready", pending_move: %{"build_id" => _} = move}, run: nil} = s
+       ),
+       do: move(s, move)
 
   defp resume(state), do: state
 
@@ -499,6 +508,10 @@ defmodule Bree.Agents.Server do
   end
 
   defp stepped(state, :move, {move, result}), do: moved(state, move, result)
+
+  defp stepped(state, :move_session, {version, result}),
+    do: moved_session(state, version, result)
+
   defp stepped(state, :recover, result), do: recovered(state, result)
 
   # Task agents start from their task's build; front agents, and tasks in the generic environment, from the organization's runtime.
@@ -636,8 +649,28 @@ defmodule Bree.Agents.Server do
 
   ## Messages
 
+  defp deliver(%{agent: %{status: "deleted"}} = state), do: send_queued(state)
+
+  defp deliver(%{step: %{name: :move_session}} = state), do: state
+
+  defp deliver(%{agent: %{kind: "front", profile_version_id: id}, standby: nil} = state)
+       when is_binary(id) do
+    if Agents.queued_messages(state.agent.id) == [] do
+      send_queued(state)
+    else
+      state = %{state | agent: Repo.get!(Agents.Agent, state.agent.id)}
+
+      case Profiles.moves_to(state.agent) do
+        nil -> send_queued(state)
+        version -> change_version(state, version)
+      end
+    end
+  end
+
+  defp deliver(state), do: send_queued(state)
+
   # A deleted sandbox takes no more messages (ADR 0032).
-  defp deliver(%{agent: %{status: "deleted"} = agent} = state) do
+  defp send_queued(%{agent: %{status: "deleted"} = agent} = state) do
     for message <- Agents.queued_messages(agent.id) do
       message
       |> Agents.update_message!(status: "failed", error: "the agent's sandbox was deleted")
@@ -648,7 +681,7 @@ defmodule Bree.Agents.Server do
   end
 
   # A new message retries setting up a failed sandbox, at most once per interval.
-  defp deliver(%{agent: %{status: "failed"} = agent} = state) do
+  defp send_queued(%{agent: %{status: "failed"} = agent} = state) do
     queued = Agents.queued_messages(agent.id)
 
     if queued != [] and retry_provision?(state) do
@@ -659,9 +692,9 @@ defmodule Bree.Agents.Server do
   end
 
   # Nothing is sent while the agent moves: its messages go to where it ends up.
-  defp deliver(%{step: %{name: :move}} = state), do: state
+  defp send_queued(%{step: %{name: :move}} = state), do: state
 
-  defp deliver(%{agent: %{status: "ready"}} = state) do
+  defp send_queued(%{agent: %{status: "ready"}} = state) do
     state = cancel_idle(state)
 
     Enum.reduce_while(Agents.queued_messages(state.agent.id), state, fn message, state ->
@@ -673,7 +706,7 @@ defmodule Bree.Agents.Server do
     |> settle()
   end
 
-  defp deliver(state), do: state
+  defp send_queued(state), do: state
 
   defp fail_queued(%{agent: agent} = state, queued) do
     for message <- queued do
@@ -695,20 +728,22 @@ defmodule Bree.Agents.Server do
   defp send_message(message, state) do
     principal = Repo.get!(Principal, message.principal_id)
 
+    [block] = Instructions.frame(message.body, principal.name, message.source, message.context)
+
     prompt = %{
       jsonrpc: "2.0",
       id: message.id,
       method: "session/prompt",
       params: %{
         sessionId: state.agent.acp_session_id,
-        prompt: Instructions.frame(message.body, principal.name, message.source, message.context),
+        prompt: [%{block | text: background(state.agent) <> block.text}],
         idempotencyKey: message.id
       }
     }
 
     with {:ok, _} <- put_git(state, principal),
          {:ok, _} <- Runner.send_acp(target(state), prompt) do
-      Agents.update_message!(message, status: "sent", sent_at: now())
+      state = sent(state, message)
       waited(state, "woke")
       {:ok, %{state | unreachable_since: nil, wait_reason: nil, resuming: nil}}
     else
@@ -741,6 +776,26 @@ defmodule Bree.Agents.Server do
         failed(message, e.message, state)
         {:ok, state}
     end
+  end
+
+  defp background(%{owes_background: true} = agent),
+    do: Instructions.background(Agents.history(agent))
+
+  defp background(_agent), do: ""
+
+  defp sent(%{agent: agent} = state, message) do
+    {:ok, agent} =
+      Repo.transact(fn ->
+        Agents.update_message!(message, status: "sent", sent_at: now())
+
+        {:ok,
+         if(agent.owes_background,
+           do: Agents.update_agent!(agent, owes_background: false),
+           else: agent
+         )}
+      end)
+
+    %{state | agent: agent}
   end
 
   # A wait for a worker with room means the pool is too small for the load.
@@ -815,10 +870,13 @@ defmodule Bree.Agents.Server do
 
     case handled do
       :handled_before -> state
-      {state, nil} -> settle(state)
-      {state, ended} -> state |> after_run(ended) |> settle()
+      {state, nil} -> turn_over(state)
+      {state, ended} -> state |> after_run(ended) |> turn_over()
     end
   end
+
+  defp turn_over(%{held: true} = state), do: deliver(%{state | held: false})
+  defp turn_over(state), do: settle(state)
 
   # What the core answers to a request from the harness, decided before the entry is stored.
   defp reply(state, %{
@@ -997,13 +1055,15 @@ defmodule Bree.Agents.Server do
     state = settle_previous(state, run)
 
     case state.agent.pending_move do
-      move when is_map(move) and state.step == nil -> move(state, move)
+      %{"build_id" => _} = move when state.step == nil -> move(state, move)
       _ -> state
     end
   end
 
   # The old sandbox is kept until the first run in the new one ends: if it failed, the agent goes back.
   defp settle_previous(%{agent: %{previous_sandbox: nil}} = state, _run), do: state
+
+  defp settle_previous(%{agent: %{kind: "front"}} = state, _run), do: drop_previous(state)
 
   defp settle_previous(%{agent: agent, org: org} = state, %{status: "failed"} = run) do
     old = {org.atespace, agent.previous_sandbox}
@@ -1028,6 +1088,182 @@ defmodule Bree.Agents.Server do
     Claims.check_now!()
     Substrate.delete_actor(org.atespace, agent.previous_sandbox)
     %{state | agent: Agents.update_agent!(agent, previous_sandbox: nil)}
+  end
+
+  defp change_version(%{step: step} = state, _version) when step != nil,
+    do: %{state | held: true}
+
+  defp change_version(%{agent: %{acp_session_id: nil} = agent} = state, version) do
+    agent =
+      Agents.update_agent!(agent,
+        profile_version_id: version.id,
+        model: version.model,
+        pending_move: nil
+      )
+
+    deliver(%{state | agent: agent, failed_at: nil})
+  end
+
+  defp change_version(state, version) do
+    cond do
+      state.run != nil or Agents.sent_messages(state.agent.id) != [] ->
+        settle(%{state | held: true})
+
+      state.move_after != nil and now_ms() < state.move_after ->
+        settle(state)
+
+      true ->
+        move_session(state, version)
+    end
+  end
+
+  defp move_session(%{agent: agent, org: org} = state, version) do
+    Agents.broadcast(agent.id, {:waiting, :setting_up})
+    state = cancel_idle(%{state | held: false})
+    step(state, :move_session, fn -> {version, new_session(agent, org, version)} end)
+  end
+
+  defp new_session(agent, org, version) do
+    with :ok <- drop_sandbox(org, agent, agent.next_sandbox) do
+      sandbox = Agents.sandbox_name("front", Runner.epoch())
+
+      agent =
+        Agents.update_agent!(agent,
+          next_sandbox: sandbox,
+          next_profile_version_id: version.id
+        )
+
+      set_up(
+        %{
+          agent
+          | sandbox_name: sandbox,
+            profile_version_id: version.id,
+            model: version.model,
+            acp_session_id: nil
+        },
+        org
+      )
+    end
+  end
+
+  defp moved_session(state, version, {:ok, session_id}) do
+    state = state |> stop_following() |> flush_events()
+    agent = Repo.get!(Agents.Agent, state.agent.id)
+    from = agent.profile_version_id
+    labels = Profiles.labels([from, version.id])
+
+    pending =
+      if agent.pending_move["profile_version_id"] != version.id, do: agent.pending_move
+
+    {:ok, moved} =
+      Repo.transact(fn ->
+        moved =
+          Agents.update_agent!(agent,
+            sandbox_name: agent.next_sandbox,
+            previous_sandbox: agent.sandbox_name,
+            next_sandbox: nil,
+            next_profile_version_id: nil,
+            profile_version_id: version.id,
+            model: version.model,
+            acp_session_id: session_id,
+            seq_offset: agent.event_cursor,
+            status: "ready",
+            pending_move: pending,
+            owes_background: true,
+            evicted_at: nil,
+            last_error: nil,
+            last_error_code: nil
+          )
+
+        Audit.record!(agent.org_id, "agent.profile_moved",
+          agent_id: agent.id,
+          subject: agent,
+          data: %{
+            profile: labels[version.id].profile,
+            from: labels[from].version,
+            to: labels[version.id].version
+          }
+        )
+
+        {:ok, moved}
+      end)
+
+    Logger.metadata(sandbox: moved.sandbox_name)
+    Agents.broadcast(moved.id, {:waiting, nil})
+    drop_previous(%{state | agent: moved, unreachable_since: nil, move_after: nil})
+  end
+
+  defp moved_session(state, _version, {:wait, why}) do
+    Logger.info("moving to another version waits: #{why}")
+    Process.send_after(self(), :kick, provision_retry_ms())
+    %{state | move_after: now_ms() + provision_retry_ms()}
+  end
+
+  defp moved_session(state, version, {:error, why, :sandbox}),
+    do: moved_session(state, version, {:error, why})
+
+  defp moved_session(%{org: org} = state, version, {:error, why}) do
+    agent = Repo.get!(Agents.Agent, state.agent.id)
+    message = error_message(why)
+    Logger.error("moving to another version of the profile failed: #{message}")
+    drop_sandbox(org, agent, agent.next_sandbox)
+    agent = Agents.update_agent!(agent, next_sandbox: nil, next_profile_version_id: nil)
+
+    Audit.record!(org.id, "agent.profile_moved",
+      agent_id: agent.id,
+      subject: agent,
+      outcome: "error",
+      data: %{profile: Profiles.labels([version.id])[version.id].profile, error: message}
+    )
+
+    if Profiles.of(agent).withdrawn_at do
+      code = with %SetupError{code: code} <- why, do: code, else: (_ -> nil)
+      reason = "the profile's version was withdrawn and a new session couldn't be set up: "
+
+      for queued <- Agents.queued_messages(agent.id) do
+        queued
+        |> Agents.update_message!(status: "failed", error: reason <> message, error_code: code)
+        |> message_failed(agent)
+      end
+
+      %{state | agent: agent}
+    else
+      %{state | agent: Agents.update_agent!(agent, pending_move: nil)}
+    end
+  end
+
+  defp drop_previous(%{agent: %{kind: "front", previous_sandbox: old} = agent} = state)
+       when is_binary(old) do
+    case drop_sandbox(state.org, agent, old) do
+      :ok -> %{state | agent: Agents.update_agent!(agent, previous_sandbox: nil)}
+      {:error, _} -> state
+    end
+  end
+
+  defp drop_previous(state), do: state
+
+  defp drop_sandbox(_org, _agent, nil), do: :ok
+
+  defp drop_sandbox(org, agent, sandbox) do
+    Claims.check_now!()
+
+    case Substrate.delete_actor(org.atespace, sandbox) do
+      {:ok, _} ->
+        Audit.record!(org.id, "agent.sandbox_deleted",
+          agent_id: agent.id,
+          subject: agent,
+          data: %{sandbox: sandbox, reason: "its conversation moved to another profile version"}
+        )
+
+        :ok
+
+      {:error, %Substrate.Error{code: :not_found}} ->
+        :ok
+
+      {:error, e} ->
+        Logger.error("deleting #{sandbox} failed: #{error_message(e)}")
+        {:error, "deleting sandbox #{sandbox} failed: #{error_message(e)}"}
+    end
   end
 
   # The move stays pending until it's made or has failed, so a server that

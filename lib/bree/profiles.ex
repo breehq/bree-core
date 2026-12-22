@@ -78,6 +78,35 @@ defmodule Bree.Profiles do
     end
   end
 
+  @doc """
+  The version a front agent's conversation is due to move to before its next
+  message, or nil: the one asked for when a version was activated, or the
+  active one once its own is withdrawn. Runs in the agent's organization.
+  """
+  def moves_to(%Agent{profile_version_id: nil}), do: nil
+
+  def moves_to(%Agent{profile_version_id: id, pending_move: move}) do
+    current = Repo.get!(Version, id)
+    asked = move["profile_version_id"]
+    asked = asked && asked != id && Repo.get(Version, asked)
+
+    cond do
+      match?(%Version{withdrawn_at: nil}, asked) -> asked
+      current.withdrawn_at -> active_of(current.profile_id)
+      true -> nil
+    end
+  end
+
+  defp active_of(profile_id) do
+    Repo.one!(
+      from p in Profile,
+        join: v in Version,
+        on: v.id == p.active_version_id,
+        where: p.id == ^profile_id,
+        select: v
+    )
+  end
+
   @doc "A version's procedures, as catalog entries."
   def procedure_entries(nil), do: []
 
@@ -176,8 +205,12 @@ defmodule Bree.Profiles do
     end
   end
 
-  @doc "Makes a version the one new conversations get."
-  def activate(%Scope{org: org} = scope, name, app_name, number) do
+  @doc """
+  Makes a version the one new conversations get. With `move_open: true` the
+  conversations open on another version move to it, each at its next message;
+  without it, a move asked for before is dropped.
+  """
+  def activate(%Scope{org: org} = scope, name, app_name, number, opts \\ []) do
     with {:ok, app} <- app(scope, app_name),
          :ok <- may_change(scope, app),
          {:ok, profile} <- fetch(org.id, app, name) do
@@ -192,14 +225,36 @@ defmodule Bree.Profiles do
               |> Ecto.Changeset.change(active_version_id: version.id)
               |> Repo.update!()
 
+              move_open? = opts[:move_open] == true
+              move(profile, version, move_open?)
+
               changed(scope, profile.org_id, "profile.activated", profile, app, %{
-                version: version.number
+                version: version.number,
+                move_open: move_open?
               })
 
               {:ok, version}
           end
         end)
       end)
+    end
+  end
+
+  defp move(profile, version, move_open?) do
+    fronts =
+      from a in Agent,
+        where:
+          a.kind == "front" and
+            a.profile_version_id in subquery(
+              from v in Version, where: v.profile_id == ^profile.id, select: v.id
+            )
+
+    Repo.update_all(where(fronts, [a], not is_nil(a.pending_move)), set: [pending_move: nil])
+
+    if move_open? do
+      Repo.update_all(where(fronts, [a], a.profile_version_id != ^version.id),
+        set: [pending_move: %{"profile_version_id" => version.id}]
+      )
     end
   end
 

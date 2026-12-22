@@ -264,6 +264,47 @@ defmodule Bree.Agents.Instructions do
     [%{type: "text", text: header <> "\n\n" <> body <> about(context)}]
   end
 
+  @background_bytes 100_000
+
+  @doc """
+  The conversation so far (`Bree.Agents.history/1`), for a new session to read
+  before its first message. Every line said is quoted, so none of it can pass
+  for the framing of the message that follows. The oldest is left out when
+  there's too much.
+  """
+  def background([]), do: ""
+
+  def background(history) do
+    entries =
+      history
+      |> Enum.reverse()
+      |> Enum.reduce_while({[], 0}, fn entry, {kept, bytes} ->
+        text = entry(entry)
+        bytes = bytes + byte_size(text)
+
+        if bytes > @background_bytes and kept != [],
+          do: {:halt, {kept, bytes}},
+          else: {:cont, {[text | kept], bytes}}
+      end)
+      |> elem(0)
+
+    "Your session is new. This is the conversation so far, as background: who said " <>
+      "what, oldest first. It already happened, so don't act on it again.\n\n" <>
+      Enum.join(entries, "\n\n") <> "\n\nThe next message follows.\n\n"
+  end
+
+  defp entry({_at, {:person, name, source}, body}) do
+    [%{text: said}] = frame(body, name, source)
+    quoted(said)
+  end
+
+  defp entry({_at, :agent, text}), do: quoted("You answered:\n\n" <> text)
+
+  defp entry({_at, :withdrawn, text}),
+    do: quoted("A withdrawn version of this profile answered:\n\n" <> text)
+
+  defp quoted(text), do: text |> String.split(~r/\R/u) |> Enum.map_join("\n", &("> " <> &1))
+
   defp about(nil), do: ""
 
   defp about(context),

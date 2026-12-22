@@ -72,6 +72,8 @@ defmodule Bree.Repo.Migrations.AgentProfiles do
 
     alter table(:agents) do
       add :profile_version_id, references(:profile_versions, type: :uuid)
+      add :next_profile_version_id, references(:profile_versions, type: :uuid)
+      add :owes_background, :boolean, null: false, default: false
     end
 
     alter table(:runs) do

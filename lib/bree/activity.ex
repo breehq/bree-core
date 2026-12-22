@@ -160,6 +160,7 @@ defmodule Bree.Activity do
 
       run_labels =
         Bree.Profiles.labels(Enum.map(Map.values(runs), & &1.profile_version_id))
+
       task_by_agent = Map.new(tasks, &{&1.agent_id, &1})
       titles = Map.new(conversations, &{&1.id, &1.title})
 
