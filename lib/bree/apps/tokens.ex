@@ -1,0 +1,232 @@
+defmodule Bree.Apps.Tokens do
+  @moduledoc false
+
+  import Ecto.Query
+  alias Bree.{Accounts, Agents, Apps, Audit, Conversations, People, Repo, Scope, Secrets}
+  alias Bree.Accounts.{Organization, Principal}
+  alias Bree.Agents.Agent
+  alias Bree.Apps.{Access, AccessToken, App, Assertion, AssertionUse, Credential, Link}
+  alias Bree.Auth.Secret
+
+  @ttl 900
+  @prefix "bree_app_"
+
+  def app_token?(token), do: is_binary(token) and String.starts_with?(token, @prefix)
+
+  def exchange(assertion, audience) do
+    with {:ok, app, claims} <- Assertion.verify(assertion, audience),
+         %Organization{} = org <- Accounts.get_organization_by_slug(claims.org) || :not_on,
+         {:ok, {response, new_front}} <-
+           Repo.system(fn -> Repo.transact(fn -> issue(org, app.id, claims) end) end) do
+      if new_front, do: Agents.Server.kick(new_front)
+      {:ok, response}
+    else
+      :not_on -> {:error, :not_on}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp issue(org, app_id, claims) do
+    Apps.lock_shared(app_id)
+
+    with {:ok, app, access} <- on(org, app_id),
+         :ok <- use_once(org, app, claims),
+         {:ok, principal} <- acting(org, app, access, claims) do
+      {conversation, new_front} =
+        Conversations.for_app(Scope.new(org, principal), app.id, claims.resource, claims.audience)
+
+      keep_credential(conversation, app, principal, claims)
+      {token, expires_in} = create(conversation, app, principal, claims)
+
+      Audit.record!(org.id, "app.token_issued",
+        principal_id: principal.id,
+        user_id: principal.user_id,
+        subject: conversation,
+        data: %{app: app.name, resource: claims.resource, audience: claims.audience}
+      )
+
+      response = %{
+        access_token: token,
+        issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        token_type: "Bearer",
+        expires_in: expires_in,
+        conversation_id: conversation.id
+      }
+
+      {:ok, {response, new_front}}
+    end
+  end
+
+  defp on(org, app_id) do
+    app = Repo.get(App, app_id)
+    access = Repo.get_by(Access, org_id: org.id, app_id: app_id)
+
+    cond do
+      app == nil or app.disabled_at != nil -> {:error, :disabled}
+      app.org_id not in [nil, org.id] -> {:error, :not_on}
+      access == nil -> {:error, :not_on}
+      true -> {:ok, app, access}
+    end
+  end
+
+  defp use_once(org, app, claims) do
+    row = %{
+      id: UUIDv7.generate(),
+      org_id: org.id,
+      app_id: app.id,
+      jti: claims.jti,
+      expires_at: DateTime.add(claims.expires_at, 0, :microsecond)
+    }
+
+    case Repo.insert_all(AssertionUse, [row], on_conflict: :nothing) do
+      {1, _} -> :ok
+      {0, _} -> {:error, :replayed}
+    end
+  end
+
+  defp acting(org, app, %Access{unattended_tools: unattended}, %{sub: nil}) do
+    if unattended == [],
+      do: {:error, :not_unattended},
+      else: {:ok, app_principal(org, app)}
+  end
+
+  defp acting(org, app, _access, claims) do
+    user = People.vouched("app:" <> app.name, claims, app.link_email_domains)
+
+    principal =
+      Repo.get_by(Principal, org_id: org.id, user_id: user.id) ||
+        Repo.insert!(%Principal{
+          org_id: org.id,
+          kind: "human",
+          handle: Accounts.unique_handle(org.id, claims.name || claims.sub),
+          name: claims.name || claims.sub,
+          user_id: user.id
+        })
+
+    {:ok, principal}
+  end
+
+  defp app_principal(org, app) do
+    Repo.get_by(Principal, org_id: org.id, app_id: app.id) ||
+      Repo.insert!(%Principal{
+        org_id: org.id,
+        kind: "app",
+        handle: Accounts.unique_handle(org.id, app.name),
+        name: app.name,
+        app_id: app.id
+      })
+  end
+
+  defp keep_credential(conversation, app, principal, claims) do
+    sealed = Secrets.seal(conversation.org_id, purpose(conversation, app), claims.credential)
+    now = DateTime.utc_now()
+    expires_at = DateTime.add(claims.credential_expires_at, 0, :microsecond)
+
+    Repo.insert_all(
+      Credential,
+      [
+        %{
+          id: UUIDv7.generate(),
+          org_id: conversation.org_id,
+          app_id: app.id,
+          conversation_id: conversation.id,
+          principal_id: principal.id,
+          sealed: sealed,
+          expires_at: expires_at,
+          inserted_at: now,
+          updated_at: now
+        }
+      ],
+      on_conflict: {:replace, [:sealed, :expires_at, :updated_at]},
+      conflict_target: [:conversation_id, :principal_id]
+    )
+  end
+
+  defp purpose(conversation, app),
+    do: Enum.join(["app_credential", conversation.id, app.id], ":")
+
+  defp create(conversation, app, principal, claims) do
+    {token, hash} = Secret.token(@prefix)
+    now = DateTime.utc_now()
+
+    expires_at =
+      Enum.min([DateTime.add(now, @ttl), claims.credential_expires_at], DateTime)
+
+    Repo.insert!(%AccessToken{
+      org_id: conversation.org_id,
+      app_id: app.id,
+      conversation_id: conversation.id,
+      principal_id: principal.id,
+      token_hash: hash,
+      expires_at: DateTime.add(expires_at, 0, :microsecond)
+    })
+
+    {token, DateTime.diff(expires_at, now)}
+  end
+
+  def authenticate(token) do
+    hash = Secret.hash(token)
+
+    case Repo.system(fn -> Repo.one(live(dynamic([t], t.token_hash == ^hash))) end) do
+      nil -> :error
+      auth -> {:ok, auth}
+    end
+  end
+
+  def alive?(%{token: %AccessToken{id: id}}),
+    do: Repo.system(fn -> Repo.exists?(live(dynamic([t], t.id == ^id))) end)
+
+  defp live(which) do
+    now = DateTime.utc_now()
+
+    from t in AccessToken,
+      join: a in App,
+      on: a.id == t.app_id,
+      join: x in Access,
+      on: x.app_id == t.app_id and x.org_id == t.org_id,
+      join: o in Organization,
+      on: o.id == t.org_id,
+      join: p in Principal,
+      on: p.id == t.principal_id,
+      where: ^which,
+      where: t.expires_at > ^now and is_nil(a.disabled_at),
+      select: %{token: t, app: a, org: o, principal: p}
+  end
+
+  def revoke(app_id, org_id \\ nil) do
+    tokens = of_app(AccessToken, app_id, org_id)
+
+    agent_ids =
+      Repo.all(
+        from t in tokens,
+          join: a in Agent,
+          on: a.conversation_id == t.conversation_id and a.kind == "front",
+          distinct: true,
+          select: a.id
+      )
+
+    Repo.delete_all(tokens)
+    Repo.delete_all(of_app(Credential, app_id, org_id))
+    Repo.delete_all(of_app(Link, app_id, org_id))
+    Enum.each(agent_ids, &Agents.broadcast(&1, :app_token_revoked))
+  end
+
+  def drop_credentials(app_id), do: Repo.delete_all(of_app(Credential, app_id, nil))
+
+  defp of_app(schema, app_id, nil), do: from(r in schema, where: r.app_id == ^app_id)
+
+  defp of_app(schema, app_id, org_id),
+    do: from(r in schema, where: r.app_id == ^app_id and r.org_id == ^org_id)
+
+  def sweep do
+    now = DateTime.utc_now()
+
+    Repo.system(fn ->
+      for schema <- [Credential, AccessToken, AssertionUse, Link] do
+        Repo.delete_all(from r in schema, where: r.expires_at <= ^now)
+      end
+    end)
+
+    :ok
+  end
+end

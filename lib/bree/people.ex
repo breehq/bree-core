@@ -151,9 +151,76 @@ defmodule Bree.People do
     end)
   end
 
+  def vouched(provider, %{sub: subject, name: name, email: email}, domains) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      provider <> "/" <> subject
+    ])
+
+    identity = Repo.get_by(Identity, provider: provider, subject: subject)
+    owner = email_owner(email, domains)
+
+    cond do
+      identity == nil and owner != nil and free?(owner, provider) ->
+        Repo.insert!(%Identity{
+          user_id: owner.id,
+          provider: provider,
+          subject: subject,
+          login: name
+        })
+
+        owner
+
+      identity == nil ->
+        user =
+          %User{} |> User.changeset(%{name: name || subject}) |> Repo.insert!()
+
+        Repo.insert!(%Identity{
+          user_id: user.id,
+          provider: provider,
+          subject: subject,
+          login: name
+        })
+
+        user
+
+      owner != nil and owner.id != identity.user_id ->
+        case Bree.Apps.Merge.run(identity.user_id, owner.id) do
+          :ok -> owner
+          {:error, _} -> Repo.get!(User, identity.user_id)
+        end
+
+      true ->
+        Repo.get!(User, identity.user_id)
+    end
+  end
+
+  defp email_owner(nil, _domains), do: nil
+
+  defp email_owner(email, domains) do
+    with [local, domain] when local != "" <- String.split(email, "@"),
+         true <- domain in domains do
+      Repo.one(
+        from u in User,
+          join: e in UserEmail,
+          on: e.user_id == u.id,
+          where: e.email == ^email
+      )
+    else
+      _ -> nil
+    end
+  end
+
+  defp free?(%User{id: id}, provider),
+    do: not Repo.exists?(from i in Identity, where: i.user_id == ^id and i.provider == ^provider)
+
   @doc "A handle to suggest for the user in an organization: their provider login, else their email's local part."
   def preferred_handle(%User{} = user) do
-    login = user |> identities() |> Enum.find_value(& &1.login)
+    login =
+      user
+      |> identities()
+      |> Enum.reject(&String.starts_with?(&1.provider, "app:"))
+      |> Enum.find_value(& &1.login)
+
     login || user |> emails() |> List.first("member") |> String.split("@") |> hd()
   end
 end

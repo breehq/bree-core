@@ -102,6 +102,7 @@ defmodule Bree.MCP.Servers do
       ) do
     Repo.with_org(org.id, fn ->
       with {:ok, server} <- fetch(org.id, name),
+           :ok <- not_an_apps(server),
            :ok <- no_auth_change(server, attrs),
            {:ok, fields} <- fields(org.id, server, Map.put(attrs, "auth", server.auth)),
            {:ok, fields} <- reoauth(org.id, server, fields, attrs, redirect_uri) do
@@ -130,6 +131,13 @@ defmodule Bree.MCP.Servers do
 
   def update(_scope, _name, _attrs, _redirect_uri), do: {:error, :not_an_owner}
 
+  defp not_an_apps(%Server{auth: "app", name: name}),
+    do:
+      {:error,
+       {:invalid, "#{name} is a connected app's server; change it with: bree apps update #{name}"}}
+
+  defp not_an_apps(_server), do: :ok
+
   defp no_auth_change(server, attrs) do
     if Map.get(attrs, "auth", server.auth) == server.auth,
       do: :ok,
@@ -140,7 +148,8 @@ defmodule Bree.MCP.Servers do
   @doc "Removes a server and everyone's authorizations at it, for an owner."
   def remove(%Scope{org: org, principal: %{role: "owner"} = owner}, name) do
     Repo.with_org(org.id, fn ->
-      with {:ok, server} <- fetch(org.id, name) do
+      with {:ok, server} <- fetch(org.id, name),
+           :ok <- not_an_apps(server) do
         Repo.delete!(server)
         Sessions.forget(server)
         changed(org.id, owner, "mcp.server_removed", server)
@@ -459,6 +468,8 @@ defmodule Bree.MCP.Servers do
     do: Enum.flat_map(list(org.id), &server_tools(ctx, &1))
 
   @doc "The tools the caller gets from one server, as tool maps; none for another kind of agent."
+  def server_tools(_ctx, %Server{auth: "app"}), do: []
+
   def server_tools(%Context{agent: agent} = ctx, %Server{} = server) do
     if agent.kind in server.kinds do
       for tool <- tools(server, ctx.principal) do
@@ -547,7 +558,8 @@ defmodule Bree.MCP.Servers do
   """
   def refresh(%Scope{org: org, principal: principal}, name) do
     Repo.with_org(org.id, fn ->
-      with {:ok, server} <- fetch(org.id, name) do
+      with {:ok, server} <- fetch(org.id, name),
+           :ok <- not_an_apps(server) do
         case refresh_shared(server, principal) do
           {:ok, _} -> {:ok, Repo.get!(Server, server.id)}
           {:error, e} -> {:error, {:unreachable, e}}
