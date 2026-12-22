@@ -128,6 +128,15 @@ defmodule Bree.AppAssertionsTest do
     assert n in 97..100
   end
 
+  test "a used assertion's id outlasts it, for nodes whose clocks differ", c do
+    now = System.system_time(:second)
+    assertion = TestApp.assertion(c.app, c.org, c.key, %{"exp" => now + 60})
+    assert {:ok, _} = Tokens.exchange(assertion, TestApp.audience())
+
+    [use] = Repo.system(fn -> Repo.all(Bree.Apps.AssertionUse) end)
+    assert DateTime.to_unix(use.expires_at) >= now + 90
+  end
+
   test "the credential is sealed, and deleted when it expires", c do
     assert {:ok, _} = TestApp.exchange(c.app, c.org, c.key)
     [row] = Repo.system(fn -> Repo.all(Credential) end)

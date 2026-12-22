@@ -22,8 +22,8 @@ defmodule Bree.Tools.Policy do
   In a connected app's conversation (ADR 0039) the organization's decision
   comes first and can only get stricter: an app's tool not listed to run
   without asking asks the person, a rule asking `owners` refuses, the role of
-  the person adds nothing, and with nobody but the app to ask, or nobody at
-  all, asking refuses.
+  the person adds nothing, what binds members binds someone without a role,
+  and with nobody but the app to ask, or nobody at all, asking refuses.
 
   With nothing configured, every offered tool may be called. A denied tool
   isn't listed; an `ask` tool is, and its calls wait for a person
@@ -47,6 +47,7 @@ defmodule Bree.Tools.Policy do
   @kinds ~w(front task run)
   @roles ~w(owner member)
   @surfaces ~w(slack api github linear)
+  @outsider [nil, "member"]
   @app_surface ~r/^app:[a-z][a-z0-9-]{0,31}$/
   @approvers ~w(person owners)
   @default_timeout 600
@@ -197,8 +198,8 @@ defmodule Bree.Tools.Policy do
 
   def listable(%Context{} = ctx, names) do
     policy = load(ctx.org.id)
-    facts = %{facts(ctx) | role: nil}
-    MapSet.new(for n <- names, decide(policy, n, facts).outcome != "deny", do: n)
+    facts = facts(ctx)
+    MapSet.new(for n <- names, strictest(policy, n, facts, @outsider).outcome != "deny", do: n)
   end
 
   @doc "Which of `names` the caller may call now, or ask to."
@@ -215,10 +216,13 @@ defmodule Bree.Tools.Policy do
     do: decide(policy, tool, facts)
 
   defp decided(%Context{} = ctx, policy, tool, facts) do
-    [facts, %{facts | role: nil}]
-    |> Enum.map(&decide(policy, tool, &1))
+    policy |> strictest(tool, facts, [facts.role | @outsider]) |> in_app(ctx, tool)
+  end
+
+  defp strictest(policy, tool, facts, roles) do
+    roles
+    |> Enum.map(&decide(policy, tool, %{facts | role: &1}))
     |> Enum.max_by(&@rank[&1.outcome])
-    |> in_app(ctx, tool)
   end
 
   defp in_app(%{outcome: "ask"} = d, %{principal: principal}, _tool)

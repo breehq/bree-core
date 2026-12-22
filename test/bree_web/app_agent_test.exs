@@ -565,6 +565,18 @@ defmodule BreeWeb.AppAgentTest do
       assert message =~ "policy"
     end
 
+    test "a rule denying members denies someone without a role too", c do
+      {:ok, _} =
+        allow(c, %{"tool" => tool(c, "echo"), "outcome" => "deny", "roles" => ["member"]})
+
+      a = person!(c, "grace")
+
+      refute tool(c, "echo") in names(c, a.ctx)
+      assert {:error, message} = call(c, a.ctx, tool(c, "echo"), %{"text" => "x"})
+      assert message =~ "policy"
+      refute_received {:test_mcp, "tools/call", _, _}
+    end
+
     test "with nobody present nothing asks: the listed tools run or are refused", c do
       app = itself!(c)
       assert {:ok, _} = call(c, app.ctx, tool(c, "whoami"), %{})

@@ -29,6 +29,7 @@ defmodule Bree.Apps.Tokens do
   alias Bree.Conversations.{Conversation, Message}
 
   @ttl 900
+  @clock_skew 60
   @prefix "bree_app_"
 
   @doc "Whether a token has the shape of an app's access token."
@@ -97,7 +98,7 @@ defmodule Bree.Apps.Tokens do
       org_id: org.id,
       app_id: app.id,
       jti: claims.jti,
-      expires_at: DateTime.add(claims.expires_at, 0, :microsecond)
+      expires_at: DateTime.add(claims.expires_at, @clock_skew * 1_000_000, :microsecond)
     }
 
     case Repo.insert_all(AssertionUse, [row], on_conflict: :nothing) do
