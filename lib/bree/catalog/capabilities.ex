@@ -455,6 +455,7 @@ defmodule Bree.Catalog.Capabilities do
         "bree profiles show",
         "bree profiles push",
         "bree profiles activate",
+        "bree profiles withdraw",
         "bree profiles addition",
         "bree profiles default",
         "bree profiles channel"
@@ -464,6 +465,7 @@ defmodule Bree.Catalog.Capabilities do
         "GET /api/v0/profiles/:name",
         "POST /api/v0/profiles/:name/versions",
         "POST /api/v0/profiles/:name/versions/:number/activate",
+        "POST /api/v0/profiles/:name/versions/:number/withdraw",
         "PUT /api/v0/profiles/:name/addition",
         "PUT /api/v0/profiles/default",
         "PUT /api/v0/slack/channels/:id/profile"

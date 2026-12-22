@@ -1,10 +1,11 @@
 defmodule BreeWeb.Api.ApprovalController do
   @moduledoc """
   Approvals (ADR 0035): tool calls waiting for a person, agents' requests
-  for network access and versions of extensions. People see those for them
-  (owners see all) and decide those they may. Deciding needs a person's
-  token with the write scope; what only owners decide (extension versions,
-  additions to the network baseline) needs the setup scope too.
+  for network access, versions of extensions and activating a profile's
+  version. People see those for them (owners see all) and decide those they
+  may. Deciding needs a person's token with the write scope; what only owners
+  decide (extension versions, profile versions, additions to the network
+  baseline) needs the setup scope too.
   """
   use BreeWeb, :controller
 
@@ -49,7 +50,9 @@ defmodule BreeWeb.Api.ApprovalController do
     end
   end
 
-  defp owner_scope(conn, %{kind: "extension_version"}, _), do: require_scope(conn, "setup")
+  defp owner_scope(conn, %{kind: kind}, _)
+       when kind in ["extension_version", "profile_activation"],
+       do: require_scope(conn, "setup")
 
   defp owner_scope(conn, %{kind: "network_access"}, {:approve, "baseline"}),
     do: require_scope(conn, "setup")

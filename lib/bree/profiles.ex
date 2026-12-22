@@ -216,28 +216,106 @@ defmodule Bree.Profiles do
          {:ok, profile} <- fetch(org.id, app, name) do
       in_scope(profile.org_id, fn ->
         Repo.transact(fn ->
+          profile = locked(profile)
+
           case version_of(profile, number) do
             nil ->
               {:error, :no_version}
 
+            %Version{withdrawn_at: nil} = version ->
+              make_active(scope, profile, app, version, opts[:move_open] == true)
+
             version ->
-              profile
-              |> Ecto.Changeset.change(active_version_id: version.id)
-              |> Repo.update!()
+              withdrawn(version)
+          end
+        end)
+      end)
+    end
+  end
 
-              move_open? = opts[:move_open] == true
-              move(profile, version, move_open?)
+  @doc """
+  Withdraws a version that does harm. Conversations on it move to the active
+  version at their next message, and it can't be activated again. The active
+  one is withdrawn only with `activate:` naming the version to take its place.
+  """
+  def withdraw(%Scope{org: org} = scope, name, app_name, number, opts \\ []) do
+    with {:ok, app} <- app(scope, app_name),
+         :ok <- may_change(scope, app),
+         {:ok, profile} <- fetch(org.id, app, name) do
+      in_scope(profile.org_id, fn ->
+        Repo.transact(fn ->
+          profile = locked(profile)
 
-              changed(scope, profile.org_id, "profile.activated", profile, app, %{
-                version: version.number,
-                move_open: move_open?
-              })
+          case version_of(profile, number) do
+            nil ->
+              {:error, :no_version}
 
+            %Version{withdrawn_at: nil} = version ->
+              with :ok <- replace(scope, profile, app, version, opts[:activate]) do
+                version =
+                  version
+                  |> Ecto.Changeset.change(withdrawn_at: DateTime.utc_now())
+                  |> Repo.update!()
+
+                Bree.Profiles.Approvals.settled(version, "declined", scope.principal)
+
+                changed(scope, profile.org_id, "profile.version_withdrawn", profile, app, %{
+                  version: version.number
+                })
+
+                {:ok, version}
+              end
+
+            version ->
               {:ok, version}
           end
         end)
       end)
     end
+  end
+
+  defp replace(scope, profile, app, version, number) do
+    case number && version_of(profile, number) do
+      nil when number != nil ->
+        {:error, :no_version}
+
+      nil when profile.active_version_id == version.id ->
+        {:error,
+         {:invalid,
+          "version #{version.number} is the active one: name another version to activate"}}
+
+      nil ->
+        :ok
+
+      %Version{id: id} when id == version.id ->
+        {:error, {:invalid, "name another version than the one being withdrawn"}}
+
+      %Version{withdrawn_at: nil} = other ->
+        {:ok, _} = make_active(scope, profile, app, other, false)
+        :ok
+
+      other ->
+        withdrawn(other)
+    end
+  end
+
+  defp locked(%Profile{id: id}),
+    do: Repo.one!(from p in Profile, where: p.id == ^id, lock: "FOR UPDATE")
+
+  defp withdrawn(%Version{number: number}),
+    do: {:error, {:invalid, "version #{number} was withdrawn"}}
+
+  defp make_active(scope, profile, app, version, move_open?) do
+    profile |> Ecto.Changeset.change(active_version_id: version.id) |> Repo.update!()
+    move(profile, version, move_open?)
+    Bree.Profiles.Approvals.settled(version, "approved", scope.principal)
+
+    changed(scope, profile.org_id, "profile.activated", profile, app, %{
+      version: version.number,
+      move_open: move_open?
+    })
+
+    {:ok, version}
   end
 
   defp move(profile, version, move_open?) do
@@ -412,6 +490,7 @@ defmodule Bree.Profiles do
   defp trial(profile, principal, number) do
     case version_of(profile, number) do
       nil -> {:error, :no_version}
+      %{withdrawn_at: at} = version when at != nil -> withdrawn(version)
       %{id: id} = version when id == profile.active_version_id -> {:ok, version}
       version when principal.role == "owner" -> {:ok, version}
       _ -> {:error, :not_an_owner}
@@ -668,6 +747,7 @@ defmodule Bree.Profiles do
       tools: v.tools,
       model: v.model,
       delegates: v.delegates,
+      withdrawn_at: v.withdrawn_at,
       created_at: v.inserted_at
     }
 

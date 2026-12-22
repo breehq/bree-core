@@ -1,6 +1,6 @@
 defmodule BreeWeb.Api.ProfileController do
   @moduledoc """
-  Agent profiles (ADR 0040): publishing and activating versions, an
+  Agent profiles (ADR 0040): publishing, activating and withdrawing versions, an
   organization's additions, and its default and Slack channels' profiles
   (setup scope), and reading them. `app` names a connected app's profile.
   """
@@ -12,7 +12,7 @@ defmodule BreeWeb.Api.ProfileController do
 
   plug :require_scope,
        "setup"
-       when action in [:publish, :activate, :put_addition, :put_default, :put_channel]
+       when action in [:publish, :activate, :withdraw, :put_addition, :put_default, :put_channel]
 
   def action(conn, opts),
     do: Bree.Repo.with_org(conn.assigns.scope.org.id, fn -> super(conn, opts) end)
@@ -51,6 +51,15 @@ defmodule BreeWeb.Api.ProfileController do
            ) do
       json(conn, %{version: Profiles.version_view(version)})
     else
+      error -> error(conn, error)
+    end
+  end
+
+  def withdraw(conn, %{"name" => name, "number" => number} = params) do
+    case Profiles.withdraw(conn.assigns.scope, name, params["app"], number,
+           activate: params["activate"]
+         ) do
+      {:ok, version} -> json(conn, %{version: Profiles.version_view(version)})
       error -> error(conn, error)
     end
   end

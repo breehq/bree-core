@@ -25,7 +25,8 @@ defmodule Bree.Approvals do
   @kinds %{
     "tool_call" => Bree.Tools.Approvals,
     "network_access" => Bree.Network.Requests,
-    "extension_version" => Bree.Extensions.Approvals
+    "extension_version" => Bree.Extensions.Approvals,
+    "profile_activation" => Bree.Profiles.Approvals
   }
 
   @doc "The module that implements an approval's kind."
@@ -129,6 +130,7 @@ defmodule Bree.Approvals do
   def all_options(%Approval{kind: "tool_call"}), do: ~w(once session)
   def all_options(%Approval{kind: "network_access"}), do: ~w(task baseline)
   def all_options(%Approval{kind: "extension_version"}), do: ~w(approve)
+  def all_options(%Approval{kind: "profile_activation"}), do: ~w(approve)
 
   @doc false
   def locked(org_id, id) do

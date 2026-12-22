@@ -6,6 +6,9 @@ defmodule Bree.ProfileMovesTest do
   import Ecto.Query
   alias Bree.{Agents, Conversations, FakeRunner, Profiles, Repo, TestApp}
   alias Bree.Agents.{Agent, Run}
+  alias Bree.Approvals
+  alias Bree.Tools
+  alias Bree.Tools.Context
   alias Bree.Audit.Event
 
   setup {Mox, :set_mox_global}
@@ -411,5 +414,167 @@ defmodule Bree.ProfileMovesTest do
     assert agent.sandbox_name != old_name
     later = answered!(conversation, say!(c, conversation, "more"))
     assert later.sandbox_name == agent.sandbox_name
+  end
+
+  defp withdraw(c, number, body \\ %{}),
+    do: api(c, :post, "/profiles/support/versions/#{number}/withdraw", body)
+
+  test "withdrawing the active version needs another named, and it never returns", c do
+    publish!(c)
+    publish!(c)
+    activate!(c, 2)
+
+    assert %{"message" => message} = withdraw(c, 2) |> json_response(422)
+    assert message =~ "name another"
+    assert withdraw(c, 2, %{activate: 2}) |> json_response(422)
+    assert withdraw(c, 2, %{activate: 9}) |> json_response(404)
+
+    assert %{"version" => %{"withdrawn_at" => at}} =
+             withdraw(c, 2, %{activate: 1}) |> json_response(200)
+
+    assert at
+
+    assert %{"profile" => %{"active_version" => 1}} =
+             api(c, :get, "/profiles/support") |> json_response(200)
+
+    assert %{"message" => again} =
+             api(c, :post, "/profiles/support/versions/2/activate", %{}) |> json_response(422)
+
+    assert again =~ "withdrawn"
+    assert withdraw(c, 1, %{activate: 2}) |> json_response(422)
+
+    assert {:error, {:invalid, _}} =
+             Conversations.create(c.owner, %{profile: "support", version: 2})
+  end
+
+  test "a withdrawn version's conversations move at their next message, and its work is marked",
+       c do
+    publish!(c)
+    activate!(c, 1)
+    conversation = start!(c)
+    old = answered!(conversation, say!(c, conversation, "hello"))
+    v2 = publish!(c, %{"instructions" => "Second."})
+    withdraw(c, 1, %{activate: 2}) |> json_response(200)
+
+    assert front(conversation).sandbox_name == old.sandbox_name
+
+    assert %{"runs" => [%{"version" => 1, "withdrawn" => true}]} =
+             api(c, :get, "/conversations/#{conversation.id}") |> json_response(200)
+
+    message = say!(c, conversation, "again")
+    {agent, [first]} = moved!(c, conversation, message, old, v2)
+    assert first =~ "> A withdrawn version of this profile answered:"
+
+    events =
+      build_conn()
+      |> put_req_header("authorization", "Bearer " <> c.token)
+      |> put_req_header("bree-org", c.org.slug)
+      |> get("/api/v0/conversations/#{conversation.id}/events")
+      |> response(200)
+      |> String.split("\n", trim: true)
+      |> Enum.map(&Jason.decode!/1)
+
+    runs = Map.new(Agents.recent_runs(agent.id, 5), &{&1.id, &1.profile_version_id})
+    in_runs = Enum.filter(events, & &1["run_id"])
+    assert Enum.any?(in_runs, & &1["withdrawn"])
+
+    for event <- in_runs do
+      assert event["withdrawn"] == if(runs[event["run_id"]] != v2.id, do: true)
+    end
+  end
+
+  test "a withdrawn version is never sent to when the new session can't be made", c do
+    publish!(c)
+    activate!(c, 1)
+    conversation = start!(c)
+    old = answered!(conversation, say!(c, conversation, "hello"))
+    publish!(c, %{"instructions" => "Second."})
+    withdraw(c, 1, %{activate: 2}) |> json_response(200)
+    FakeRunner.features([])
+
+    message = say!(c, conversation, "again")
+
+    error =
+      wait_until(fn ->
+        message = Agents.get_message(old.id, message.id)
+        message.status == "failed" && message.error
+      end)
+
+    assert error =~ "withdrawn"
+    assert [_] = FakeRunner.prompts(target(c, old))
+    assert front(conversation).sandbox_name == old.sandbox_name
+  end
+
+  defp ask(c, conversation, args) do
+    agent = front(conversation)
+    ctx = %Context{agent: agent, org: c.org, principal: c.owner.principal}
+    Tools.call(ctx, "request_profile_activation", args)
+  end
+
+  defp member(c) do
+    {user, principal} = Bree.Fixtures.member!(c.org, "bob#{System.unique_integer([:positive])}")
+    {Bree.Scope.new(c.org, principal), Bree.Fixtures.token!(user, ~w(read write setup))}
+  end
+
+  defp activation(c) do
+    previous = Application.get_env(:bree, Bree.Tools)
+
+    Application.put_env(:bree, Bree.Tools,
+      tools: previous[:tools] ++ [Bree.Tools.RequestProfileActivation]
+    )
+
+    on_exit(fn -> Application.put_env(:bree, Bree.Tools, previous) end)
+    publish!(c)
+    activate!(c, 1)
+    conversation = start!(c)
+    publish!(c, %{"instructions" => "Second."})
+    assert {:ok, told} = ask(c, conversation, %{"profile" => "support", "version" => 2})
+    assert told =~ "Asked the owners"
+    [approval] = Approvals.list(c.owner)
+    {conversation, approval}
+  end
+
+  defp active(c) do
+    %{"profile" => %{"active_version" => number}} =
+      api(c, :get, "/profiles/support") |> json_response(200)
+
+    number
+  end
+
+  test "an agent asks for activation and only an owner decides", c do
+    {_, approval} = activation(c)
+    assert approval.kind == "profile_activation"
+    assert active(c) == 1
+
+    {bob, token} = member(c)
+    assert {:error, :not_an_owner} = Approvals.decide(bob, approval.id, {:approve, nil})
+    assert {:error, :not_an_owner} = Approvals.decide(bob, approval.id, :decline)
+
+    assert api(%{c | token: token}, :post, "/approvals/#{approval.id}/approve", %{})
+           |> json_response(404)
+
+    narrow = Bree.Fixtures.token!(c.user, ~w(read write))
+
+    assert api(%{c | token: narrow}, :post, "/approvals/#{approval.id}/approve", %{})
+           |> json_response(403)
+
+    assert active(c) == 1
+    api(c, :post, "/approvals/#{approval.id}/approve", %{}) |> json_response(200)
+    assert active(c) == 2
+    assert Repo.reload(approval).status == "approved"
+  end
+
+  test "activating or withdrawing the version otherwise settles the request", c do
+    {conversation, approval} = activation(c)
+    withdraw(c, 2) |> json_response(200)
+    assert Repo.reload(approval).status == "declined"
+    assert {:error, refused} = ask(c, conversation, %{"profile" => "support", "version" => 2})
+    assert refused =~ "withdrawn"
+
+    publish!(c)
+    assert {:ok, _} = ask(c, conversation, %{"profile" => "support", "version" => 3})
+    [again] = Approvals.list(c.owner)
+    activate!(c, 3)
+    assert Repo.reload(again).status == "approved"
   end
 end

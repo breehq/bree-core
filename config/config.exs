@@ -71,7 +71,8 @@ config :bree, Bree.Tools,
     Bree.Tools.Environments.MoveToEnvironment,
     Bree.Tools.Network.NetworkPolicy,
     Bree.Tools.Network.RequestNetworkAccess,
-    Bree.Tools.ToolPolicy
+    Bree.Tools.ToolPolicy,
+    Bree.Tools.RequestProfileActivation
   ]
 
 config :logger, :default_formatter,
