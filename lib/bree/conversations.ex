@@ -32,9 +32,50 @@ defmodule Bree.Conversations do
     {:ok, conversation}
   end
 
+  @doc """
+  The app's conversation about a resource for an audience, started if there is
+  none (ADR 0039). Returns it with the front agent to start, or nil. Run inside
+  a transaction.
+  """
+  def for_app(%Scope{org: org, principal: principal}, app_id, resource, audience) do
+    key = [org_id: org.id, app_id: app_id, app_resource: resource, app_audience: audience]
+    now = DateTime.utc_now()
+    row = Map.new(key)
+
+    {made, _} =
+      Repo.insert_all(
+        Conversation,
+        [
+          Map.merge(row, %{
+            id: UUIDv7.generate(),
+            created_by_id: principal.id,
+            inserted_at: now,
+            updated_at: now
+          })
+        ],
+        on_conflict: :nothing
+      )
+
+    conversation = Repo.get_by!(Conversation, key)
+
+    front =
+      if made == 1 do
+        front = Agents.create_agent!(org, conversation.id, "front", app_id: app_id)
+
+        Audit.record!(org.id, "conversation.created",
+          principal_id: principal.id,
+          subject: conversation
+        )
+
+        front
+      end
+
+    {conversation, front}
+  end
+
   def get(%Scope{org: org}, id) do
     with {:ok, id} <- Ecto.UUID.cast(id),
-         %Conversation{} = c <- Repo.get_by(Conversation, id: id, org_id: org.id) do
+         %Conversation{app_id: nil} = c <- Repo.get_by(Conversation, id: id, org_id: org.id) do
       {:ok, Repo.preload(c, :front_agent)}
     else
       _ -> {:error, :not_found}
@@ -42,8 +83,16 @@ defmodule Bree.Conversations do
   end
 
   def list(%Scope{org: org}) do
-    Repo.all(from c in Conversation, where: c.org_id == ^org.id, order_by: [desc: c.inserted_at])
+    Repo.all(
+      from c in Conversation,
+        where: c.org_id == ^org.id and is_nil(c.app_id),
+        order_by: [desc: c.inserted_at]
+    )
   end
+
+  @doc "An app's conversation, for the app: `get/2` and `list/1` leave these out."
+  def of_app(org_id, id),
+    do: Repo.get_by(Conversation, id: id, org_id: org_id) |> Repo.preload(:front_agent)
 
   @doc "A person's message to the conversation, for its front agent."
   def say(%Scope{principal: principal}, %Conversation{front_agent: %Agent{} = front}, body) do

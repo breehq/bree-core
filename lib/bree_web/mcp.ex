@@ -100,6 +100,15 @@ defmodule BreeWeb.MCP do
   `bree_help`. Harnesses that defer MCP tools show this upfront; Claude Code
   cuts it at 4,096 characters, so the server list is bounded.
   """
+  def instructions(%Context{agent: %{app_id: app_id}} = ctx) when app_id != nil do
+    names = Enum.map_join(Tools.list(ctx), ", ", &Tools.spec(&1).name)
+
+    """
+    You're working in a connected app's conversation. Your tools are: #{names}.
+    Anything else isn't possible here: say so plainly.
+    """
+  end
+
   def instructions(%Context{} = ctx) do
     tools = Tools.list(ctx)
     sections = for t <- tools, is_atom(t), uniq: true, do: t.catalog().section
@@ -126,7 +135,7 @@ defmodule BreeWeb.MCP do
 
     ctx.org.id
     |> Servers.list()
-    |> Enum.filter(&(ctx.agent.kind in &1.kinds))
+    |> Enum.filter(&(ctx.agent.kind in &1.kinds and &1.auth != "app"))
     |> Enum.flat_map(fn s ->
       unlinked? = s.auth == "person" and not Servers.linked?(s, ctx.principal)
 

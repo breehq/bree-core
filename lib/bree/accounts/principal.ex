@@ -1,12 +1,13 @@
 defmodule Bree.Accounts.Principal do
   @moduledoc """
-  Someone who acts in an organization: a member, who is a user (ADR 0011), or
-  Bree itself when it works autonomously.
+  Someone who acts in an organization: a member, who is a user (ADR 0011), a
+  user a connected app vouched for, who has no role (ADR 0039), a connected
+  app working as itself, or Bree when it works autonomously.
   """
   use Bree.Schema
 
   @type t :: %__MODULE__{}
-  @kinds ~w(human bree extension)
+  @kinds ~w(human bree extension app)
   @roles ~w(owner member)
 
   schema "principals" do
@@ -16,6 +17,7 @@ defmodule Bree.Accounts.Principal do
     field :name, :string
     field :user_id, :binary_id
     field :role, :string
+    field :app_id, :binary_id
     timestamps()
   end
 

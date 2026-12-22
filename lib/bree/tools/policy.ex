@@ -11,7 +11,7 @@ defmodule Bree.Tools.Policy do
       conditions on the call's context: the agent's kind, its repository and
       environment, the role of the person it acts for, whether an extension
       started it, and the surface its work came from (`slack`, `api`,
-      `github`, `linear`). Each says `allow`, `deny` or `ask`. Of the rules
+      `github`, `linear`, `app:<name>`). Each says `allow`, `deny` or `ask`. Of the rules
       that apply, the most specific wins: the tool pattern first (exact, then
       `<server>__*`, then `*`), then the number of conditions. On a tie,
       `deny` beats `ask` beats `allow`.
@@ -19,9 +19,17 @@ defmodule Bree.Tools.Policy do
       switch unless it's `inherit`, else the organization's. `all` (the
       default) allows, `none` denies, `listed` allows only what it lists.
 
+  In a connected app's conversation (ADR 0039) the organization's decision
+  comes first and can only get stricter: an app's tool not listed to run
+  without asking asks the person, a rule asking `owners` refuses, the role of
+  the person adds nothing, what binds members binds someone without a role,
+  and with nobody but the app to ask, or nobody at all, asking refuses.
+
   With nothing configured, every offered tool may be called. A denied tool
   isn't listed; an `ask` tool is, and its calls wait for a person
-  (`Bree.Tools.Approvals`).
+  (`Bree.Tools.Approvals`). A connected app's conversation lists the same
+  tools whoever is acting, or nobody: all but those denied to everyone. Who
+  may use one is decided when it's called.
 
   Owners change it; each change is audited and on the activity feed.
   """
@@ -39,6 +47,8 @@ defmodule Bree.Tools.Policy do
   @kinds ~w(front task run)
   @roles ~w(owner member)
   @surfaces ~w(slack api github linear)
+  @outsider [nil, "member"]
+  @app_surface ~r/^app:[a-z][a-z0-9-]{0,31}$/
   @approvers ~w(person owners)
   @default_timeout 600
   @max_timeout 3600
@@ -171,7 +181,7 @@ defmodule Bree.Tools.Policy do
   """
   @spec check(Context.t(), String.t(), map) :: :ok | {:error, String.t()} | {:ask, decision}
   def check(%Context{} = ctx, tool, _args) do
-    d = decide(load(ctx.org.id), tool, facts(ctx))
+    d = verdict(ctx, load(ctx.org.id), tool, facts(ctx))
 
     case d.outcome do
       "allow" -> :ok
@@ -180,11 +190,97 @@ defmodule Bree.Tools.Policy do
     end
   end
 
-  @doc "Which of `names` the caller may see listed: those not denied."
+  @doc """
+  Which of `names` the caller may see listed: those not denied. In a connected
+  app's conversation, those not denied to everyone, whoever is acting.
+  """
+  def listable(%Context{agent: %{app_id: nil}} = ctx, names), do: usable(ctx, names)
+
   def listable(%Context{} = ctx, names) do
     policy = load(ctx.org.id)
     facts = facts(ctx)
-    MapSet.new(for n <- names, decide(policy, n, facts).outcome != "deny", do: n)
+    MapSet.new(for n <- names, strictest(policy, n, facts, @outsider).outcome != "deny", do: n)
+  end
+
+  @doc "Which of `names` the caller may call now, or ask to."
+  def usable(%Context{} = ctx, names) do
+    policy = load(ctx.org.id)
+    facts = facts(ctx)
+    MapSet.new(for n <- names, verdict(ctx, policy, n, facts).outcome != "deny", do: n)
+  end
+
+  defp verdict(ctx, policy, tool, facts),
+    do: called(ctx, tool, decided(ctx, policy, tool, facts))
+
+  defp decided(%Context{agent: %{app_id: nil}}, policy, tool, facts),
+    do: decide(policy, tool, facts)
+
+  defp decided(%Context{} = ctx, policy, tool, facts) do
+    policy |> strictest(tool, facts, [facts.role | @outsider]) |> in_app(ctx, tool)
+  end
+
+  defp strictest(policy, tool, facts, roles) do
+    roles
+    |> Enum.map(&decide(policy, tool, %{facts | role: &1}))
+    |> Enum.max_by(&@rank[&1.outcome])
+  end
+
+  defp in_app(%{outcome: "ask"} = d, %{principal: principal}, _tool)
+       when is_nil(principal) or principal.kind == "app",
+       do: refused(d, "it would ask, and nobody is there to answer")
+
+  defp in_app(%{outcome: "ask", approvers: "owners"} = d, _ctx, _tool),
+    do: refused(d, "it would ask the owners, who may not see this conversation")
+
+  defp in_app(%{outcome: "allow"} = d, %{principal: %{kind: "human"}} = ctx, tool) do
+    if app_tool?(tool) and not listed?(ctx, tool, :tools_without_asking),
+      do: %{
+        d
+        | outcome: "ask",
+          why: "the app's tool isn't listed to run without asking",
+          approvers: "person",
+          timeout_seconds: @default_timeout
+      },
+      else: d
+  end
+
+  defp in_app(d, _ctx, _tool), do: d
+
+  defp called(%Context{agent: %{app_id: nil}}, _tool, d), do: d
+
+  defp called(ctx, tool, d) do
+    case app_tool?(tool) && barred(ctx, tool) do
+      why when is_binary(why) -> refused(d, why)
+      _ -> d
+    end
+  end
+
+  defp barred(%{principal: nil}, _tool), do: "nobody is directing your work right now"
+
+  defp barred(%{principal: %{kind: "human"}} = ctx, tool) do
+    unless listed?(ctx, tool, :tools), do: "only the app may use it, acting as itself"
+  end
+
+  defp barred(%{principal: %{kind: "app"}} = ctx, tool) do
+    unless listed?(ctx, tool, :unattended_tools),
+      do: "the app may use it only while a person is here"
+  end
+
+  defp barred(_ctx, _tool), do: "only a person or the app may use it"
+
+  defp refused(d, why), do: %{d | outcome: "deny", why: why, approvers: nil, timeout_seconds: nil}
+
+  defp app_tool?(tool), do: String.contains?(tool, "__")
+
+  defp listed?(%Context{org: org, agent: agent}, tool, list) do
+    [_server, local] = String.split(tool, "__", parts: 2)
+
+    access =
+      Repo.with_org(org.id, fn ->
+        Repo.get_by(Bree.Apps.Access, org_id: org.id, app_id: agent.app_id)
+      end)
+
+    access != nil and local in Map.fetch!(access, list)
   end
 
   ## Settings and switches
@@ -336,7 +432,7 @@ defmodule Bree.Tools.Policy do
          {:ok, outcome} <- one_of(attrs["outcome"], @outcomes, "outcome"),
          {:ok, kinds} <- subset(attrs["kinds"], @kinds, "kinds"),
          {:ok, roles} <- subset(attrs["roles"], @roles, "roles"),
-         {:ok, surfaces} <- subset(attrs["surfaces"], @surfaces, "surfaces"),
+         {:ok, surfaces} <- surfaces(attrs["surfaces"]),
          {:ok, repos} <- repositories(org_id, attrs["repositories"]),
          {:ok, envs} <- strings(attrs["environments"], "environments"),
          {:ok, extension} <- extension(attrs["extension"]),
@@ -380,6 +476,17 @@ defmodule Bree.Tools.Policy do
   end
 
   defp subset(_, _, what), do: {:error, {:invalid, "#{what} is a list"}}
+
+  defp surfaces(values) do
+    apps = if is_list(values), do: Enum.filter(values, &app_surface?/1), else: []
+
+    case subset(values, @surfaces ++ apps, "surfaces") do
+      {:error, {:invalid, message}} -> {:error, {:invalid, message <> " or app:<name>"}}
+      ok -> ok
+    end
+  end
+
+  defp app_surface?(value), do: is_binary(value) and value =~ @app_surface
 
   defp strings(nil, _), do: {:ok, []}
 

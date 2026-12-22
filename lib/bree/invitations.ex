@@ -106,7 +106,7 @@ defmodule Bree.Invitations do
         from p in Principal,
           join: e in UserEmail,
           on: e.user_id == p.user_id,
-          where: p.org_id == ^org.id and e.email == ^email
+          where: p.org_id == ^org.id and e.email == ^email and not is_nil(p.role)
       )
     end)
   end
@@ -187,15 +187,23 @@ defmodule Bree.Invitations do
     Repo.with_org(org.id, fn ->
       Repo.transact(fn ->
         principal =
-          Repo.get_by(Principal, org_id: org.id, user_id: user.id) ||
-            Repo.insert!(%Principal{
-              org_id: org.id,
-              kind: "human",
-              handle: Accounts.unique_handle(org.id, handle),
-              name: user.name,
-              user_id: user.id,
-              role: invitation.role
-            })
+          case Repo.get_by(Principal, org_id: org.id, user_id: user.id) do
+            nil ->
+              Repo.insert!(%Principal{
+                org_id: org.id,
+                kind: "human",
+                handle: Accounts.unique_handle(org.id, handle),
+                name: user.name,
+                user_id: user.id,
+                role: invitation.role
+              })
+
+            %Principal{role: nil} = vouched ->
+              vouched |> Ecto.Changeset.change(role: invitation.role) |> Repo.update!()
+
+            member ->
+              member
+          end
 
         invitation
         |> Ecto.Changeset.change(status: "accepted", accepted_by_id: principal.id)

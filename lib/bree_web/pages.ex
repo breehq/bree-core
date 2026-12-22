@@ -7,7 +7,7 @@ defmodule BreeWeb.Pages do
   import Plug.Conn
   require EEx
 
-  @pages ~w(layout enter_code confirm message sign_in dev_sign_in git_app_new git_app_created invite invite_accepted conversation)a
+  @pages ~w(layout enter_code confirm message sign_in dev_sign_in git_app_new git_app_created invite invite_accepted conversation app_link)a
 
   for page <- @pages do
     path = Path.join([__DIR__, "pages", "#{page}.html.eex"])
@@ -47,4 +47,5 @@ defmodule BreeWeb.Pages do
   defp apply_page(:invite, a), do: invite(a)
   defp apply_page(:invite_accepted, a), do: invite_accepted(a)
   defp apply_page(:conversation, a), do: conversation(a)
+  defp apply_page(:app_link, a), do: app_link(a)
 end

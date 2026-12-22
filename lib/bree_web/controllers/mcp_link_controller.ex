@@ -7,7 +7,7 @@ defmodule BreeWeb.MCPLinkController do
   """
   use BreeWeb, :controller
 
-  alias Bree.{Accounts, Repo}
+  alias Bree.{Accounts, Organizations}
   alias Bree.Accounts.Principal
   alias Bree.MCP.Servers
   alias BreeWeb.{Pages, SignInController}
@@ -15,11 +15,7 @@ defmodule BreeWeb.MCPLinkController do
   def start(conn, %{"org" => slug, "name" => name}) do
     with {:ok, user} <- signed_in(conn),
          %{} = org <- Accounts.get_organization_by_slug(slug) || :not_found,
-         %Principal{} = principal <-
-           Repo.with_org(org.id, fn ->
-             Repo.get_by(Principal, org_id: org.id, user_id: user.id)
-           end) ||
-             :not_found,
+         %Principal{} = principal <- Organizations.membership(user, org) || :not_found,
          {:ok, url, pending} <- Servers.start_link(org.id, principal, name) do
       conn |> put_session(:mcp_link, pending) |> redirect(external: url)
     else

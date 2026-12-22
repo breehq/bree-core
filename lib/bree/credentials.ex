@@ -3,7 +3,8 @@ defmodule Bree.Credentials do
   Resolves a credential for a sandbox's outbound request, for bree-egress
   (ADR 0006, 0012, 0025). The URI names the organization; the sandbox must be a
   live agent of that organization, allowed that secret: a model credential, or
-  a secret whose grant gives it to agents working where this one does. Every
+  a secret whose grant gives it to agents working where this one does, which an
+  agent in a connected app's conversation never is (ADR 0039). Every
   answer is audited against the person the agent acts for.
   """
   require Logger
@@ -55,16 +56,20 @@ defmodule Bree.Credentials do
         false
 
       secret ->
-        if Secrets.model?(secret) do
-          Bree.Models.harness(name) == agent.harness
-        else
-          repo = Bree.Agents.Provisioner.repository(agent)
-          Bree.Secrets.Grant.allows_agent?(secret.grant, repo && repo.path)
-        end
+        if Secrets.model?(secret),
+          do: Bree.Models.harness(name) == agent.harness,
+          else: granted?(agent, secret)
     end
   end
 
   defp allowed?(_agent, _org_id, _name), do: false
+
+  defp granted?(%{app_id: nil} = agent, secret) do
+    repo = Bree.Agents.Provisioner.repository(agent)
+    Bree.Secrets.Grant.allows_agent?(secret.grant, repo && repo.path)
+  end
+
+  defp granted?(_app_agent, _secret), do: false
 
   defp reveal(org_id, name) do
     case Secrets.reveal(org_id, name) do

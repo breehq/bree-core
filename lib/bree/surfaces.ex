@@ -5,14 +5,19 @@ defmodule Bree.Surfaces do
   Each surface checks whether the conversation is one of its own.
   """
   import Ecto.Query
-  alias Bree.{GitHub, Repo, Slack}
+  alias Bree.{Apps, GitHub, Repo, Slack}
+  alias Bree.Conversations.Conversation
 
   @doc """
-  The surface a conversation is on, as tool policy names it: `slack`,
-  `github`, or `api` for one started through the API or the CLI.
+  The surface a conversation is on, as tool policy names it: `app:<name>` for
+  a connected app's (ADR 0039), `slack`, `github`, or `api` for one started
+  through the API or the CLI.
   """
   def of(org_id, conversation_id) do
     cond do
+      app = app_name(org_id, conversation_id) ->
+        "app:" <> app
+
       Repo.exists?(
         from t in Slack.Thread,
           where: t.org_id == ^org_id and t.conversation_id == ^conversation_id
@@ -29,6 +34,16 @@ defmodule Bree.Surfaces do
         "api"
     end
   end
+
+  defp app_name(org_id, conversation_id),
+    do:
+      Repo.one(
+        from c in Conversation,
+          join: a in Apps.App,
+          on: a.id == c.app_id,
+          where: c.org_id == ^org_id and c.id == ^conversation_id,
+          select: a.name
+      )
 
   @doc "A front agent's run ended: its reply goes where its conversation is."
   def run_ended(agent, run) do
