@@ -1,7 +1,7 @@
 defmodule BreeWeb.Api.ConversationController do
   use BreeWeb, :controller
 
-  alias Bree.{Conversations, Tasks}
+  alias Bree.{Agents, Conversations, Tasks}
   alias BreeWeb.Api.{EventStream, JSON}
 
   import BreeWeb.Api.Auth
@@ -44,6 +44,15 @@ defmodule BreeWeb.Api.ConversationController do
 
       other ->
         other
+    end
+  end
+
+  def show_message(conn, %{"id" => id, "message_id" => message_id}) do
+    with {:ok, c} <- fetch(conn, id) do
+      case Agents.get_message(c.front_agent.id, message_id) do
+        nil -> conn |> put_status(404) |> json(%{error: "not_found"})
+        m -> json(conn, %{message: JSON.render(m)})
+      end
     end
   end
 
