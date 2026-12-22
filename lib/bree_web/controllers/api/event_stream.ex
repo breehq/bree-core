@@ -71,12 +71,20 @@ defmodule BreeWeb.Api.EventStream do
   end
 
   defp send_events(conn, events, cursor) do
+    withdrawn = Bree.Profiles.withdrawn_runs(Enum.map(events, & &1.run_id))
+
     Enum.reduce_while(events, {conn, cursor}, fn e, {conn, _} ->
-      case chunk(conn, Jason.encode!(JSON.render(e)) <> "\n") do
+      case chunk(conn, Jason.encode!(marked(e, withdrawn)) <> "\n") do
         {:ok, conn} -> {:cont, {conn, e.seq}}
         {:error, _closed} -> {:halt, {conn, cursor}}
       end
     end)
+  end
+
+  defp marked(event, withdrawn) do
+    if MapSet.member?(withdrawn, event.run_id),
+      do: event |> JSON.render() |> Map.put(:withdrawn, true),
+      else: JSON.render(event)
   end
 
   defp int(nil, default), do: default

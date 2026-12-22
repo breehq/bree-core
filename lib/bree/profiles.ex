@@ -10,7 +10,7 @@ defmodule Bree.Profiles do
   require Logger
 
   alias Bree.{Apps, Audit, Repo, Scope}
-  alias Bree.Agents.{Agent, Instructions}
+  alias Bree.Agents.{Agent, Instructions, Run}
   alias Bree.Apps.App
   alias Bree.Profiles.{Addition, Profile, Settings, SlackChannel, Version}
   alias Bree.Tools.Policy
@@ -35,6 +35,48 @@ defmodule Bree.Profiles do
   @doc "Whether an agent on this version hands work to tasks, as `bree` does."
   def delegates?(nil), do: true
   def delegates?(%Version{delegates: delegates}), do: delegates
+
+  @doc """
+  The profile and version behind each of `version_ids`, as runs record them.
+  Nil is the built-in `bree`, which has no version numbers.
+  """
+  def labels(version_ids) do
+    ids = version_ids |> Enum.reject(&is_nil/1) |> Enum.uniq()
+
+    found =
+      if ids == [],
+        do: [],
+        else:
+          Repo.all(
+            from v in Version,
+              join: p in Profile,
+              on: p.id == v.profile_id,
+              where: v.id in ^ids,
+              select:
+                {v.id,
+                 %{profile: p.name, version: v.number, withdrawn: not is_nil(v.withdrawn_at)}}
+          )
+
+    Map.new([{nil, %{profile: @builtin, version: nil, withdrawn: false}} | found])
+  end
+
+  @doc "Which of `run_ids` ran on a version that has since been withdrawn."
+  def withdrawn_runs(run_ids) do
+    case run_ids |> Enum.reject(&is_nil/1) |> Enum.uniq() do
+      [] ->
+        MapSet.new()
+
+      ids ->
+        Repo.all(
+          from r in Run,
+            join: v in Version,
+            on: v.id == r.profile_version_id,
+            where: r.id in ^ids and not is_nil(v.withdrawn_at),
+            select: r.id
+        )
+        |> MapSet.new()
+    end
+  end
 
   @doc "A version's procedures, as catalog entries."
   def procedure_entries(nil), do: []

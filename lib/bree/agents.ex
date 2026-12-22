@@ -170,9 +170,20 @@ defmodule Bree.Agents do
       Repo.insert!(%Run{
         org_id: agent.org_id,
         agent_id: agent.id,
+        profile_version_id: agent.profile_version_id,
         status: "running",
         started_at: DateTime.utc_now()
       })
+
+    label = Bree.Profiles.labels([run.profile_version_id])[run.profile_version_id]
+    principal = acting_principal(agent.id)
+
+    Audit.record!(agent.org_id, "run.started",
+      principal_id: principal && principal.id,
+      agent_id: agent.id,
+      subject: run,
+      data: Map.take(label, [:profile, :version])
+    )
 
     broadcast(agent.id, {:run, run.id})
 
@@ -180,7 +191,9 @@ defmodule Bree.Agents do
       agent_id: agent.id,
       sandbox: agent.sandbox_name,
       agent_kind: agent.kind,
-      run_id: run.id
+      run_id: run.id,
+      profile: label.profile,
+      version: label.version
     })
 
     run

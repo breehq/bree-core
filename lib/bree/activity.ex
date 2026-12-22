@@ -126,11 +126,22 @@ defmodule Bree.Activity do
           from c in Bree.Conversations.Conversation,
             join: a in Bree.Apps.App,
             on: a.id == c.app_id,
+            join: front in Agent,
+            on: front.conversation_id == c.id and front.kind == "front",
             where: c.updated_at > ^naive,
             order_by: [desc: c.updated_at],
             limit: 20,
-            select: %{id: c.id, app: a.name, resource: c.app_resource, audience: c.app_audience}
+            select:
+              {%{id: c.id, app: a.name, resource: c.app_resource, audience: c.app_audience},
+               front.profile_version_id}
         )
+
+      labels = Bree.Profiles.labels(Enum.map(app_conversations, &elem(&1, 1)))
+
+      app_conversations =
+        Enum.map(app_conversations, fn {c, version_id} ->
+          Map.merge(c, Map.take(labels[version_id], [:profile, :version]))
+        end)
 
       sandboxes = Watcher.sandboxes(org) || %{}
 
@@ -146,6 +157,9 @@ defmodule Bree.Activity do
         )
 
       runs = latest_runs(Enum.map(agents, & &1.id))
+
+      run_labels =
+        Bree.Profiles.labels(Enum.map(Map.values(runs), & &1.profile_version_id))
       task_by_agent = Map.new(tasks, &{&1.agent_id, &1})
       titles = Map.new(conversations, &{&1.id, &1.title})
 
@@ -170,7 +184,12 @@ defmodule Bree.Activity do
               conversation: titles[a.conversation_id],
               task_id: task && task.id,
               task: task && task.title,
-              run: run && %{id: run.id, status: run.status, started_at: run.started_at}
+              run:
+                run &&
+                  Map.merge(
+                    %{id: run.id, status: run.status, started_at: run.started_at},
+                    Map.take(run_labels[run.profile_version_id], [:profile, :version])
+                  )
             }
           end),
         tasks: tasks,

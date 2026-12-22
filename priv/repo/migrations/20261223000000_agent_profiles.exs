@@ -74,6 +74,10 @@ defmodule Bree.Repo.Migrations.AgentProfiles do
       add :profile_version_id, references(:profile_versions, type: :uuid)
     end
 
+    alter table(:runs) do
+      add :profile_version_id, references(:profile_versions, type: :uuid)
+    end
+
     org_isolated(:profiles)
     instance_readable(:profiles)
     org_isolated(:profile_versions)

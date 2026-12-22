@@ -17,9 +17,18 @@ defmodule BreeWeb.Api.AppConversationController do
   def show(conn, _params) do
     c = conversation(conn)
 
+    runs =
+      c.front_agent.id
+      |> Agents.recent_runs(100)
+      |> JSON.runs()
+      |> Enum.map(&Map.drop(&1, [:error, :stop_reason]))
+
     json(
       conn,
-      Map.put(JSON.render(c), :resource, %{id: c.app_resource, audience: c.app_audience})
+      c
+      |> JSON.render()
+      |> Map.put(:resource, %{id: c.app_resource, audience: c.app_audience})
+      |> Map.put(:runs, runs)
     )
   end
 

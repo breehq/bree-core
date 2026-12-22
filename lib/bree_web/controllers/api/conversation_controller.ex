@@ -1,7 +1,7 @@
 defmodule BreeWeb.Api.ConversationController do
   use BreeWeb, :controller
 
-  alias Bree.{Conversations, Tasks}
+  alias Bree.{Agents, Conversations, Tasks}
   alias BreeWeb.Api.{Errors, EventStream, JSON}
 
   import BreeWeb.Api.Auth
@@ -42,7 +42,12 @@ defmodule BreeWeb.Api.ConversationController do
 
   def show(conn, %{"id" => id}) do
     with {:ok, c} <- fetch(conn, id) do
-      json(conn, JSON.render(c) |> Map.put(:tasks, Enum.map(Tasks.list(c.id), &JSON.render/1)))
+      json(
+        conn,
+        JSON.render(c)
+        |> Map.put(:tasks, Enum.map(Tasks.list(c.id), &JSON.render/1))
+        |> Map.put(:runs, JSON.runs(Agents.recent_runs(c.front_agent.id, 100)))
+      )
     end
   end
 
