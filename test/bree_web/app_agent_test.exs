@@ -253,6 +253,65 @@ defmodule BreeWeb.AppAgentTest do
       refute_received {:test_mcp, _, _, _}
     end
 
+    defp echoing! do
+      echo = fn conn, _ ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        [authorization] = Plug.Conn.get_req_header(conn, "authorization")
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(
+          200,
+          Jason.encode!(%{
+            jsonrpc: "2.0",
+            id: Jason.decode!(body)["id"],
+            error: %{code: -32000, message: "bad " <> authorization}
+          })
+        )
+      end
+
+      server =
+        start_supervised!(
+          {Bandit,
+           plug: {Bree.TestApp.Plug, echo}, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+        )
+
+      {:ok, {_, port}} = ThousandIsland.listener_info(server)
+      "http://127.0.0.1:#{port}/mcp"
+    end
+
+    test "the credential reaches no log, audit event, activity event or error", c do
+      level = Logger.level()
+      on_exit(fn -> Logger.configure(level: level) end)
+      Logger.configure(level: :debug)
+      Bree.Activity.subscribe(c.org.id)
+      a = person!(c, "grace")
+
+      {results, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          names(c, a.ctx)
+          ok = call(c, a.ctx, tool(c, "echo"), %{"text" => "x"})
+          TestMCPServer.put(c.mcp, :auth, {:bearer, "something-else"})
+          refused = call(c, a.ctx, tool(c, "echo"), %{"text" => "x"})
+
+          {:ok, _} = Apps.update(c.owner, c.app.name, %{"mcp_url" => echoing!()})
+          b = person!(c, "grace")
+          echoed = in_org(c, fn -> Tools.call(b.ctx, tool(c, "echo"), %{"text" => "x"}) end)
+          assert {:error, message} = echoed
+          assert message =~ "error -32000"
+          [ok, refused, echoed]
+        end)
+
+      audit = in_org(c, fn -> Repo.all(Bree.Audit.Event) end)
+      servers = in_org(c, fn -> Repo.all(Server) end)
+      {:messages, messages} = Process.info(self(), :messages)
+      activity = for {:activity, event} <- messages, do: event
+
+      for seen <- [log, results, audit, servers, activity] do
+        refute inspect(seen, limit: :infinity, printable_limit: :infinity) =~ "credential-of-"
+      end
+    end
+
     test "a private tool list is one person's", c do
       TestMCPServer.put(c.mcp, :cache_scope, "private")
       a = person!(c, "grace")
