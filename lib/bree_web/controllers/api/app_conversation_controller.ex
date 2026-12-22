@@ -1,0 +1,62 @@
+defmodule BreeWeb.Api.AppConversationController do
+  @moduledoc false
+  use BreeWeb, :controller
+
+  alias Bree.{Agents, Conversations}
+  alias Bree.Apps.{Links, Tokens}
+  alias BreeWeb.Api.{Errors, EventStream, JSON}
+  alias BreeWeb.URLs
+
+  def action(conn, opts),
+    do: Bree.Repo.with_org(conn.assigns.app_auth.org.id, fn -> super(conn, opts) end)
+
+  def show(conn, _params) do
+    c = conversation(conn)
+
+    json(
+      conn,
+      Map.put(JSON.render(c), :resource, %{id: c.app_resource, audience: c.app_audience})
+    )
+  end
+
+  def message(conn, params) do
+    %{principal: principal} = conn.assigns.app_auth
+    c = conversation(conn)
+    source = if principal.kind == "app", do: "app", else: "human"
+
+    case Agents.send_message(c.front_agent, principal, params["body"] || "", source, via: "app") do
+      {:ok, m} ->
+        conn |> put_status(202) |> json(%{message: JSON.render(m)})
+
+      {:error, %Ecto.Changeset{} = cs} ->
+        conn |> put_status(422) |> json(%{errors: JSON.errors(cs)})
+    end
+  end
+
+  def events(conn, _params) do
+    auth = conn.assigns.app_auth
+
+    EventStream.stream(conn, conversation(conn).front_agent.id,
+      until: auth.token.expires_at,
+      alive?: fn -> Tokens.alive?(auth) end
+    )
+  end
+
+  def link(conn, _params) do
+    case Links.create(conn.assigns.app_auth) do
+      {:ok, token, expires_in} ->
+        json(conn, %{link_url: URLs.base(conn) <> "/app-link/" <> token, expires_in: expires_in})
+
+      {:error, :already_linked} ->
+        Errors.send_error(conn, 409, "already_linked", "this person is already linked")
+
+      {:error, :not_a_person} ->
+        Errors.send_error(conn, 422, "invalid", "there's no person to link")
+    end
+  end
+
+  defp conversation(conn) do
+    %{org: org, token: token} = conn.assigns.app_auth
+    Conversations.of_app(org.id, token.conversation_id)
+  end
+end

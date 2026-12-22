@@ -59,7 +59,7 @@ defmodule Bree.Agents do
 
   @doc """
   Sends a message to an agent as `principal`. `source` is `"human"`,
-  `"front_agent"` or `"core"`. `conversation:` is where it was said: a front
+  `"front_agent"`, `"core"` or `"app"`. `conversation:` is where it was said: a front
   agent's own conversation, or for a task, the conversation its outcome goes
   to (none when sent to the task directly). With `key:`, the agent is sent the
   message once, however often this is called.
@@ -92,7 +92,7 @@ defmodule Bree.Agents do
           principal_id: principal.id,
           agent_id: agent.id,
           subject: message,
-          data: %{source: source}
+          data: Map.new([source: source] ++ Keyword.take(opts, [:via]))
         )
 
         broadcast(agent.id, {:message, message.id})

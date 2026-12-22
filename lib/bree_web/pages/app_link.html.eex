@@ -1,0 +1,21 @@
+<h1>Link your account?</h1>
+<p class="lead">This joins a sign-in from the app <strong><%= @app.name %></strong> to your Bree account, in <%= @org.name %> and everywhere else that app is used.</p>
+<dl>
+  <dt>App</dt><dd><%= @app.name %></dd>
+  <dt>Name there</dt><dd><%= @identity.login || "none given" %></dd>
+  <dt>Id there</dt><dd><%= @identity.subject %></dd>
+  <%= if @user do %><dt>Signed in as</dt><dd><%= @user.name %></dd><% end %>
+</dl>
+<div class="note">Confirm only if that's you. The app will be able to speak for your account in its own conversations.</div>
+<%= if @user do %>
+  <form method="post" action="/app-link/<%= @token %>/confirm">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+    <button class="primary" type="submit">Link to <%= @user.name %></button>
+  </form>
+  <form method="post" action="/signout" style="margin-top:18px">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf %>">
+    <button class="linkish" type="submit">Not you? Sign out</button>
+  </form>
+<% else %>
+  <a class="button primary" href="/app-link/<%= @token %>/signin">Sign in to continue</a>
+<% end %>

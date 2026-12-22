@@ -21,6 +21,10 @@ defmodule BreeWeb.Router do
     plug BreeWeb.Plugs.ApiAuth
   end
 
+  pipeline :app_auth do
+    plug BreeWeb.Plugs.AppAuth
+  end
+
   pipeline :org do
     plug BreeWeb.Plugs.OrgScope
   end
@@ -31,6 +35,16 @@ defmodule BreeWeb.Router do
     post "/auth/device", AuthController, :device
     post "/auth/token", AuthController, :token
     post "/auth/revoke", AuthController, :revoke
+    post "/apps/token", AppTokenController, :token
+  end
+
+  scope "/api/v0/app", BreeWeb.Api do
+    pipe_through [:api, :app_auth]
+
+    get "/conversation", AppConversationController, :show
+    post "/conversation/messages", AppConversationController, :message
+    get "/conversation/events", AppConversationController, :events
+    post "/link", AppConversationController, :link
   end
 
   scope "/api/v0", BreeWeb.Api do
@@ -148,6 +162,14 @@ defmodule BreeWeb.Router do
     get "/approvals/:id", ApprovalController, :show
     post "/approvals/:id/approve", ApprovalController, :approve
     post "/approvals/:id/decline", ApprovalController, :decline
+    get "/apps", AppController, :index
+    post "/apps", AppController, :create
+    get "/apps/:name", AppController, :show
+    patch "/apps/:name", AppController, :update
+    put "/apps/:name/access", AppController, :put_access
+    delete "/apps/:name/access", AppController, :delete_access
+    post "/apps/:name/disable", AppController, :disable
+    post "/apps/:name/enable", AppController, :enable
   end
 
   # Extension workers' actions (ADR 0030), authenticated by a delivery's lease token.
@@ -212,6 +234,9 @@ defmodule BreeWeb.Router do
     get "/invite/:token", InviteController, :show
     get "/invite/:token/signin", InviteController, :sign_in
     post "/invite/:token/accept", InviteController, :accept
+    get "/app-link/:token", AppLinkController, :show
+    get "/app-link/:token/signin", AppLinkController, :sign_in
+    post "/app-link/:token/confirm", AppLinkController, :confirm
     get "/signin", SignInController, :new
     get "/signin/done", SignInController, :done
     post "/signout", SignInController, :delete
