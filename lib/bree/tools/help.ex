@@ -56,9 +56,11 @@ defmodule Bree.Tools.Help do
 
   @impl true
   def call(%{agent: %{app_id: app_id}} = ctx, _args) when app_id != nil do
+    specs = Enum.map(Bree.Tools.list(ctx), &Bree.Tools.spec/1)
+    usable = Bree.Tools.Policy.usable(ctx, Enum.map(specs, & &1.name))
+
     entries =
-      for tool <- Bree.Tools.list(ctx) do
-        spec = Bree.Tools.spec(tool)
+      for spec <- specs, MapSet.member?(usable, spec.name) do
         %{"name" => spec.name, "description" => spec.description}
       end
 
@@ -66,8 +68,8 @@ defmodule Bree.Tools.Help do
      %{
        "entries" => entries,
        "note" =>
-         "These are all the tools you have in this app's conversation. " <>
-           "Anything else isn't possible here: say so plainly."
+         "These are the tools you can use right now in this app's conversation. " <>
+           "Anything else isn't possible now: say so plainly."
      }}
   end
 

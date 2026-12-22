@@ -26,7 +26,9 @@ defmodule Bree.Tools.Policy do
 
   With nothing configured, every offered tool may be called. A denied tool
   isn't listed; an `ask` tool is, and its calls wait for a person
-  (`Bree.Tools.Approvals`).
+  (`Bree.Tools.Approvals`). A connected app's conversation lists the same
+  tools whoever is acting, or nobody: all but those denied to everyone. Who
+  may use one is decided when it's called.
 
   Owners change it; each change is audited and on the activity feed.
   """
@@ -177,7 +179,7 @@ defmodule Bree.Tools.Policy do
   """
   @spec check(Context.t(), String.t(), map) :: :ok | {:error, String.t()} | {:ask, decision}
   def check(%Context{} = ctx, tool, _args) do
-    d = called(ctx, tool, decided(ctx, load(ctx.org.id), tool, facts(ctx)))
+    d = verdict(ctx, load(ctx.org.id), tool, facts(ctx))
 
     case d.outcome do
       "allow" -> :ok
@@ -186,12 +188,27 @@ defmodule Bree.Tools.Policy do
     end
   end
 
-  @doc "Which of `names` the caller may see listed: those not denied."
+  @doc """
+  Which of `names` the caller may see listed: those not denied. In a connected
+  app's conversation, those not denied to everyone, whoever is acting.
+  """
+  def listable(%Context{agent: %{app_id: nil}} = ctx, names), do: usable(ctx, names)
+
   def listable(%Context{} = ctx, names) do
     policy = load(ctx.org.id)
-    facts = facts(ctx)
-    MapSet.new(for n <- names, decided(ctx, policy, n, facts).outcome != "deny", do: n)
+    facts = %{facts(ctx) | role: nil}
+    MapSet.new(for n <- names, decide(policy, n, facts).outcome != "deny", do: n)
   end
+
+  @doc "Which of `names` the caller may call now, or ask to."
+  def usable(%Context{} = ctx, names) do
+    policy = load(ctx.org.id)
+    facts = facts(ctx)
+    MapSet.new(for n <- names, verdict(ctx, policy, n, facts).outcome != "deny", do: n)
+  end
+
+  defp verdict(ctx, policy, tool, facts),
+    do: called(ctx, tool, decided(ctx, policy, tool, facts))
 
   defp decided(%Context{agent: %{app_id: nil}}, policy, tool, facts),
     do: decide(policy, tool, facts)
@@ -210,7 +227,7 @@ defmodule Bree.Tools.Policy do
     do: refused(d, "it would ask the owners, who may not see this conversation")
 
   defp in_app(%{outcome: "allow"} = d, %{principal: %{kind: "human"}} = ctx, tool) do
-    if app_tool?(tool) and not unasked?(ctx, tool),
+    if app_tool?(tool) and not listed?(ctx, tool, :tools_without_asking),
       do: %{
         d
         | outcome: "ask",
@@ -223,17 +240,33 @@ defmodule Bree.Tools.Policy do
 
   defp in_app(d, _ctx, _tool), do: d
 
-  defp called(%Context{agent: %{app_id: app_id}, principal: nil}, tool, d) when app_id != nil do
-    if app_tool?(tool), do: refused(d, "nobody is directing your work right now"), else: d
+  defp called(%Context{agent: %{app_id: nil}}, _tool, d), do: d
+
+  defp called(ctx, tool, d) do
+    case app_tool?(tool) && barred(ctx, tool) do
+      why when is_binary(why) -> refused(d, why)
+      _ -> d
+    end
   end
 
-  defp called(_ctx, _tool, d), do: d
+  defp barred(%{principal: nil}, _tool), do: "nobody is directing your work right now"
+
+  defp barred(%{principal: %{kind: "human"}} = ctx, tool) do
+    unless listed?(ctx, tool, :tools), do: "only the app may use it, acting as itself"
+  end
+
+  defp barred(%{principal: %{kind: "app"}} = ctx, tool) do
+    unless listed?(ctx, tool, :unattended_tools),
+      do: "the app may use it only while a person is here"
+  end
+
+  defp barred(_ctx, _tool), do: "only a person or the app may use it"
 
   defp refused(d, why), do: %{d | outcome: "deny", why: why, approvers: nil, timeout_seconds: nil}
 
   defp app_tool?(tool), do: String.contains?(tool, "__")
 
-  defp unasked?(%Context{org: org, agent: agent}, tool) do
+  defp listed?(%Context{org: org, agent: agent}, tool, list) do
     [_server, local] = String.split(tool, "__", parts: 2)
 
     access =
@@ -241,7 +274,7 @@ defmodule Bree.Tools.Policy do
         Repo.get_by(Bree.Apps.Access, org_id: org.id, app_id: agent.app_id)
       end)
 
-    access != nil and local in access.tools_without_asking
+    access != nil and local in Map.fetch!(access, list)
   end
 
   ## Settings and switches

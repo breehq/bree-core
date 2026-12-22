@@ -498,8 +498,8 @@ defmodule Bree.MCP.Servers do
 
   @doc """
   The connected app's tools for an agent in its conversation, as tool maps:
-  those the organization listed for whoever the agent acts for (ADR 0039).
-  None once the app is off or disabled.
+  those the organization listed for a person or for the app itself, whoever
+  the agent acts for (ADR 0039). None once the app is off or disabled.
   """
   def app_tools(%Context{org: org, agent: agent, principal: principal}) do
     Repo.with_org(org.id, fn ->
@@ -508,7 +508,7 @@ defmodule Bree.MCP.Servers do
            %Server{} = server <-
              Repo.get_by(Server, org_id: org.id, name: app.name, auth: "app") do
         server = %{server | url: app.mcp_url}
-        listed = listed(access, principal)
+        listed = access.tools ++ access.unattended_tools
         caller = principal || Tokens.holder(org.id, agent.conversation_id)
         tools = tools(server, {agent.conversation_id, caller})
         tool_maps(server, Enum.filter(tools, &(&1["name"] in listed)))
@@ -517,11 +517,6 @@ defmodule Bree.MCP.Servers do
       end
     end)
   end
-
-  defp listed(access, nil), do: access.tools ++ access.unattended_tools
-  defp listed(access, %Principal{kind: "human"}), do: access.tools
-  defp listed(access, %Principal{kind: "app"}), do: access.unattended_tools
-  defp listed(_access, _principal), do: []
 
   defp tool_maps(server, tools) do
     for tool <- tools do

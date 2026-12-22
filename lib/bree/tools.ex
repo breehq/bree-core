@@ -30,7 +30,7 @@ defmodule Bree.Tools do
       Bree.MCP.Servers.app_tools(ctx)
   end
 
-  @doc "The offered tools the organization's policy doesn't deny, as the agent lists them."
+  @doc "The offered tools the policy lets the agent list (see `Bree.Tools.Policy.listable/2`)."
   def list(%Context{} = ctx) do
     tools = offered(ctx)
     allowed = Bree.Tools.Policy.listable(ctx, Enum.map(tools, &spec(&1).name))

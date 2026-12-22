@@ -109,17 +109,17 @@ defmodule BreeWeb.AppAgentTest do
 
       %{ctx: ctx} = person!(c, "grace")
 
-      assert Enum.sort(names(c, ctx)) ==
-               Enum.sort(["bree_help", "whoami", tool(c, "echo"), tool(c, "add")])
+      assert Enum.sort(names(c, ctx)) == every_tool(c)
 
-      for name <- ["list_repositories", "tool_policy", "ext__echo", tool(c, "whoami")] do
+      for name <- ["list_repositories", "tool_policy", "ext__echo"] do
         assert {:error, :unknown_tool} = call(c, ctx, name, %{})
       end
 
       assert {:ok, %{"entries" => entries}} =
                call(c, ctx, "bree_help", %{"question" => "repositories"})
 
-      assert Enum.sort(Enum.map(entries, & &1["name"])) == Enum.sort(names(c, ctx))
+      assert Enum.sort(Enum.map(entries, & &1["name"])) ==
+               every_tool(c) -- [tool(c, "whoami")]
 
       instructions = in_org(c, fn -> BreeWeb.MCP.instructions(ctx) end)
       assert instructions =~ tool(c, "echo")
@@ -132,10 +132,91 @@ defmodule BreeWeb.AppAgentTest do
       refute prompt =~ "list_repositories"
     end
 
-    test "the app as itself gets only the unattended tools", c do
-      %{ctx: ctx} = itself!(c)
-      assert Enum.sort(names(c, ctx)) == Enum.sort(["bree_help", "whoami", tool(c, "whoami")])
-      assert {:error, :unknown_tool} = call(c, ctx, tool(c, "echo"), %{"text" => "x"})
+    defp every_tool(c),
+      do:
+        Enum.sort([
+          "bree_help",
+          "whoami",
+          tool(c, "echo"),
+          tool(c, "add"),
+          tool(c, "whoami")
+        ])
+
+    defp helped(c, ctx) do
+      {:ok, %{"entries" => entries}} = call(c, ctx, "bree_help", %{"question" => "tools"})
+      Enum.sort(Enum.map(entries, & &1["name"]))
+    end
+
+    test "the list is the same whoever is acting, and each call is by who is", c do
+      app = itself!(c)
+      assert Enum.sort(names(c, app.ctx)) == every_tool(c)
+      assert helped(c, app.ctx) == Enum.sort(["bree_help", "whoami", tool(c, "whoami")])
+      flush()
+
+      assert {:error, message} = call(c, app.ctx, tool(c, "echo"), %{"text" => "x"})
+      assert message =~ "the app may use it only while a person is here"
+      refute_received {:test_mcp, "tools/call", _, _}
+
+      person = person!(c, "grace")
+      say(person.token, "hello") |> taken_in(c)
+      nobody = %{person.ctx | principal: nil}
+
+      for ctx <- [app.ctx, person.ctx, nobody] do
+        assert Enum.sort(names(c, ctx)) == every_tool(c)
+        instructions = in_org(c, fn -> BreeWeb.MCP.instructions(ctx) end)
+        for name <- every_tool(c), do: assert(instructions =~ name)
+      end
+
+      assert helped(c, person.ctx) == every_tool(c) -- [tool(c, "whoami")]
+      assert helped(c, nobody) == ["bree_help", "whoami"]
+      flush()
+
+      assert {:ok, _} = call(c, person.ctx, tool(c, "echo"), %{"text" => "x"})
+
+      assert_received {:test_mcp, "tools/call", _,
+                       %{"authorization" => "Bearer credential-of-grace"}}
+
+      assert {:error, message} = call(c, person.ctx, tool(c, "whoami"), %{})
+      assert message =~ "only the app may use it, acting as itself"
+      assert {:error, message} = call(c, nobody, tool(c, "echo"), %{"text" => "x"})
+      assert message =~ "nobody is directing"
+      refute_received {:test_mcp, "tools/call", _, _}
+
+      outcomes =
+        in_org(c, fn ->
+          Repo.all(
+            from e in Bree.Audit.Event,
+              where: e.action == "tool.call",
+              select: {fragment("?->>'tool'", e.data), fragment("?->>'outcome'", e.data)}
+          )
+        end)
+
+      for name <- [tool(c, "echo"), tool(c, "whoami")] do
+        assert {name, "denied"} in outcomes
+      end
+    end
+
+    test "a tool the policy denies outright is listed for nobody", c do
+      in_org(c, fn ->
+        for attrs <- [
+              %{"tool" => tool(c, "echo"), "outcome" => "deny"},
+              %{"tool" => "whoami", "outcome" => "deny"},
+              %{"tool" => tool(c, "add"), "outcome" => "deny", "roles" => ["owner"]},
+              %{"tool" => tool(c, "whoami"), "outcome" => "ask"}
+            ] do
+          {:ok, _} = Bree.Tools.Policy.add_rule(c.owner, attrs)
+        end
+      end)
+
+      app = itself!(c)
+      person = person!(c, "grace")
+      nobody = %{person.ctx | principal: nil}
+      owner = %{person.ctx | principal: c.owner.principal}
+
+      for ctx <- [app.ctx, person.ctx, nobody, owner] do
+        assert Enum.sort(names(c, ctx)) ==
+                 Enum.sort(["bree_help", tool(c, "add"), tool(c, "whoami")])
+      end
     end
 
     test "no other agent gets an app's tools", c do
