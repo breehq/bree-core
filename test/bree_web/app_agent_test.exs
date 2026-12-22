@@ -575,6 +575,25 @@ defmodule BreeWeb.AppAgentTest do
       refute_received {:activity, %{kind: "approval.requested"}}
       in_org(c, fn -> refute Repo.exists?(Bree.Approvals.Approval) end)
     end
+
+    test "a rule asking about everything refuses with nobody directing the agent", c do
+      app = itself!(c)
+      {:ok, _} = allow(c, %{"tool" => "*", "outcome" => "ask"})
+      nobody = %{app.ctx | principal: nil}
+
+      for ctx <- [app.ctx, nobody],
+          {name, args} <- [
+            {"whoami", %{}},
+            {"bree_help", %{"question" => "tools"}},
+            {tool(c, "whoami"), %{}}
+          ] do
+        assert {:error, message} = call(c, ctx, name, args)
+        assert message =~ "policy"
+      end
+
+      refute_received {:activity, %{kind: "approval.requested"}}
+      in_org(c, fn -> refute Repo.exists?(Bree.Approvals.Approval) end)
+    end
   end
 
   describe "the sandbox" do

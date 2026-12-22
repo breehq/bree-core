@@ -22,7 +22,8 @@ defmodule Bree.Tools.Policy do
   In a connected app's conversation (ADR 0039) the organization's decision
   comes first and can only get stricter: an app's tool not listed to run
   without asking asks the person, a rule asking `owners` refuses, the role of
-  the person adds nothing, and with nobody but the app to ask, asking refuses.
+  the person adds nothing, and with nobody but the app to ask, or nobody at
+  all, asking refuses.
 
   With nothing configured, every offered tool may be called. A denied tool
   isn't listed; an `ask` tool is, and its calls wait for a person
@@ -220,8 +221,9 @@ defmodule Bree.Tools.Policy do
     |> in_app(ctx, tool)
   end
 
-  defp in_app(%{outcome: "ask"} = d, %{principal: %{kind: "app"}}, _tool),
-    do: refused(d, "it would ask, and nobody is there to answer")
+  defp in_app(%{outcome: "ask"} = d, %{principal: principal}, _tool)
+       when is_nil(principal) or principal.kind == "app",
+       do: refused(d, "it would ask, and nobody is there to answer")
 
   defp in_app(%{outcome: "ask", approvers: "owners"} = d, _ctx, _tool),
     do: refused(d, "it would ask the owners, who may not see this conversation")
