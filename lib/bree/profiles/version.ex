@@ -1,7 +1,7 @@
 defmodule Bree.Profiles.Version do
   @moduledoc """
-  One published version of a profile: the whole of it. A row never changes,
-  which the database enforces.
+  One published version of a profile: the whole of it. What it says never
+  changes: nothing updates it but `withdrawn_at`.
   """
   use Bree.Schema
 
@@ -17,6 +17,7 @@ defmodule Bree.Profiles.Version do
     field :tools, {:array, :string}
     field :model, :string
     field :delegates, :boolean, default: false
+    field :withdrawn_at, :utc_datetime_usec
     timestamps(updated_at: false)
   end
 end

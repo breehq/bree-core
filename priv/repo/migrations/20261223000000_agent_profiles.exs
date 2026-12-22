@@ -32,23 +32,11 @@ defmodule Bree.Repo.Migrations.AgentProfiles do
       add :tools, {:array, :string}
       add :model, :string
       add :delegates, :boolean, null: false, default: false
+      add :withdrawn_at, :utc_datetime_usec
       timestamps(type: :utc_datetime_usec, updated_at: false)
     end
 
     create unique_index(:profile_versions, [:profile_id, :number])
-
-    execute """
-    CREATE FUNCTION bree_unchangeable() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN
-      RAISE EXCEPTION 'rows of % never change', TG_TABLE_NAME;
-    END
-    $$
-    """
-
-    execute """
-    CREATE TRIGGER profile_versions_unchangeable BEFORE UPDATE ON profile_versions
-    FOR EACH ROW EXECUTE FUNCTION bree_unchangeable()
-    """
 
     create table(:profile_additions, primary_key: false) do
       add :id, :uuid, primary_key: true

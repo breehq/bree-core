@@ -64,12 +64,22 @@ defmodule BreeWeb.ProfilesApiTest do
     assert "profile.version_published" in actions and "profile.activated" in actions
   end
 
-  test "a version never changes", c do
+  test "publishing and activating leave earlier versions as they were", c do
     publish(c, "support") |> json_response(201)
 
-    assert_raise Postgrex.Error, ~r/never change/, fn ->
-      Repo.with_org(c.org.id, fn -> Repo.update_all(Version, set: [instructions: "other"]) end)
+    first = fn ->
+      Repo.with_org(c.org.id, fn -> Repo.get_by!(Version, number: 1) end)
+      |> Map.from_struct()
     end
+
+    before = first.()
+    publish(c, "support", profile(%{"instructions" => "Other."})) |> json_response(201)
+
+    for n <- [1, 2],
+        do:
+          api(c, :post, "/profiles/support/versions/#{n}/activate", %{}) |> json_response(200)
+
+    assert first.() == before
   end
 
   test "only an owner publishes, activates and sets", c do
