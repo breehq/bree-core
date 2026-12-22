@@ -456,7 +456,7 @@ defmodule Bree.Catalog.Capabilities do
         "bree profiles push",
         "bree profiles activate",
         "bree profiles withdraw",
-        "bree profiles trial",
+        "bree profiles try",
         "bree profiles addition",
         "bree profiles default",
         "bree profiles channel"
