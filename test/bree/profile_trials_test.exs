@@ -249,4 +249,16 @@ defmodule Bree.ProfileTrialsTest do
     Repo.update_all(where(Trial, id: ^id), set: [expires_at: DateTime.utc_now()])
     assert {:error, {:claim, :version}} = exchange(c, app, %{"version" => 2})
   end
+
+  test "an organization that used profiles can still be deleted", c do
+    two_versions!(c)
+    %{"trial" => %{"id" => id}} = trial(c, %{}) |> json_response(201)
+    finished!(c, id)
+    TestApp.stop_agents()
+
+    Repo.system(fn -> Repo.delete!(c.org) end)
+
+    assert Repo.system(fn -> Repo.aggregate(Bree.Profiles.Version, :count) end) == 0
+    assert Repo.system(fn -> Repo.aggregate(Trial, :count) end) == 0
+  end
 end
