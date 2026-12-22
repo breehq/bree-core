@@ -11,7 +11,7 @@ defmodule Bree.Agents.Provisioner do
 
   alias Bree.Agents.{Agent, Instructions}
   alias Bree.Git.Repository
-  alias Bree.Repo
+  alias Bree.{Profiles, Repo}
 
   @doc """
   The agent's egress rules and runner session, or why it can't run. Options
@@ -194,6 +194,13 @@ defmodule Bree.Agents.Provisioner do
       mcp_servers: mcp_servers(agent),
       mcp_tool_timeout_s: Bree.Tools.Approvals.longest_call_s()
     }
+    |> Map.merge(prompt_mode(agent))
+  end
+
+  defp prompt_mode(agent) do
+    if Profiles.delegates?(Profiles.of(agent)),
+      do: %{},
+      else: %{system_prompt_mode: "override"}
   end
 
   # The placeholder header is replaced by the egress gateway with the sandbox's JWT.
