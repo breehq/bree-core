@@ -694,4 +694,83 @@ defmodule BreeWeb.AppAgentTest do
       refute Enum.any?(audit, &(&1.action == "tool.call" and Map.has_key?(&1.data, "error")))
     end
   end
+
+  describe "ending" do
+    setup c do
+      Bree.Activity.subscribe(c.org.id)
+      test = self()
+
+      Mox.stub(Bree.RunnerMock, :send_acp, fn _, message ->
+        send(test, {:acp, message})
+        {:ok, %{}}
+      end)
+
+      :ok
+    end
+
+    defp working!(c, ctx) do
+      TestApp.stop_agents()
+
+      in_org(c, fn ->
+        ctx.agent
+        |> Bree.Agents.update_agent!(status: "ready", acp_session_id: "session-1")
+
+        for status <- ["sent", "queued"] do
+          Repo.insert!(%Bree.Conversations.Message{
+            org_id: c.org.id,
+            conversation_id: ctx.agent.conversation_id,
+            agent_id: ctx.agent.id,
+            principal_id: ctx.principal.id,
+            source: "human",
+            body: status,
+            status: status,
+            sent_at: if(status == "sent", do: DateTime.utc_now())
+          })
+        end
+      end)
+    end
+
+    defp statuses(c, ctx) do
+      in_org(c, fn ->
+        Repo.all(
+          from m in Bree.Conversations.Message,
+            where: m.agent_id == ^ctx.agent.id,
+            order_by: m.inserted_at,
+            select: m.status
+        )
+      end)
+    end
+
+    for {what, ending} <- [disabled: :disable, "turned off": :remove_access] do
+      test "an app #{what} stops its agent, drops what's queued and ends what's asked", c do
+        a = person!(c, "grace")
+        names(c, a.ctx)
+        test = self()
+
+        task =
+          Task.async(fn ->
+            send(test, {:called, call(c, a.ctx, tool(c, "add"), %{"a" => 1, "b" => 2})})
+          end)
+
+        assert_receive {:activity, %{kind: "approval.requested", approval_id: id}}, 2_000
+        working!(c, a.ctx)
+
+        {:ok, _} = apply(Apps, unquote(ending), [c.owner, c.app.name])
+
+        assert_receive {:called, {:error, _}}, 2_000
+        Task.await(task)
+        assert_receive {:acp, %{method: "session/cancel"}}, 2_000
+        refute_received {:acp, %{method: "session/prompt"}}
+        assert statuses(c, a.ctx) == ["sent", "cancelled"]
+
+        in_org(c, fn ->
+          assert Repo.get!(Bree.Approvals.Approval, id).status == "ended"
+          refute Repo.exists?(Credential)
+        end)
+
+        assert as_app(a.token) |> get("/api/v0/app/approvals") |> response(401)
+        assert [] == names(c, a.ctx) -- ["bree_help", "whoami"]
+      end
+    end
+  end
 end

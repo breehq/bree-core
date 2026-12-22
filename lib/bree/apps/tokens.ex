@@ -6,12 +6,27 @@ defmodule Bree.Apps.Tokens do
   """
 
   import Ecto.Query
-  alias Bree.{Accounts, Agents, Apps, Audit, Conversations, People, Repo, Scope, Secrets}
+  require Logger
+
+  alias Bree.{
+    Accounts,
+    Agents,
+    Apps,
+    Approvals,
+    Audit,
+    Conversations,
+    People,
+    Repo,
+    Scope,
+    Secrets
+  }
+
   alias Bree.Accounts.{Organization, Principal}
   alias Bree.Agents.Agent
+  alias Bree.Approvals.Approval
   alias Bree.Apps.{Access, AccessToken, App, Assertion, AssertionUse, Credential, Link}
   alias Bree.Auth.Secret
-  alias Bree.Conversations.Message
+  alias Bree.Conversations.{Conversation, Message}
 
   @ttl 900
   @prefix "bree_app_"
@@ -263,7 +278,8 @@ defmodule Bree.Apps.Tokens do
 
   @doc """
   Deletes an app's tokens, credentials and links, in one organization or in
-  all, and ends their event streams.
+  all, ends their event streams, closes its pending approvals and stops its
+  agents' work, dropping their queued messages.
   """
   def revoke(app_id, org_id \\ nil) do
     tokens = of_app(AccessToken, app_id, org_id)
@@ -281,6 +297,38 @@ defmodule Bree.Apps.Tokens do
     Repo.delete_all(of_app(Credential, app_id, org_id))
     Repo.delete_all(of_app(Link, app_id, org_id))
     Enum.each(agent_ids, &Agents.broadcast(&1, :app_token_revoked))
+    end_approvals(app_id, org_id)
+    stop_agents(app_id, org_id)
+  end
+
+  defp end_approvals(app_id, org_id) do
+    pending =
+      from a in Approval,
+        join: c in Conversation,
+        on: c.id == a.conversation_id,
+        where: c.app_id == ^app_id and a.status == "pending",
+        lock: "FOR UPDATE"
+
+    pending =
+      if org_id, do: where(pending, [a], a.org_id == ^org_id), else: pending
+
+    for approval <- Repo.all(pending), do: Approvals.close!(approval, "ended")
+  end
+
+  defp stop_agents(app_id, org_id) do
+    for agent <- Repo.all(of_app(Agent, app_id, org_id)), Agents.busy?(agent.id) do
+      Agents.drop_queued(agent)
+      Repo.after_commit(fn -> cancel_work(agent) end)
+    end
+  end
+
+  defp cancel_work(agent) do
+    with {:error, why} <- Agents.Server.stop(agent) do
+      Logger.error("couldn't stop an app's agent: #{why}",
+        org_id: agent.org_id,
+        agent_id: agent.id
+      )
+    end
   end
 
   @doc "Deletes the credentials stored for an app."

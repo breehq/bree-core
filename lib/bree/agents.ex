@@ -107,14 +107,21 @@ defmodule Bree.Agents do
 
   @doc "Stops the agent's work in progress and drops the messages it hasn't taken in."
   def stop(%Agent{} = agent, %Principal{} = principal) do
-    Audit.record!(agent.org_id, "agent.stopped", principal_id: principal.id, agent_id: agent.id)
+    drop_queued(agent, principal)
+    Server.stop(agent)
+  end
+
+  @doc "Records that the agent is stopped and drops the messages it hasn't taken in."
+  def drop_queued(%Agent{} = agent, principal \\ nil) do
+    Audit.record!(agent.org_id, "agent.stopped",
+      principal_id: principal && principal.id,
+      agent_id: agent.id
+    )
 
     Repo.update_all(
       from(m in Message, where: m.agent_id == ^agent.id and m.status == "queued"),
       set: [status: "cancelled"]
     )
-
-    Server.stop(agent)
   end
 
   def queued_messages(agent_id) do

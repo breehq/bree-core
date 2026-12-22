@@ -5,7 +5,7 @@ defmodule Bree.Apps do
   app, and each organization's owner turns an app on with its tool lists.
   Turning it on adds an MCP server with auth `app`, which only the
   registration changes. Disabling an app, or turning it off, ends its tokens,
-  stored credentials and event streams at once.
+  stored credentials, event streams, pending approvals and agents' work at once.
   """
 
   import Ecto.Query
