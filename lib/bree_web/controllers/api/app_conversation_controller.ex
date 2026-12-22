@@ -29,6 +29,15 @@ defmodule BreeWeb.Api.AppConversationController do
 
     case Agents.send_message(c.front_agent, principal, params["body"] || "", source, via: "app") do
       {:ok, m} ->
+        %{org: org, app: app} = conn.assigns.app_auth
+
+        Bree.Activity.publish(org.id, "app.message", %{
+          conversation_id: c.id,
+          app: app.name,
+          from: principal.name,
+          bytes: byte_size(m.body)
+        })
+
         conn |> put_status(202) |> json(%{message: JSON.render(m)})
 
       {:error, %Ecto.Changeset{} = cs} ->

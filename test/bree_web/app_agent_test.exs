@@ -533,4 +533,165 @@ defmodule BreeWeb.AppAgentTest do
       assert message =~ "policy"
     end
   end
+
+  describe "who reads" do
+    setup c do
+      Bree.Activity.subscribe(c.org.id)
+      Mox.stub(Bree.SubstrateMock, :list_actors, fn _ -> {:ok, []} end)
+      Mox.stub(Bree.SubstrateMock, :list_workers, fn -> {:ok, []} end)
+      {member_user, member} = Bree.Fixtures.member!(c.org, "bob")
+      %{member: member, member_user: member_user}
+    end
+
+    defp as_user(user, org) do
+      build_conn()
+      |> put_req_header("authorization", "Bearer " <> Bree.Fixtures.token!(user))
+      |> put_req_header("bree-org", org.slug)
+    end
+
+    defp published(acc \\ []) do
+      receive do
+        {:activity, event} -> published([event | acc])
+      after
+        0 -> acc
+      end
+    end
+
+    defp everything(value), do: inspect(value, limit: :infinity, printable_limit: :infinity)
+
+    test "members see nothing, owners see that it happened and never what was said", c do
+      a = person!(c, "grace")
+      say(a.token, "secret-message")
+
+      test = self()
+
+      task =
+        Task.async(fn ->
+          send(
+            test,
+            {:called,
+             call(c, a.ctx, tool(c, "add"), %{"a" => 1, "b" => 2, "note" => "secret-argument"})}
+          )
+        end)
+
+      assert_receive {:activity, %{kind: "approval.requested", approval_id: id}} = asked, 2_000
+      send(self(), asked)
+      conversation = a.ctx.agent.conversation_id
+
+      for path <- [
+            "/api/v0/conversations/#{conversation}",
+            "/api/v0/conversations/#{conversation}/events",
+            "/api/v0/approvals/#{id}"
+          ] do
+        assert as_user(c.member_user, c.org) |> get(path) |> response(404)
+      end
+
+      assert %{"approvals" => []} =
+               as_user(c.member_user, c.org) |> get("/api/v0/approvals") |> json_response(200)
+
+      assert as_user(c.member_user, c.org)
+             |> post("/api/v0/approvals/#{id}/approve")
+             |> json_response(404)
+
+      assert as_user(c.member_user, c.org) |> get("/api/v0/activity") |> json_response(403)
+
+      assert %{"approval" => shown} =
+               as_user(c.user, c.org) |> get("/api/v0/approvals/#{id}") |> json_response(200)
+
+      assert %{
+               "details" => nil,
+               "context" => nil,
+               "summary" => "",
+               "withheld" => true,
+               "may_decide" => false,
+               "options" => [],
+               "status" => "pending"
+             } = shown
+
+      assert shown["title"] == "Call " <> tool(c, "add")
+
+      listed =
+        as_user(c.user, c.org)
+        |> get("/api/v0/approvals?conversation=#{conversation}")
+        |> json_response(200)
+
+      refute everything(listed) =~ "secret-"
+
+      for decision <- ["approve", "decline"] do
+        assert as_user(c.user, c.org)
+               |> post("/api/v0/approvals/#{id}/#{decision}")
+               |> json_response(403)
+      end
+
+      in_org(c, fn ->
+        owner_as_decider = %{c.owner.principal | id: a.ctx.principal.id}
+
+        assert {:error, {:forbidden, _}} =
+                 Bree.Approvals.decide(Bree.Scope.new(c.org, owner_as_decider), id, :decline)
+      end)
+
+      assert as_app(a.token)
+             |> post("/api/v0/app/approvals/#{id}/approve")
+             |> json_response(200)
+
+      assert_receive {:called, _}, 2_000
+      Task.await(task)
+
+      in_org(c, fn ->
+        assert [%{id: ^conversation, resource: "record-1", audience: "staff"}] =
+                 Bree.Activity.snapshot(c.org).app_conversations
+
+        run = Bree.Agents.start_run!(a.ctx.agent)
+        Bree.Agents.end_run!(run, status: "failed", error: "secret-error")
+
+        Bree.Activity.agent_entry(
+          a.ctx.agent,
+          %{
+            "message" => %{
+              "params" => %{
+                "update" => %{
+                  "sessionUpdate" => "tool_call",
+                  "toolCallId" => "t1",
+                  "title" => "Reading secret-title"
+                }
+              }
+            }
+          },
+          run.id
+        )
+
+        snapshot = Bree.Activity.snapshot(c.org)
+        assert snapshot.conversations == []
+        refute everything(snapshot) =~ "secret-"
+      end)
+
+      events = published()
+      assert Enum.any?(events, &match?(%{kind: "app.message", from: "grace"}, &1))
+      assert Enum.any?(events, &match?(%{kind: "agent.tool", title: "a tool"}, &1))
+      assert Enum.any?(events, &match?(%{kind: "run.ended"}, &1))
+      refute everything(events) =~ "secret-"
+
+      audit = in_org(c, fn -> Repo.all(Bree.Audit.Event) end)
+      assert [%{data: data}] = Enum.filter(audit, &(&1.action == "tool.call"))
+      assert data["tool"] == tool(c, "add")
+      assert data["argument_bytes"] > 0
+      refute everything(audit) =~ "secret-"
+    end
+
+    test "a refused call leaves no argument or error text in the audit or the log", c do
+      a = person!(c, "grace")
+      names(c, a.ctx)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          call(c, a.ctx, tool(c, "echo"), %{"text" => 1})
+          call(c, a.ctx, "nope", %{"text" => "secret-argument"})
+        end)
+
+      refute log =~ "secret-argument"
+      audit = in_org(c, fn -> Repo.all(Bree.Audit.Event) end)
+      refute everything(audit) =~ "secret-"
+      refute Enum.any?(audit, &(&1.action == "tool.call" and Map.has_key?(&1.data, "error")))
+    end
+  end
 end

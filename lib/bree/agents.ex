@@ -190,10 +190,18 @@ defmodule Bree.Agents do
       agent_id: run.agent_id,
       run_id: run.id,
       status: run.status,
-      error: run.error
+      error: publishable_error(run)
     })
 
     run
+  end
+
+  defp publishable_error(%Run{error: nil}), do: nil
+
+  defp publishable_error(%Run{agent_id: agent_id, error: error}) do
+    if Repo.exists?(from a in Agent, where: a.id == ^agent_id and not is_nil(a.app_id)),
+      do: nil,
+      else: error
   end
 
   def run_messages(run_id),

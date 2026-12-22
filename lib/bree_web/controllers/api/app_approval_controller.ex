@@ -23,7 +23,7 @@ defmodule BreeWeb.Api.AppApprovalController do
         Map.take(params, ["status"])
       )
 
-    json(conn, %{approvals: Enum.map(approvals, &Approvals.view(&1, principal))})
+    json(conn, %{approvals: Enum.map(approvals, &Approvals.view_for_app(&1, principal))})
   end
 
   def approve(conn, %{"id" => id} = params), do: decide(conn, id, {:approve, params["option"]})
@@ -33,8 +33,9 @@ defmodule BreeWeb.Api.AppApprovalController do
     %{org: org, token: token, principal: principal} = conn.assigns.app_auth
 
     with {:ok, _} <- Approvals.get_for_app(org.id, token.conversation_id, principal.id, id),
-         {:ok, a} <- Approvals.decide(Scope.new(org, principal), id, decision) do
-      json(conn, %{approval: Approvals.view(a, principal)})
+         {:ok, a} <-
+           Approvals.decide(Scope.new(org, principal), id, decision, token.conversation_id) do
+      json(conn, %{approval: Approvals.view_for_app(a, principal)})
     else
       {:error, reason} -> error(conn, reason)
     end
