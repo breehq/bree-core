@@ -24,6 +24,7 @@ defmodule Bree.Conversations.Message do
     field :principal_id, :binary_id
     field :source, :string
     field :body, :string
+    field :context, :string
     field :key, :string
     field :status, :string, default: "queued"
     field :run_id, :binary_id
@@ -39,9 +40,10 @@ defmodule Bree.Conversations.Message do
 
   def changeset(message, attrs) do
     message
-    |> cast(attrs, [:body])
+    |> cast(attrs, [:body, :context])
     |> validate_required([:body, :source])
     |> validate_inclusion(:source, @sources)
     |> validate_length(:body, max: 100_000)
+    |> validate_length(:context, max: 100_000, count: :bytes)
   end
 end

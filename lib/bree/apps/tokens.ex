@@ -16,6 +16,7 @@ defmodule Bree.Apps.Tokens do
     Audit,
     Conversations,
     People,
+    Profiles,
     Repo,
     Scope,
     Secrets
@@ -54,9 +55,12 @@ defmodule Bree.Apps.Tokens do
 
     with {:ok, app, access} <- on(org, app_id),
          :ok <- use_once(org, app, claims),
-         {:ok, principal} <- acting(org, app, access, claims) do
+         {:ok, principal} <- acting(org, app, access, claims),
+         {:ok, version} <- profile(org, app, claims.profile) do
+      scope = Scope.new(org, principal)
+
       {conversation, new_front} =
-        Conversations.for_app(Scope.new(org, principal), app.id, claims.resource, claims.audience)
+        Conversations.for_app(scope, app.id, claims.resource, claims.audience, version)
 
       keep_credential(conversation, app, principal, claims)
       {token, expires_in} = create(conversation, app, principal, claims)
@@ -77,6 +81,13 @@ defmodule Bree.Apps.Tokens do
       }
 
       {:ok, {response, new_front}}
+    end
+  end
+
+  defp profile(org, app, name) do
+    case Profiles.choose_for_app(org.id, app, name) do
+      {:ok, version} -> {:ok, version}
+      {:error, _} -> {:error, {:claim, :profile}}
     end
   end
 

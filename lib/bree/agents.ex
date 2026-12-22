@@ -39,8 +39,9 @@ defmodule Bree.Agents do
       conversation_id: conversation_id,
       app_id: opts[:app_id],
       kind: kind,
+      profile_version_id: opts[:profile] && opts[:profile].id,
       harness: opts[:harness] || "claude-code",
-      model: opts[:model],
+      model: opts[:model] || (opts[:profile] && opts[:profile].model),
       sandbox_name: sandbox_name(kind),
       status: "pending"
     })
@@ -85,7 +86,7 @@ defmodule Bree.Agents do
       key: opts[:key],
       status: "queued"
     }
-    |> Message.changeset(%{body: body})
+    |> Message.changeset(%{body: body, context: opts[:context]})
     |> Repo.insert()
     |> case do
       {:ok, message} ->

@@ -2,34 +2,41 @@ defmodule Bree.Conversations do
   @moduledoc "Conversations and their front agents. Everything here is scoped to the caller's organization."
 
   import Ecto.Query
-  alias Bree.{Agents, Audit, Repo, Scope}
+  alias Bree.{Agents, Audit, Profiles, Repo, Scope}
   alias Bree.Agents.Agent
   alias Bree.Conversations.Conversation
 
-  @doc "Starts a conversation and its front agent, whose sandbox starts getting ready at once."
-  def create(%Scope{org: org, principal: principal}, attrs \\ %{}) do
-    {:ok, conversation} =
+  @doc """
+  Starts a conversation and its front agent, whose sandbox starts getting ready
+  at once. `attrs` may hold a `:title` and what `Bree.Profiles.choose/2` reads.
+  """
+  def create(%Scope{org: org, principal: principal} = scope, attrs \\ %{}) do
+    result =
       Repo.transact(fn ->
-        conversation =
-          Repo.insert!(%Conversation{
-            org_id: org.id,
-            created_by_id: principal.id,
-            title: attrs[:title] || attrs["title"]
-          })
+        with {:ok, version} <- Profiles.choose(scope, attrs) do
+          conversation =
+            Repo.insert!(%Conversation{
+              org_id: org.id,
+              created_by_id: principal.id,
+              title: attrs[:title]
+            })
 
-        Agents.create_agent!(org, conversation.id, "front")
-        {:ok, conversation}
+          Agents.create_agent!(org, conversation.id, "front", profile: version)
+          {:ok, conversation}
+        end
       end)
 
-    conversation = Repo.preload(conversation, :front_agent)
+    with {:ok, conversation} <- result do
+      conversation = Repo.preload(conversation, :front_agent)
 
-    Audit.record!(org.id, "conversation.created",
-      principal_id: principal.id,
-      subject: conversation
-    )
+      Audit.record!(org.id, "conversation.created",
+        principal_id: principal.id,
+        subject: conversation
+      )
 
-    Agents.Server.kick(conversation.front_agent)
-    {:ok, conversation}
+      Agents.Server.kick(conversation.front_agent)
+      {:ok, conversation}
+    end
   end
 
   @doc """
@@ -37,7 +44,7 @@ defmodule Bree.Conversations do
   none (ADR 0039). Returns it with the front agent to start, or nil. Run inside
   a transaction.
   """
-  def for_app(%Scope{org: org, principal: principal}, app_id, resource, audience) do
+  def for_app(%Scope{org: org, principal: principal}, app_id, resource, audience, version) do
     key = [org_id: org.id, app_id: app_id, app_resource: resource, app_audience: audience]
     now = DateTime.utc_now()
     row = Map.new(key)
@@ -60,7 +67,8 @@ defmodule Bree.Conversations do
 
     front =
       if made == 1 do
-        front = Agents.create_agent!(org, conversation.id, "front", app_id: app_id)
+        front =
+          Agents.create_agent!(org, conversation.id, "front", app_id: app_id, profile: version)
 
         Audit.record!(org.id, "conversation.created",
           principal_id: principal.id,

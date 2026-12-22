@@ -78,6 +78,10 @@ defmodule Bree.Repo.Migrations.AgentProfiles do
 
     create unique_index(:slack_channel_profiles, [:org_id, :channel])
 
+    alter table(:messages) do
+      add :context, :text
+    end
+
     alter table(:agents) do
       add :profile_version_id, references(:profile_versions, type: :uuid)
     end

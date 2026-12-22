@@ -119,6 +119,7 @@ defmodule Bree.Apps.Assertion do
          email: if(claims["email_verified"] == true && email, do: String.downcase(email)),
          resource: resource,
          audience: audience,
+         profile: claims["profile"],
          credential: credential,
          credential_expires_at: expires_at,
          expires_at: DateTime.from_unix!(claims["exp"])

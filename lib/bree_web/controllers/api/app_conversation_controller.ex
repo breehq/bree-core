@@ -31,7 +31,10 @@ defmodule BreeWeb.Api.AppConversationController do
 
     sent =
       Tokens.while_alive(auth, fn ->
-        Agents.send_message(c.front_agent, principal, body, source, via: "app")
+        Agents.send_message(c.front_agent, principal, body, source,
+          via: "app",
+          context: params["context"]
+        )
       end)
 
     case sent do

@@ -254,6 +254,90 @@ defmodule Bree.Profiles do
 
   def put_channel(_scope, _channel, _name), do: {:error, :not_an_owner}
 
+  @doc """
+  The version a new conversation gets, nil for `bree`: the Slack `channel`'s
+  setting, else the `profile` asked for, else the organization's default.
+  A `version` other than the active one is an owner's trial. Runs in the
+  caller's database scope.
+  """
+  def choose(%Scope{org: org, principal: principal}, attrs) do
+    set =
+      attrs[:channel] &&
+        Repo.get_by(SlackChannel, org_id: org.id, channel: attrs[:channel])
+
+    case {set, attrs[:profile], attrs[:version]} do
+      {%SlackChannel{profile_id: nil}, _, _} ->
+        {:ok, nil}
+
+      {%SlackChannel{profile_id: id}, _, _} ->
+        active(Repo.get!(Profile, id))
+
+      {nil, nil, nil} ->
+        {:ok, default_version(org.id)}
+
+      {nil, nil, _version} ->
+        {:error, {:invalid, "name the profile the version is of"}}
+
+      {nil, @builtin, nil} ->
+        {:ok, nil}
+
+      {nil, name, number} ->
+        asked(org.id, principal, name, number)
+    end
+  end
+
+  @doc """
+  The version an app's new conversation gets: the profile its assertion names,
+  else the organization's default. Runs in system scope.
+  """
+  def choose_for_app(org_id, %App{}, nil), do: {:ok, default_version(org_id)}
+
+  def choose_for_app(org_id, %App{} = app, name) do
+    case Repo.one(named(org_id, app, name)) do
+      %Profile{} = profile -> active(profile)
+      nil -> {:error, :not_found}
+    end
+  end
+
+  defp asked(org_id, principal, name, number) do
+    case is_binary(name) && Repo.one(named(org_id, nil, name)) do
+      %Profile{} = profile when number == nil ->
+        active(profile)
+
+      %Profile{} = profile ->
+        trial(profile, principal, number)
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  defp trial(profile, principal, number) do
+    case version_of(profile, number) do
+      nil -> {:error, :no_version}
+      %{id: id} = version when id == profile.active_version_id -> {:ok, version}
+      version when principal.role == "owner" -> {:ok, version}
+      _ -> {:error, :not_an_owner}
+    end
+  end
+
+  defp active(%Profile{active_version_id: nil, name: name}),
+    do: {:error, {:invalid, "#{name} has no active version"}}
+
+  defp active(%Profile{active_version_id: id}), do: {:ok, Repo.get!(Version, id)}
+
+  defp default_version(org_id) do
+    Repo.one(
+      from s in Settings,
+        join: p in Profile,
+        on: p.id == s.default_profile_id,
+        join: v in Version,
+        on: v.id == p.active_version_id,
+        where: s.org_id == ^org_id,
+        select: v
+    )
+  end
+
   defp set_channel(%Scope{org: org} = scope, channel, nil) do
     Repo.delete_all(from c in SlackChannel, where: c.org_id == ^org.id and c.channel == ^channel)
 
