@@ -5,10 +5,11 @@ defmodule Bree.Tools do
   """
 
   require Logger
-  alias Bree.Audit
+  alias Bree.{Audit, Profiles}
   alias Bree.Tools.Context
 
   @in_apps ~w(bree_help whoami)
+  @delegation_sections [:tasks, :repositories, :environments, :extensions]
 
   @doc "Every registered tool module."
   def registry, do: :bree |> Application.get_env(__MODULE__, []) |> Keyword.get(:tools, [])
@@ -18,14 +19,29 @@ defmodule Bree.Tools do
   provenance-scoped tools of the extension that started it, then the tools of
   the organization's MCP servers for its kind, as maps. An agent in a connected
   app's conversation gets only `bree_help`, `whoami` and the app's listed tools
-  (ADR 0039).
+  (ADR 0039). The agent's profile then narrows that (ADR 0040).
   """
-  def offered(%Context{agent: %{app_id: nil}} = ctx) do
+  def offered(%Context{} = ctx), do: narrow(unnarrowed(ctx), Profiles.of(ctx.agent))
+
+  defp narrow(tools, nil), do: tools
+  defp narrow(tools, version), do: Enum.filter(tools, &in_profile?(&1, version))
+
+  defp in_profile?(tool, version) do
+    name = spec(tool).name
+
+    name == "bree_help" or
+      ((Profiles.delegates?(version) or not delegation?(tool)) and Profiles.names?(version, name))
+  end
+
+  defp delegation?(tool),
+    do: is_atom(tool) and tool.catalog().section in @delegation_sections
+
+  defp unnarrowed(%Context{agent: %{app_id: nil}} = ctx) do
     Enum.filter(registry(), &Bree.Tools.Tool.offered?(&1, ctx)) ++
       Bree.Extensions.Tools.for(ctx) ++ Bree.MCP.Servers.tools_for(ctx)
   end
 
-  def offered(%Context{} = ctx) do
+  defp unnarrowed(%Context{} = ctx) do
     Enum.filter(registry(), &(&1.name() in @in_apps and Bree.Tools.Tool.offered?(&1, ctx))) ++
       Bree.MCP.Servers.app_tools(ctx)
   end
@@ -36,6 +52,15 @@ defmodule Bree.Tools do
     allowed = Bree.Tools.Policy.listable(ctx, Enum.map(tools, &spec(&1).name))
     Enum.filter(tools, &MapSet.member?(allowed, spec(&1).name))
   end
+
+  @doc "A tool's description, in its plain form for an agent that doesn't delegate."
+  def description(tool, false) when is_atom(tool) do
+    if function_exported?(tool, :plain_description, 0),
+      do: tool.plain_description(),
+      else: tool.description()
+  end
+
+  def description(tool, _delegates?), do: spec(tool).description
 
   @doc "A tool's name, description and input schema, module or map."
   def spec(%{name: n, description: d, input_schema: s}),
@@ -60,7 +85,7 @@ defmodule Bree.Tools do
     {result, info} =
       case Enum.find(offered(ctx), &(spec(&1).name == name)) do
         nil ->
-          {{:error, :unknown_tool}, %{}}
+          missing(ctx, name)
 
         tool ->
           with :ok <- validate(spec(tool).input_schema, args),
@@ -74,6 +99,15 @@ defmodule Bree.Tools do
 
     audit(ctx, name, args, result, Map.put(info, :duration_ms, elapsed(started)))
     result
+  end
+
+  defp missing(ctx, name) do
+    if Enum.any?(unnarrowed(ctx), &(spec(&1).name == name)) do
+      message = "your profile doesn't offer #{name}"
+      {{:error, message}, %{policy: "deny"}}
+    else
+      {{:error, :unknown_tool}, %{}}
+    end
   end
 
   defp elapsed(started), do: System.monotonic_time(:millisecond) - started

@@ -33,6 +33,8 @@ defmodule Bree.Tools.Tool do
   @callback name() :: String.t()
   @doc "What it does, starting with the words an agent would search for."
   @callback description() :: String.t()
+  @doc "The description for an agent that doesn't delegate (ADR 0040), when `description` isn't fit for one."
+  @callback plain_description() :: String.t()
   @doc "A JSON Schema object for the arguments."
   @callback input_schema() :: map
   @doc "The kinds of agent this tool is offered to."
@@ -42,7 +44,7 @@ defmodule Bree.Tools.Tool do
   @callback available?(Context.t()) :: boolean
   @callback call(Context.t(), args :: map) :: {:ok, String.t() | map} | {:error, String.t()}
 
-  @optional_callbacks available?: 1
+  @optional_callbacks available?: 1, plain_description: 0
 
   @doc "Whether `tool` is offered to the caller in `ctx`."
   def offered?(tool, %Context{agent: agent} = ctx) do

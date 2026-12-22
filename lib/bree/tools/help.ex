@@ -3,7 +3,8 @@ defmodule Bree.Tools.Help do
   @behaviour Bree.Tools.Tool
 
   require Logger
-  alias Bree.Catalog
+  alias Bree.{Catalog, Profiles, Tools}
+  alias Bree.MCP.Servers
 
   @impl true
   def name, do: "bree_help"
@@ -16,6 +17,12 @@ defmodule Bree.Tools.Help do
         "capabilities, each marked available to you now, available once something is set up (and the " <>
         "command an owner runs), for another kind of agent, or done by people with the CLI. " <>
         "Procedures come with their steps."
+
+  @impl true
+  def plain_description,
+    do:
+      "Help: what you can do here and how. Ask in your own words, or name a tool, procedure, " <>
+        "MCP server or section. Procedures come with their steps."
 
   @impl true
   def input_schema,
@@ -55,18 +62,22 @@ defmodule Bree.Tools.Help do
   def agents, do: [:front, :task, :run]
 
   @impl true
-  def call(%{agent: %{app_id: app_id}} = ctx, _args) when app_id != nil do
-    specs = Enum.map(Bree.Tools.list(ctx), &Bree.Tools.spec/1)
-    usable = Bree.Tools.Policy.usable(ctx, Enum.map(specs, & &1.name))
+  def call(%{agent: %{app_id: app_id}} = ctx, args) when app_id != nil do
+    version = Profiles.of(ctx.agent)
+    tools = Tools.list(ctx)
+    usable = Bree.Tools.Policy.usable(ctx, Enum.map(tools, &Tools.spec(&1).name))
 
     entries =
-      for spec <- specs, MapSet.member?(usable, spec.name) do
-        %{"name" => spec.name, "description" => spec.description}
+      for tool <- tools, name = Tools.spec(tool).name, MapSet.member?(usable, name) do
+        %{
+          "name" => name,
+          "description" => Tools.description(tool, Profiles.delegates?(version))
+        }
       end
 
     {:ok,
      %{
-       "entries" => entries,
+       "entries" => entries ++ app_procedures(version, args["question"]),
        "note" =>
          "These are the tools you can use right now in this app's conversation. " <>
            "Anything else isn't possible now: say so plainly."
@@ -74,7 +85,7 @@ defmodule Bree.Tools.Help do
   end
 
   def call(ctx, %{"question" => question}) do
-    entries = Catalog.entries_for(ctx.org)
+    entries = entries(ctx, Profiles.of(ctx.agent))
     found = Catalog.search(question, entries)
 
     Logger.info("bree_help matched #{length(found)}: #{Enum.map_join(found, ", ", & &1.id)}",
@@ -96,6 +107,38 @@ defmodule Bree.Tools.Help do
 
       found ->
         {:ok, %{"entries" => Enum.map(found, &Catalog.for_agent(&1, ctx))}}
+    end
+  end
+
+  defp entries(ctx, version) do
+    if Profiles.delegates?(version),
+      do: Catalog.entries_for(ctx.org) ++ Profiles.procedure_entries(version),
+      else: plain_entries(ctx) ++ Profiles.procedure_entries(version)
+  end
+
+  defp plain_entries(ctx) do
+    tools =
+      for tool <- Tools.list(ctx), is_atom(tool) do
+        %{Catalog.tool_entry(tool) | what: Tools.description(tool, false), when: nil}
+      end
+
+    servers =
+      for s <- Servers.list(ctx.org.id), s.auth != "app", ctx.agent.kind in s.kinds do
+        %{Catalog.server_entry(s) | when: nil}
+      end
+
+    tools ++ servers
+  end
+
+  defp app_procedures(version, question) do
+    asked = question |> to_string() |> String.downcase()
+
+    for e <- Profiles.procedure_entries(version) do
+      listed = %{"name" => e.id, "description" => e.what}
+
+      if String.contains?(asked, String.downcase(e.id)),
+        do: Map.put(listed, "steps", e.steps),
+        else: listed
     end
   end
 end

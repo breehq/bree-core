@@ -295,9 +295,16 @@ defmodule Bree.Catalog do
   def for_agent(%Entry{} = e, %Context{} = ctx) do
     base = %{"id" => e.id, "type" => Atom.to_string(e.type), "what" => e.what}
     base = if e.when, do: Map.put(base, "when", e.when), else: base
+    delegates? = Bree.Profiles.delegates?(Bree.Profiles.of(ctx.agent))
 
     marked =
       case status(e, ctx) do
+        {kind, _} when kind in [:needs, :unavailable] and not delegates? ->
+          %{
+            "status" => "not_available",
+            "say" => "Tell the person to ask an owner of the organization."
+          }
+
         :available ->
           Map.merge(%{"status" => "available"}, how_to_use(e, ctx))
 
