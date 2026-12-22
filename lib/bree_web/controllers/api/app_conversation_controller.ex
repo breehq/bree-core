@@ -8,6 +8,7 @@ defmodule BreeWeb.Api.AppConversationController do
   alias Bree.{Agents, Conversations}
   alias Bree.Apps.{Links, Tokens}
   alias BreeWeb.Api.{Errors, EventStream, JSON}
+  alias BreeWeb.Plugs.AppAuth
   alias BreeWeb.URLs
 
   def action(conn, opts),
@@ -23,11 +24,17 @@ defmodule BreeWeb.Api.AppConversationController do
   end
 
   def message(conn, params) do
-    %{principal: principal} = conn.assigns.app_auth
+    %{principal: principal} = auth = conn.assigns.app_auth
     c = conversation(conn)
     source = if principal.kind == "app", do: "app", else: "human"
+    body = params["body"] || ""
 
-    case Agents.send_message(c.front_agent, principal, params["body"] || "", source, via: "app") do
+    sent =
+      Tokens.while_alive(auth, fn ->
+        Agents.send_message(c.front_agent, principal, body, source, via: "app")
+      end)
+
+    case sent do
       {:ok, m} ->
         %{org: org, app: app} = conn.assigns.app_auth
 
@@ -42,6 +49,9 @@ defmodule BreeWeb.Api.AppConversationController do
 
       {:error, %Ecto.Changeset{} = cs} ->
         conn |> put_status(422) |> json(%{errors: JSON.errors(cs)})
+
+      {:error, :revoked} ->
+        AppAuth.unauthenticated(conn)
     end
   end
 

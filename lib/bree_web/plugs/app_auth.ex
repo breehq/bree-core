@@ -15,10 +15,14 @@ defmodule BreeWeb.Plugs.AppAuth do
          {:ok, auth} <- Tokens.authenticate(token) do
       assign(conn, :app_auth, auth)
     else
-      _ ->
-        conn
-        |> put_resp_header("www-authenticate", "Bearer")
-        |> send_error(401, "unauthenticated", "exchange a new assertion at /api/v0/apps/token")
+      _ -> unauthenticated(conn)
     end
+  end
+
+  @doc "Answers 401: the app has to exchange a new assertion."
+  def unauthenticated(conn) do
+    conn
+    |> put_resp_header("www-authenticate", "Bearer")
+    |> send_error(401, "unauthenticated", "exchange a new assertion at /api/v0/apps/token")
   end
 end

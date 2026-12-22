@@ -886,6 +886,14 @@ defmodule BreeWeb.AppAgentTest do
       end)
     end
 
+    defp authenticated(token, params) do
+      {:ok, auth} = Tokens.authenticate(token)
+
+      build_conn()
+      |> Plug.Conn.assign(:app_auth, auth)
+      |> Map.put(:params, params)
+    end
+
     for {what, ending} <- [disabled: :disable, "turned off": :remove_access] do
       test "an app #{what} stops its agent, drops what's queued and ends what's asked", c do
         a = person!(c, "grace")
@@ -915,6 +923,53 @@ defmodule BreeWeb.AppAgentTest do
 
         assert as_app(a.token) |> get("/api/v0/app/approvals") |> response(401)
         assert [] == names(c, a.ctx) -- ["bree_help", "whoami"]
+      end
+
+      test "a message authenticated before the app is #{what} isn't queued", c do
+        a = person!(c, "grace")
+        conn = authenticated(a.token, %{"body" => "late"})
+
+        {:ok, _} = apply(Apps, unquote(ending), [c.owner, c.app.name])
+
+        conn =
+          BreeWeb.Api.AppConversationController.call(
+            conn,
+            BreeWeb.Api.AppConversationController.init(:message)
+          )
+
+        assert %{"error" => "unauthenticated"} = json_response(conn, 401)
+        assert Plug.Conn.get_resp_header(conn, "www-authenticate") == ["Bearer"]
+        assert statuses(c, a.ctx) == []
+      end
+
+      test "a decision authenticated before the app is #{what} changes nothing", c do
+        a = person!(c, "grace")
+        names(c, a.ctx)
+        test = self()
+
+        task =
+          Task.async(fn ->
+            send(test, {:called, call(c, a.ctx, tool(c, "add"), %{"a" => 1, "b" => 2})})
+          end)
+
+        assert_receive {:activity, %{kind: "approval.requested", approval_id: id}}, 2_000
+        conn = authenticated(a.token, %{"id" => id})
+
+        {:ok, _} = apply(Apps, unquote(ending), [c.owner, c.app.name])
+
+        conn =
+          BreeWeb.Api.AppApprovalController.call(
+            conn,
+            BreeWeb.Api.AppApprovalController.init(:approve)
+          )
+
+        assert json_response(conn, 409)
+        assert_receive {:called, {:error, _}}, 2_000
+        Task.await(task)
+
+        in_org(c, fn ->
+          assert Repo.get!(Bree.Approvals.Approval, id).status == "ended"
+        end)
       end
     end
   end

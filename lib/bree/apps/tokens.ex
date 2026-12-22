@@ -256,8 +256,21 @@ defmodule Bree.Apps.Tokens do
   end
 
   @doc "Whether an authenticated token is still good."
-  def alive?(%{token: %AccessToken{id: id}}),
-    do: Repo.system(fn -> Repo.exists?(live(dynamic([t], t.id == ^id))) end)
+  def alive?(%{token: %AccessToken{id: id, org_id: org_id}}),
+    do: Repo.with_org(org_id, fn -> Repo.exists?(live(dynamic([t], t.id == ^id))) end)
+
+  @doc """
+  Runs `fun` in a transaction while the token is still good, holding off what
+  would end it. `{:error, :revoked}` once it isn't.
+  """
+  def while_alive(%{app: app, org: org} = auth, fun) do
+    Repo.with_org(org.id, fn ->
+      Repo.transact(fn ->
+        Apps.lock_shared(app.id)
+        if alive?(auth), do: fun.(), else: {:error, :revoked}
+      end)
+    end)
+  end
 
   defp live(which) do
     now = DateTime.utc_now()
