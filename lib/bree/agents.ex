@@ -37,6 +37,7 @@ defmodule Bree.Agents do
     Repo.insert!(%Agent{
       org_id: org.id,
       conversation_id: conversation_id,
+      app_id: opts[:app_id],
       kind: kind,
       harness: opts[:harness] || "claude-code",
       model: opts[:model],
@@ -59,7 +60,7 @@ defmodule Bree.Agents do
 
   @doc """
   Sends a message to an agent as `principal`. `source` is `"human"`,
-  `"front_agent"` or `"core"`. `conversation:` is where it was said: a front
+  `"front_agent"`, `"core"` or `"app"`. `conversation:` is where it was said: a front
   agent's own conversation, or for a task, the conversation its outcome goes
   to (none when sent to the task directly). With `key:`, the agent is sent the
   message once, however often this is called.
@@ -92,7 +93,7 @@ defmodule Bree.Agents do
           principal_id: principal.id,
           agent_id: agent.id,
           subject: message,
-          data: %{source: source}
+          data: Map.new([source: source] ++ Keyword.take(opts, [:via]))
         )
 
         broadcast(agent.id, {:message, message.id})
@@ -106,14 +107,21 @@ defmodule Bree.Agents do
 
   @doc "Stops the agent's work in progress and drops the messages it hasn't taken in."
   def stop(%Agent{} = agent, %Principal{} = principal) do
-    Audit.record!(agent.org_id, "agent.stopped", principal_id: principal.id, agent_id: agent.id)
+    drop_queued(agent, principal)
+    Server.stop(agent)
+  end
+
+  @doc "Records that the agent is stopped and drops the messages it hasn't taken in."
+  def drop_queued(%Agent{} = agent, principal \\ nil) do
+    Audit.record!(agent.org_id, "agent.stopped",
+      principal_id: principal && principal.id,
+      agent_id: agent.id
+    )
 
     Repo.update_all(
       from(m in Message, where: m.agent_id == ^agent.id and m.status == "queued"),
       set: [status: "cancelled"]
     )
-
-    Server.stop(agent)
   end
 
   def queued_messages(agent_id) do
@@ -189,10 +197,18 @@ defmodule Bree.Agents do
       agent_id: run.agent_id,
       run_id: run.id,
       status: run.status,
-      error: run.error
+      error: publishable_error(run)
     })
 
     run
+  end
+
+  defp publishable_error(%Run{error: nil}), do: nil
+
+  defp publishable_error(%Run{agent_id: agent_id, error: error}) do
+    if Repo.exists?(from a in Agent, where: a.id == ^agent_id and not is_nil(a.app_id)),
+      do: nil,
+      else: error
   end
 
   def run_messages(run_id),

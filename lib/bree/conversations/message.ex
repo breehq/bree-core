@@ -2,7 +2,8 @@ defmodule Bree.Conversations.Message do
   @moduledoc """
   Input for one agent. `source` says who sent it: a person (`human`), the front
   agent steering a task (`front_agent`), or the core relaying a task's outcome
-  (`core`). `conversation_id` is where it was said, and where a task's outcome
+  (`core`), or a connected app working as itself (`app`). `conversation_id`
+  is where it was said, and where a task's outcome
   goes; a message sent to a task directly has none.
 
   A message is sent to the agent as soon as it can be (ADR 0020): `queued`,
@@ -14,7 +15,7 @@ defmodule Bree.Conversations.Message do
   """
   use Bree.Schema
 
-  @sources ~w(human front_agent core extension)
+  @sources ~w(human front_agent core extension app)
 
   schema "messages" do
     field :org_id, :binary_id

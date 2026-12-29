@@ -17,6 +17,10 @@ defmodule Bree.Tools.Approvals do
   database lock on the call's key, and the approved call is claimed in the
   database before it runs, so this holds across core nodes.
 
+  In a connected app's conversation (ADR 0039) only the person the agent acts
+  for decides, in the app: nothing goes to Slack, and an approval for the
+  session covers only the person who gave it.
+
   Config (`:bree, Bree.Tools.Approvals`): `run_wait_ms` (5 minutes), how long
   a retry waits for the run another caller claimed.
   """
@@ -162,14 +166,39 @@ defmodule Bree.Tools.Approvals do
   end
 
   defp session_grant(ctx, name) do
-    Repo.one(
-      from a in Approval,
-        where:
-          a.agent_id == ^ctx.agent.id and a.kind == "tool_call" and a.status == "approved" and
-            a.decision == "session" and fragment("?->>'tool'", a.details) == ^name,
-        limit: 1
+    from(a in Approval,
+      where:
+        a.agent_id == ^ctx.agent.id and a.kind == "tool_call" and a.status == "approved" and
+          a.decision == "session" and fragment("?->>'tool'", a.details) == ^name,
+      limit: 1
     )
+    |> granted_to(ctx)
+    |> Repo.one()
   end
+
+  defp granted_to(query, %Context{agent: %{app_id: nil}}), do: query
+
+  defp granted_to(query, %Context{principal: %Principal{id: id}}),
+    do: where(query, [a], a.principal_id == ^id and a.decided_by_id == ^id)
+
+  defp asked_from(%{app_id: nil} = agent, task, facts),
+    do: %{
+      "agent_kind" => agent.kind,
+      "repository" => facts.repository,
+      "environment" => facts.environment,
+      "surface" => facts.surface,
+      "task" =>
+        task &&
+          %{
+            "id" => task.id,
+            "title" => task.title,
+            "intent" => String.slice(task.intent, 0, 1500)
+          },
+      "recent" => Bree.Tasks.recent_lines(agent.id, 12)
+    }
+
+  defp asked_from(agent, _task, facts),
+    do: %{"agent_kind" => agent.kind, "surface" => facts.surface}
 
   defp create(
          %Context{agent: agent, org: org, principal: principal} = ctx,
@@ -190,40 +219,30 @@ defmodule Bree.Tools.Approvals do
     id = UUIDv7.generate()
 
     a =
-      Approvals.create!(%{
-        id: id,
-        org_id: org.id,
-        kind: "tool_call",
-        title: "Call #{spec.name}",
-        summary: shown(spec.description),
-        details: %{
-          "tool" => spec.name,
-          "server" => server,
-          "arguments" => shown_args(args),
-          "rule_id" => decision.rule && decision.rule.id,
-          "timeout_seconds" => decision.timeout_seconds
+      Approvals.create!(
+        %{
+          id: id,
+          org_id: org.id,
+          kind: "tool_call",
+          title: "Call #{spec.name}",
+          summary: shown(spec.description),
+          details: %{
+            "tool" => spec.name,
+            "server" => server,
+            "arguments" => shown_args(args),
+            "rule_id" => decision.rule && decision.rule.id,
+            "timeout_seconds" => decision.timeout_seconds
+          },
+          context: asked_from(agent, task, facts),
+          agent_id: agent.id,
+          task_id: task && task.id,
+          conversation_id: agent.conversation_id || (task && task.conversation_id),
+          principal_id: principal && principal.id,
+          deciders: deciders,
+          expires_at: DateTime.add(DateTime.utc_now(), decision.timeout_seconds)
         },
-        context: %{
-          "agent_kind" => agent.kind,
-          "repository" => facts.repository,
-          "environment" => facts.environment,
-          "surface" => facts.surface,
-          "task" =>
-            task &&
-              %{
-                "id" => task.id,
-                "title" => task.title,
-                "intent" => String.slice(task.intent, 0, 1500)
-              },
-          "recent" => Bree.Tasks.recent_lines(agent.id, 12)
-        },
-        agent_id: agent.id,
-        task_id: task && task.id,
-        conversation_id: agent.conversation_id || (task && task.conversation_id),
-        principal_id: principal && principal.id,
-        deciders: deciders,
-        expires_at: DateTime.add(DateTime.utc_now(), decision.timeout_seconds)
-      })
+        ask: agent.app_id == nil
+      )
 
     Repo.insert!(%Ask{id: id, org_id: org.id, call_key: key})
 

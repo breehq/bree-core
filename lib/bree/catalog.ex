@@ -44,7 +44,10 @@ defmodule Bree.Catalog do
 
   @doc "Every entry for an organization: `entries/0`, then one per MCP server it registered."
   @spec entries_for(Bree.Accounts.Organization.t()) :: [Entry.t()]
-  def entries_for(org), do: entries() ++ Enum.map(Servers.list(org.id), &server_entry/1)
+  def entries_for(org) do
+    servers = Enum.reject(Servers.list(org.id), &(&1.auth == "app"))
+    entries() ++ Enum.map(servers, &server_entry/1)
+  end
 
   @doc """
   An MCP server's entry: what it's for, from the owner's description, and

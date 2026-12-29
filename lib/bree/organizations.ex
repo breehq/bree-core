@@ -1,7 +1,8 @@
 defmodule Bree.Organizations do
   @moduledoc """
   Creating organizations and resolving a user's memberships (ADR 0009, 0011).
-  A membership is a human principal that belongs to a user.
+  A membership is a human principal that belongs to a user and has a role; one
+  without a role came in through a connected app (ADR 0039) and isn't a member.
   """
   import Ecto.Query
   alias Bree.{Accounts, Audit, People, Repo, Scope}
@@ -83,16 +84,21 @@ defmodule Bree.Organizations do
         from p in Principal,
           join: o in Organization,
           on: o.id == p.org_id,
-          where: p.user_id == ^user_id,
+          where: p.user_id == ^user_id and not is_nil(p.role),
           order_by: o.name,
           select: {o, p}
       )
     end)
   end
 
-  @doc "The user's principal in `org`, or nil."
+  @doc "The user's membership of `org`: their principal, if it has a role, else nil."
   def membership(%User{id: user_id}, %Organization{id: org_id}) do
-    Repo.system(fn -> Repo.get_by(Principal, org_id: org_id, user_id: user_id) end)
+    Repo.system(fn ->
+      Repo.one(
+        from p in Principal,
+          where: p.org_id == ^org_id and p.user_id == ^user_id and not is_nil(p.role)
+      )
+    end)
   end
 
   @doc "Resolves the organization a user's request names (by slug) to a scope, if they're a member."
@@ -105,11 +111,11 @@ defmodule Bree.Organizations do
     end
   end
 
-  @doc "The organization's members: its human principals."
+  @doc "The organization's members: its human principals with a role."
   def members(%Scope{org: org}) do
     Repo.all(
       from p in Principal,
-        where: p.org_id == ^org.id and p.kind == "human",
+        where: p.org_id == ^org.id and p.kind == "human" and not is_nil(p.role),
         order_by: p.handle
     )
   end

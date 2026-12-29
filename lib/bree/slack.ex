@@ -517,8 +517,8 @@ defmodule Bree.Slack do
 
         identity ->
           case Repo.get_by(Principal, org_id: connection.org_id, user_id: identity.user_id) do
-            nil -> :not_member
-            principal -> {:ok, principal}
+            %Principal{role: role} = principal when role != nil -> {:ok, principal}
+            _ -> :not_member
           end
       end
     end)

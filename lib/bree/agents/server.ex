@@ -837,7 +837,7 @@ defmodule Bree.Agents.Server do
       response: %{jsonrpc: "2.0", id: id, result: %{outcome: outcome}},
       audit: [
         outcome: Atom.to_string(decision),
-        data: %{request: params["title"], option: option_id}
+        data: permission(state.agent, params, option_id)
       ]
     }
   end
@@ -858,6 +858,11 @@ defmodule Bree.Agents.Server do
   end
 
   defp reply(_state, _event), do: nil
+
+  defp permission(%{app_id: nil}, params, option_id),
+    do: %{request: params["title"], option: option_id}
+
+  defp permission(_app_agent, _params, option_id), do: %{option: option_id}
 
   # A run opens when the agent leaves idle, or takes in a message while idle.
   defp opens_run(event, %{run: nil} = state) do

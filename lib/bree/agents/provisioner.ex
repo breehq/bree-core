@@ -52,6 +52,8 @@ defmodule Bree.Agents.Provisioner do
       secret_rules(agent, repo)
   end
 
+  defp secret_rules(%Agent{app_id: app_id}, _repo) when app_id != nil, do: []
+
   defp secret_rules(agent, repo) do
     path = repo && repo.path
 
